@@ -364,7 +364,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderStorageBufferArrayDynamicIndexing = true,
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = PAN_ARCH >= 9,
-      .shaderCullDistance = false,
+      .shaderCullDistance = PAN_ARCH >= 10,
       .shaderFloat64 = false,
       .shaderInt64 = true,
       .shaderInt16 = true,
@@ -1039,7 +1039,7 @@ panvk_per_arch(get_physical_device_properties)(
       .timestampPeriod =
          PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
       .maxClipDistances = PAN_ARCH >= 9 ? 8 : 0,
-      .maxCullDistances = 0,
+      .maxCullDistances = PAN_ARCH >= 10 ? 8 : 0,
       .maxCombinedClipAndCullDistances = PAN_ARCH >= 9 ? 8 : 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},

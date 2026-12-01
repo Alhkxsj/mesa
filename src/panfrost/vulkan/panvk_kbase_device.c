@@ -475,6 +475,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderStorageImageReadWithoutFormat = api12;
       features->shaderStorageImageWriteWithoutFormat = api12;
       features->shaderClipDistance = api12;
+      features->shaderCullDistance = api14;
       /* Vendor ICD on G925 also keeps vertexPipelineStoresAndAtomics=false;
        * CTS write_after_read.vert fails with it enabled. Keep opt-in only. */
       features->vertexPipelineStoresAndAtomics =
@@ -743,8 +744,10 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
     * 64-bit payload, so scope the limit to the width kbase actually has. */
    properties->maxTimelineSemaphoreValueDifference = UINT32_MAX;
 
-   if (properties->apiVersion < VK_API_VERSION_1_4)
+   if (properties->apiVersion < VK_API_VERSION_1_4) {
       properties->polygonModePointSize = false;
+      properties->maxCullDistances = 0;
+   }
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {
       /* On apiVersion1.0/1.1 rollback surfaces, wideLines, largePoints and

@@ -1425,14 +1425,28 @@ panvk_nir_lower_clip_fs(nir_shader *nir, uint8_t clip_dist_mask)
       return false;
 
    unsigned max_plane = util_last_bit(clip_dist_mask);
-   nir_variable *var =
-      nir_find_variable_with_location(nir, nir_var_shader_in,
-                                      VARYING_SLOT_CLIP_DIST0);
+   nir_variable *var = NULL;
+   nir_foreach_shader_in_variable(v, nir) {
+      if (v->data.location == VARYING_SLOT_CLIP_DIST0 &&
+          v->data.location_frac == 0) {
+         var = v;
+         break;
+      }
+   }
    if (var) {
       assert(var->data.compact);
       if (glsl_get_length(var->type) < max_plane) {
          var->type =
             glsl_array_type(glsl_float_type(), max_plane, sizeof(float));
+         nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type == nir_deref_type_var && d->var == var)
+                  d->type = var->type;
+            }
+         }
       }
    } else {
       var = nir_variable_create(
@@ -1440,6 +1454,7 @@ panvk_nir_lower_clip_fs(nir_shader *nir, uint8_t clip_dist_mask)
          glsl_array_type(glsl_float_type(), max_plane, sizeof(float)),
          "gl_ClipDistance");
       var->data.location = VARYING_SLOT_CLIP_DIST0;
+      var->data.location_frac = 0;
       var->data.compact = true;
       var->data.interpolation = INTERP_MODE_SMOOTH;
    }
@@ -1831,10 +1846,15 @@ panvk_nir_lower_vs_to_xfb_cs(nir_shader *nir, const nir_xfb_info *xfb_info)
 
 struct poly_pos_cs_rewrite_ctx {
    nir_def *params_addr;
+   nir_def *out_pos_base;
    nir_def *out_pos_ptr;
+   nir_def *out_cull_base;
+   nir_def *out_cull_ptr;
    nir_def *vtx_id;
    nir_def *inst_idx;
    nir_def *draw_id;
+   uint8_t clip_dist_count;
+   uint8_t cull_dist_count;
 };
 
 static bool
@@ -1895,6 +1915,7 @@ poly_pos_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          unsigned write_mask = nir_intrinsic_write_mask(intr);
          nir_def *src = intr->src[0].ssa;
          if (src->bit_size == 32) {
+            nir_if *nif = nir_push_if(b, nir_ine_imm(b, ctx->out_pos_base, 0));
             for (unsigned c = 0; c < src->num_components; c++) {
                if (!(write_mask & BITFIELD_BIT(c)))
                   continue;
@@ -1906,6 +1927,55 @@ poly_pos_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                   nir_iadd_imm(b, ctx->out_pos_ptr, dst_c * sizeof(float)),
                   .align_mul = 4);
             }
+            nir_pop_if(b, nif);
+         }
+      } else if (loc == VARYING_SLOT_CLIP_DIST0 ||
+                 loc == VARYING_SLOT_CLIP_DIST1) {
+         if (ctx->cull_dist_count > 0) {
+            unsigned base_plane = (loc == VARYING_SLOT_CLIP_DIST1) ? 4 : 0;
+            unsigned comp = nir_intrinsic_component(intr);
+            unsigned write_mask = nir_intrinsic_write_mask(intr);
+            nir_def *src = intr->src[0].ssa;
+            if (src->bit_size == 32) {
+               nir_if *nif = nir_push_if(b, nir_ine_imm(b, ctx->out_cull_base, 0));
+               for (unsigned c = 0; c < src->num_components; c++) {
+                  if (!(write_mask & BITFIELD_BIT(c)))
+                     continue;
+                  unsigned combined = base_plane + comp + c;
+                  if (combined < ctx->clip_dist_count ||
+                      combined >= ctx->clip_dist_count + ctx->cull_dist_count)
+                     continue;
+                  unsigned cull_idx = combined - ctx->clip_dist_count;
+                  if (cull_idx >= 8)
+                     continue;
+                  nir_store_global(
+                     b, nir_channel(b, src, c),
+                     nir_iadd_imm(b, ctx->out_cull_ptr, cull_idx * sizeof(float)),
+                     .align_mul = 4);
+               }
+               nir_pop_if(b, nif);
+            }
+         }
+      } else if (loc == VARYING_SLOT_CULL_DIST0 ||
+                 loc == VARYING_SLOT_CULL_DIST1) {
+         unsigned base_plane = (loc == VARYING_SLOT_CULL_DIST1) ? 4 : 0;
+         unsigned comp = nir_intrinsic_component(intr);
+         unsigned write_mask = nir_intrinsic_write_mask(intr);
+         nir_def *src = intr->src[0].ssa;
+         if (src->bit_size == 32) {
+            nir_if *nif = nir_push_if(b, nir_ine_imm(b, ctx->out_cull_base, 0));
+            for (unsigned c = 0; c < src->num_components; c++) {
+               if (!(write_mask & BITFIELD_BIT(c)))
+                  continue;
+               unsigned plane = base_plane + comp + c;
+               if (plane >= 8)
+                  continue;
+               nir_store_global(
+                  b, nir_channel(b, src, c),
+                  nir_iadd_imm(b, ctx->out_cull_ptr, plane * sizeof(float)),
+                  .align_mul = 4);
+            }
+            nir_pop_if(b, nif);
          }
       }
       nir_instr_remove(&intr->instr);
@@ -1917,7 +1987,8 @@ poly_pos_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
-panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir)
+panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir, uint8_t clip_dist_count,
+                                  uint8_t cull_dist_count)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 
@@ -1948,6 +2019,11 @@ panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir)
       nir_iadd_imm(&b, params_addr,
                    offsetof(struct panvk_poly_pos_params, out_pos_addr)),
       .align_mul = 8);
+   nir_def *out_cull_base = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, out_cull_addr)),
+      .align_mul = 8);
    nir_def *vertex_offset = nir_load_global(
       &b, 1, 32,
       nir_iadd_imm(&b, params_addr,
@@ -1974,14 +2050,31 @@ panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir)
    nir_def *out_pos_ptr = nir_iadd(
       &b, out_pos_base,
       nir_u2u64(&b, nir_imul_imm(&b, global_id, 4 * sizeof(float))));
+   nir_def *out_cull_ptr = nir_iadd(
+      &b, out_cull_base,
+      nir_u2u64(&b, nir_imul_imm(&b, global_id, 8 * sizeof(float))));
 
-   /* Default gl_Position to (0, 0, 0, 1) in case VS only writes partial components */
+   /* Default gl_Position to (0, 0, 0, 1) and gl_CullDistance[0..7] to 0.0 */
+   nir_push_if(&b, nir_ine_imm(&b, out_pos_base, 0));
    nir_store_global(&b,
                     nir_vec4(&b, nir_imm_float(&b, 0.0f),
                              nir_imm_float(&b, 0.0f),
                              nir_imm_float(&b, 0.0f),
                              nir_imm_float(&b, 1.0f)),
                     out_pos_ptr, .align_mul = 16);
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_ine_imm(&b, out_cull_base, 0));
+   {
+      nir_def *z4 = nir_vec4(&b, nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f));
+      nir_store_global(&b, z4, out_cull_ptr, .align_mul = 16);
+      nir_store_global(&b, z4, nir_iadd_imm(&b, out_cull_ptr, 16),
+                       .align_mul = 16);
+   }
+   nir_pop_if(&b, NULL);
 
    nir_cf_reinsert(&body, b.cursor);
    nir_pop_if(&b, outer_if);
@@ -1990,10 +2083,15 @@ panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir)
 
    struct poly_pos_cs_rewrite_ctx ctx = {
       .params_addr = params_addr,
+      .out_pos_base = out_pos_base,
       .out_pos_ptr = out_pos_ptr,
+      .out_cull_base = out_cull_base,
+      .out_cull_ptr = out_cull_ptr,
       .vtx_id = vtx_id,
       .inst_idx = inst_idx,
       .draw_id = draw_id,
+      .clip_dist_count = clip_dist_count,
+      .cull_dist_count = cull_dist_count,
    };
    nir_shader_intrinsics_pass(nir, poly_pos_cs_rewrite_intr, nir_metadata_none,
                               &ctx);
@@ -2007,6 +2105,7 @@ panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
                      const struct vk_graphics_pipeline_state *state,
                      const struct pan_varying_layout *vs_varying_layout,
+                     int vs_clip_dist_count,
                      const uint32_t *noperspective_varyings,
                      const VkAllocationCallbacks *pAllocator,
                      struct vk_shader **shader_out)
@@ -2047,8 +2146,21 @@ panvk_compile_shader(struct panvk_device *dev,
       const nir_xfb_info *xfb_info = has_xfb ? info->nir->xfb_info : NULL;
       nir_shader *xfb_nir = has_xfb ? nir_shader_clone(NULL, info->nir) : NULL;
 
+      uint8_t clip_dist_count = MIN2(info->nir->info.clip_distance_array_size, 8);
+      uint8_t cull_dist_count = MIN2(info->nir->info.cull_distance_array_size, 8);
+      nir_foreach_shader_out_variable(var, info->nir) {
+         if (var->data.location == VARYING_SLOT_CULL_DIST0 &&
+             glsl_type_is_array(var->type)) {
+            cull_dist_count =
+               MAX2(cull_dist_count, (uint8_t)MIN2(glsl_get_length(var->type), 8));
+         }
+      }
+      shader->clip_dist_count = clip_dist_count;
+      shader->cull_dist_count = cull_dist_count;
+
       const bool needs_poly_pos =
-         !state || !state->rs || state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
+         cull_dist_count > 0 || !state || !state->rs ||
+         state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
       nir_shader *poly_pos_nir =
          needs_poly_pos ? nir_shader_clone(NULL, info->nir) : NULL;
@@ -2247,7 +2359,8 @@ panvk_compile_shader(struct panvk_device *dev,
          poly_pos_nir->options = pan_get_nir_shader_compiler_options(
             PAN_ARCH, MESA_SHADER_COMPUTE, false);
 
-         NIR_PASS(_, poly_pos_nir, panvk_nir_lower_vs_to_poly_pos_cs);
+         NIR_PASS(_, poly_pos_nir, panvk_nir_lower_vs_to_poly_pos_cs,
+                  clip_dist_count, cull_dist_count);
 
          nir_lower_compute_system_values_options cs_opts = {
             .has_base_workgroup_id = false,
@@ -2298,10 +2411,15 @@ panvk_compile_shader(struct panvk_device *dev,
 
 #if PAN_ARCH >= 9
       {
-         uint8_t clip_dist_mask = varying_layout_clip_dist_mask(vs_varying_layout);
-         if (!vs_varying_layout && nir->info.clip_distance_array_size > 0)
+         uint8_t clip_dist_mask = 0;
+         if (vs_clip_dist_count >= 0) {
+            clip_dist_mask = BITFIELD_MASK(MIN2(vs_clip_dist_count, 8));
+         } else if (vs_varying_layout) {
+            clip_dist_mask = varying_layout_clip_dist_mask(vs_varying_layout);
+         } else if (nir->info.clip_distance_array_size > 0) {
             clip_dist_mask =
                BITFIELD_MASK(MIN2(nir->info.clip_distance_array_size, 8));
+         }
          if (clip_dist_mask)
             NIR_PASS(_, nir, panvk_nir_lower_clip_fs, clip_dist_mask);
       }
@@ -2482,10 +2600,14 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
        * find a varying layout we can use instead of making up our own.
        */
       const struct pan_varying_layout *vs_varying_layout = NULL;
+      int vs_clip_dist_count = -1;
       if (infos[i].stage == MESA_SHADER_FRAGMENT && i > 0 &&
           infos[i - 1].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT) {
          struct panvk_shader *prev_shader =
             container_of(shaders_out[i - 1], struct panvk_shader, vk);
+#if PAN_ARCH >= 10
+         vs_clip_dist_count = prev_shader->clip_dist_count;
+#endif
 
          /* The last geometry stage before the FS will always have a HW vertex
           * shader variant.
@@ -2500,6 +2622,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
 
       result = panvk_compile_shader(dev, &infos[i], state, vs_varying_layout,
+                                    vs_clip_dist_count,
                                     noperspective_varyings_ptr, pAllocator,
                                     &shaders_out[i]);
 
@@ -2750,6 +2873,8 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
 #if PAN_ARCH >= 10
    blob_copy_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+   shader->clip_dist_count = blob_read_uint8(blob);
+   shader->cull_dist_count = blob_read_uint8(blob);
    if (blob->overrun) {
       panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
       return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
@@ -2868,6 +2993,8 @@ panvk_shader_serialize(struct vk_device *vk_dev,
 
 #if PAN_ARCH >= 10
    blob_write_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+   blob_write_uint8(blob, shader->clip_dist_count);
+   blob_write_uint8(blob, shader->cull_dist_count);
 #endif
 
    panvk_shader_foreach_variant(shader, variant) {
@@ -3424,7 +3551,7 @@ VkResult panvk_per_arch(create_shader)(
    panvk_preprocess_nir(dev->vk.physical, nir, &rs);
 
    struct vk_shader *vk_shader;
-   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, NULL, NULL,
+   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, -1, NULL, NULL,
                                           &vk_shader);
    if (result != VK_SUCCESS)
       return result;

@@ -52,15 +52,16 @@ static_assert(sizeof(struct panvk_xfb_draw_params) == 88,
 
 struct panvk_poly_pos_params {
    uint64_t src_tri_idx_addr; /* offset 0: total_verts uint32 raw indices */
-   uint64_t out_pos_addr;     /* offset 8: total_verts vec4 clip positions */
+   uint64_t out_pos_addr;     /* offset 8: total_verts vec4 clip positions (0 if unused) */
    uint32_t total_verts;      /* offset 16 */
    int32_t vertex_offset;     /* offset 20 */
    int32_t first_vertex;      /* offset 24 */
    uint32_t instance_id;      /* offset 28 */
    int32_t base_instance;     /* offset 32 */
    uint32_t draw_id;          /* offset 36 */
+   uint64_t out_cull_addr;    /* offset 40: total_verts * 8 float cull distances (0 if unused) */
 };
-static_assert(sizeof(struct panvk_poly_pos_params) == 40,
+static_assert(sizeof(struct panvk_poly_pos_params) == 48,
               "struct panvk_poly_pos_params layout mismatch");
 #endif
 
@@ -499,6 +500,8 @@ struct panvk_shader {
       uint8_t buffers_written;
       uint16_t strides[PANVK_MAX_XFB_BUFFERS];
    } xfb;
+   uint8_t clip_dist_count;
+   uint8_t cull_dist_count;
 #endif
 
    struct panvk_shader_variant variants[];
