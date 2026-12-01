@@ -6,15 +6,32 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-6`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-7`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `9743cf1376dafde60121c8ad25accdcc34282513bf60f7c04a04699af465c738`（20,967,456 bytes，对应提交 `d8e5cea`） |
-| 同期调试版（`-O0`） | `b6f949b67ba914c03865df3e267709fb13c6d05b6049dec2d8c8d4fe5c06f3f5`（128,549,896 bytes） |
+| 当前 Pin（`-O3` 性能版） | `0350401195317cbcbbd7fb0c350bc978ced388aece5522679929dd125a2ba5bc`（21,035,280 bytes，对应提交 `3f55e1f`） |
+| 同期调试版（`-O0`） | `1010f0d9ae210ffd899a53ed908160886312cd33321c95a49701817a0398d9d`（128,612,832 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → **`9743cf13…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → **`03504011…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`d8e5cea` / `20261202-6`）
+### 当前安装包（`3f55e1f` / `20261202-7`）
+
+本版相对上一版（`9743cf13…` / `20261202-6`）的核心增量：
+
+1. **片上 Tilebuffer 深度边界测试 `depthBounds`（`3f55e1f`）**：
+   - 在 Valhall CSF（`PAN_ARCH >= 10`）上基于片上 `LD_TILE`（`nir_load_tile_image` + `ACCESS_COHERENT`）实现静态及动态（`VK_DYNAMIC_STATE_DEPTH_BOUNDS` / `VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE`）深度边界测试：
+     - 引入按需编译的片元变体 `PANVK_FS_VARIANT_DEPTH_BOUNDS`（仅在静态开启、动态使能或 GPL/无 DS 状态时编译），对常规静态关闭 `depthBounds` 的管线零编译耗时、零运行/Early-Z/HSR 开销；
+     - 在片元入口注入 `panvk_nir_lower_depth_bounds_fs()`，按采样点读取当前深度附件 `FRAG_RESULT_DEPTH` 并与 8 字节 `sysvals.fs.depth_bounds[0..1]` 比较，越界执行 `nir_demote_if` 并通过 `tile_image_z_read` 走 late-ZS，确保未通过边界测试的采样不触发模板/深度更新、颜色写入或遮挡查询计数；
+     - 为无用户片元着色器的纯深度/模板管线增加懒编译内部兜底片元着色器 `dev->depth_bounds.null_fs`；无深度附着时按 Vulkan §27.9 自动跳过；
+     - 在 kbase `api14` 面暴露 `depthBounds = true`（`< 1.4` 自动回退为 `false`）。
+   - **实测门禁（安装态默认 `-O3` & `-O0` Debug 双构建）**：
+     - `dEQP-VK.pipeline.monolithic.depth.format.*depth_bounds*`：**1,704 / 1,704 supported Pass（0 Fail，0 Warnings）**（覆盖 `D16_UNORM` / `X8_D24_UNORM_PACK32` / `D24_UNORM_S8_UINT` / `D32_SFLOAT` / `D32_SFLOAT_S8_UINT` 及模板/general 布局全组合）；
+     - `dEQP-VK.pipeline.fast_linked_library.depth.format.d32_sfloat.*depth_bounds*`（GPL）：**243 / 243 Pass（0 Fail）**；
+     - `dEQP-VK.pipeline.{monolithic,fast_linked_library,pipeline_library}.extended_dynamic_state.*.depth_bounds*`：**48 / 48 supported Pass（0 Fail）**；
+     - 回归：`textureclamp.*` **32/32**、`texturegradclamp.*` **33/33**、`load_store_multisample.*` **156/156**、`shader_viewport_index.*` **33/33**、`clipping.*` **100/100**、双队列时间戳 **64/64（`failures=0/7`）**、`panvk_kbase_enum_probe --live` PASS、`pan-kmod-host` **87/87 OK**；
+     - **Zink 实机解锁（安装态 `-O3`）**：在桌面 OpenGL 3.3（Core + Compatibility）下额外暴露 **`GL_EXT_depth_bounds_test`**；OpenGL 3.3 Core 三深度带（`z = 0.2 / 0.5 / 0.8`）动态 `glDepthBoundsEXT` 像素读回 **PASS（`L=(255,0,0) M=(0,255,0) R=(0,0,255)`）**。
+
+### 上一版（`9743cf13…` / `20261202-6`）已合入的核心特性
 
 本版相对上一版（`1a419da1…` / `20261202-5`）的核心增量：
 
@@ -135,18 +152,18 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`d8e5cea` / `20261202-6` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`3f55e1f` / `20261202-7` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 29 项分类**（较上版减少 1 项：`shaderResourceMinLod` 已转正）：
+- **核心 Feature 默认为 `false` 的 28 项分类**（较上版减少 1 项：`depthBounds` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 23 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（7：`depthBounds`、`pipelineStatisticsQuery`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 22 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（6：`pipelineStatisticsQuery`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
