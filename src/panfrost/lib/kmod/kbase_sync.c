@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "kbase_sync.h"
 
 #include "util/macros.h"

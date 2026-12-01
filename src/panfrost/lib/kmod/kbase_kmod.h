@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef KBASE_KMOD_H
 #define KBASE_KMOD_H
 

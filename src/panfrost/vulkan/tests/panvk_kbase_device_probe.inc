@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #define DEVICE_COOKIE_MAX_SIZE (4u * 1024u * 1024u)
 #define DEVICE_QUEUE_RING_SIZE 65536u
 #define DEVICE_MAP_LEDGER_MAX 512u

@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "drm-uapi/panthor_drm.h"
 #include "genxml/cs_builder.h"
 #include "kmod/kbase_csf.h"

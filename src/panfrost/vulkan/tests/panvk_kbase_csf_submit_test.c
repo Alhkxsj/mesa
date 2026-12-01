@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "panvk_kbase_csf_submit.h"
 #include "panvk_kbase_csf_sync.h"
 #include "panvk_kbase_sync.h"

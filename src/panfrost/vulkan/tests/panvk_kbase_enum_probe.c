@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "panvk_kbase_icd_guard.h"
 #include "drm-uapi/mali_kbase_ioctl.h"
 #include "util/mesa-blake3.h"

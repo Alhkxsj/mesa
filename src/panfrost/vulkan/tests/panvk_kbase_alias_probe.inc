@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #define ALIAS_BACKING_SIZE (512u * 1024u)
 #define ALIAS_TOTAL_SIZE (2u * ALIAS_BACKING_SIZE)
 #define ALIAS_BACKING_PAGES (ALIAS_BACKING_SIZE / 4096u)

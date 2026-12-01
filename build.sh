@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Alhkxsj
+#
 # PanVK kbase (Mali-G925 / CSF) one-click, extensible build, test & packaging script.
 #
 # Quick start:

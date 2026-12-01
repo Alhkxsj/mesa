@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef PANVK_KBASE_ICD_GUARD_H
 #define PANVK_KBASE_ICD_GUARD_H
 

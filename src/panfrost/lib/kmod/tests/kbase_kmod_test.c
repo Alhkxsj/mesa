@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>

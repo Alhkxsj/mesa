@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "panvk_kbase_csf_encode.h"
 #include "genxml/gen_macros.h"
 

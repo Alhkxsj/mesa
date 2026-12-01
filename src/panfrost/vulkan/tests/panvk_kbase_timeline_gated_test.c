@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Timeline semaphore, GPU-side gating probe.
  *
  * The sibling probe (panvk_kbase_timeline_live_test.c) shows the timeline

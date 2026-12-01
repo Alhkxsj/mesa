@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #define _GNU_SOURCE
 
 #include "panvk_kbase_icd_guard.h"

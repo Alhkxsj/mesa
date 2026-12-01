@@ -1,4 +1,9 @@
 /*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * DEAD CODE - no production callers.
  *
  * This module wraps "encode into a private buffer, submit, resolve completion"

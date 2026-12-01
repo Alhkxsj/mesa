@@ -1,4 +1,9 @@
 /*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * DEAD CODE - no production callers.
  *
  * Provides the completion half of the unused panvk_kbase_csf_submit() wrapper:

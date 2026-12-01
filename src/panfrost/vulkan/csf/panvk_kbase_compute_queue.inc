@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #if defined(HAVE_PAN_KMOD_KBASE)
 
 #include <poll.h>

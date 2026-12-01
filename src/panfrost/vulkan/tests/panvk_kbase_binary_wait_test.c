@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Binary semaphore, in-submit wait: host-block and gating probe.
  *
  * The timeline probes show a GPU-side wait gating GPU work.  This one asks the

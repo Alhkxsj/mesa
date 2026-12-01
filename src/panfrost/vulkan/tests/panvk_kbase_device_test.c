@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "panvk_kbase_device.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
