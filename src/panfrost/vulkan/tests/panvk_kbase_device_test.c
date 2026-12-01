@@ -429,6 +429,7 @@ test_policy(void)
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderResourceMinLod = true,
+      .variableMultisampleRate = true,
       .bufferDeviceAddress = true,
       .timelineSemaphore = true,
       .synchronization2 = true,

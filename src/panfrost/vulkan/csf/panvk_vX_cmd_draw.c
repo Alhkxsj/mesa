@@ -2969,6 +2969,41 @@ get_tiler_flags_override(const struct panvk_draw_info *draw)
    return flags_override;
 }
 
+static void flush_tiling(struct panvk_cmd_buffer *cmdbuf);
+static VkResult issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf);
+
+static VkResult
+flush_attachmentless_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+{
+   assert(!cmdbuf->state.gfx.render.bound_attachments);
+
+   if (cmdbuf->state.gfx.render.oq.last !=
+       cmdbuf->state.gfx.occlusion_query.syncobj) {
+      VkResult result = wrap_prev_oq(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+      cmdbuf->state.gfx.render.oq.last = 0;
+   }
+
+   if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+      flush_tiling(cmdbuf);
+      VkResult result = issue_fragment_jobs(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+      cmdbuf->state.gfx.render.oq.chain = 0;
+   }
+
+   memset(&cmdbuf->state.gfx.render.fbds, 0,
+          sizeof(cmdbuf->state.gfx.render.fbds));
+   cmdbuf->state.gfx.render.tiler = 0;
+   cmdbuf->state.gfx.render.maybe_set_tds_provoking_vertex = NULL;
+   cmdbuf->state.gfx.render.maybe_set_fbds_provoking_vertex = NULL;
+   cmdbuf->state.gfx.render.fb.layout.sample_count = 0;
+   cmdbuf->state.gfx.render.fb.layout.tile_size_px = 0;
+   cmdbuf->state.gfx.render.flags &= ~VK_RENDERING_RESUMING_BIT;
+   return VK_SUCCESS;
+}
+
 static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf,
              const struct panvk_draw_info *draw)
@@ -3007,29 +3042,36 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       return result;
 
    if (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable) {
-      ASSERTED const struct pan_fb_layout *fb =
+      const struct pan_fb_layout *fb =
          &cmdbuf->state.gfx.render.fb.layout;
       uint32_t *nr_samples = &cmdbuf->state.gfx.render.fb.nr_samples;
       uint32_t rasterization_samples =
          cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples;
 
-      /* If there's no attachment, we patch nr_samples to match
-       * rasterization_samples, otherwise, we make sure those two numbers match.
-       */
+      /* If there's no attachment, we support variableMultisampleRate by
+       * flushing the current attachment-less render context whenever the
+       * sample count changes (or when a primary command buffer resumes an
+       * attachment-less pass with an unknown prior sample count). */
       if (!cmdbuf->state.gfx.render.bound_attachments) {
          assert(rasterization_samples > 0);
+         if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+             ((fb->sample_count != 0 &&
+               fb->sample_count != rasterization_samples) ||
+              (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))) {
+            result = flush_attachmentless_render_ctx(cmdbuf);
+            if (result != VK_SUCCESS)
+               return result;
+         }
          *nr_samples = rasterization_samples;
       } else {
          assert(rasterization_samples == *nr_samples);
       }
 
-      /* In case we already emitted tiler/framebuffer descriptors, we ensure
-       * that the sample count didn't change
-       * XXX: This currently can happen in case we resume a render pass with no
-       * attachements and without any draw as the FBD is emitted when suspending.
-       */
-      assert(fb->sample_count == 0 ||
-             fb->sample_count == cmdbuf->state.gfx.render.fb.nr_samples);
+      if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+          cmdbuf->state.gfx.render.bound_attachments) {
+         assert(fb->sample_count == 0 ||
+                fb->sample_count == cmdbuf->state.gfx.render.fb.nr_samples);
+      }
    }
 
    if (!inherits_render_ctx(cmdbuf)) {
@@ -5575,6 +5617,20 @@ panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
 {
    if (!(secondary->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
       return VK_SUCCESS;
+
+   if (!primary->state.gfx.render.bound_attachments &&
+       secondary->state.gfx.render.fb.nr_samples > 0) {
+      uint32_t sec_samples = secondary->state.gfx.render.fb.nr_samples;
+      if (primary->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+          ((primary->state.gfx.render.fb.layout.sample_count != 0 &&
+            primary->state.gfx.render.fb.layout.sample_count != sec_samples) ||
+           (primary->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))) {
+         VkResult result = flush_attachmentless_render_ctx(primary);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      primary->state.gfx.render.fb.nr_samples = sec_samples;
+   }
 
    if (!inherits_render_ctx(primary)) {
       enum u_tristate first_provoking_vertex =
