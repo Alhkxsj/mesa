@@ -544,15 +544,31 @@ kbase_compute_cleanup(struct panvk_gpu_queue *queue)
    return true;
 }
 
+#define KBASE_VERTEX_STORES_INITIAL_CHUNKS 32
+
 static struct kbase_kmod_heap *
 kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
+   uint32_t initial_chunks = phys_dev->csf.tiler.initial_chunks;
+
+   /* A tiler-heap OOM in the middle of a render pass makes the firmware
+    * retry the interrupted vertex batch, so a side-effecting vertex shader
+    * runs twice for those vertices.  Pre-sizing to 32 chunks (64 MiB) covers
+    * the 28-chunk Vulkan memory-model vertex passes (improving full
+    * dEQP-VK.memory_model.*.vert* from ~100 fails to 637/640 and
+    * atomic_operations.*vert* to 66/66), while leaving the default
+    * configuration (vertexPipelineStoresAndAtomics=false) at 1 chunk.
+    * Even at 64 chunks a ~0.35% 256-invocation atomicrmw.vert failure remains
+    * on Mali-G925, so the feature stays opt-in only. */
+   if (dev->vk.enabled_features.vertexPipelineStoresAndAtomics)
+      initial_chunks = MAX2(initial_chunks, KBASE_VERTEX_STORES_INITIAL_CHUNKS);
+
    return kbase_kmod_heap_create(dev->kmod.dev, dev->kmod.vm,
                                  phys_dev->csf.tiler.chunk_size,
-                                 phys_dev->csf.tiler.initial_chunks,
+                                 initial_chunks,
                                  phys_dev->csf.tiler.max_chunks,
                                  UINT16_MAX, 0,
                                  panvk_kbase_heap_buf_desc_enabled());
