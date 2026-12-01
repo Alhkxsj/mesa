@@ -49,6 +49,19 @@ struct panvk_xfb_draw_params {
 };
 static_assert(sizeof(struct panvk_xfb_draw_params) == 88,
               "struct panvk_xfb_draw_params layout mismatch");
+
+struct panvk_poly_pos_params {
+   uint64_t src_tri_idx_addr; /* offset 0: total_verts uint32 raw indices */
+   uint64_t out_pos_addr;     /* offset 8: total_verts vec4 clip positions */
+   uint32_t total_verts;      /* offset 16 */
+   int32_t vertex_offset;     /* offset 20 */
+   int32_t first_vertex;      /* offset 24 */
+   uint32_t instance_id;      /* offset 28 */
+   int32_t base_instance;     /* offset 32 */
+   uint32_t draw_id;          /* offset 36 */
+};
+static_assert(sizeof(struct panvk_poly_pos_params) == 40,
+              "struct panvk_poly_pos_params layout mismatch");
 #endif
 
 #if PAN_ARCH < 9
@@ -469,6 +482,8 @@ enum panvk_vs_variant {
 #if PAN_ARCH >= 10
    /* Compute shader variant for VK_EXT_transform_feedback capture */
    PANVK_VS_VARIANT_XFB,
+   /* Position-only compute shader variant for non-solid polygon face culling */
+   PANVK_VS_VARIANT_POLY_POS,
 #endif
 
    PANVK_VS_VARIANTS,
@@ -502,6 +517,7 @@ static const char *panvk_vs_shader_variant_name[] = {
    [PANVK_VS_VARIANT_HW] = NULL,
 #if PAN_ARCH >= 10
    [PANVK_VS_VARIANT_XFB] = "xfb",
+   [PANVK_VS_VARIANT_POLY_POS] = "poly_pos",
 #endif
 };
 
@@ -550,6 +566,17 @@ panvk_shader_xfb_variant(const struct panvk_shader *shader)
 
    const struct panvk_shader_variant *var =
       &shader->variants[PANVK_VS_VARIANT_XFB];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_poly_pos_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_VERTEX)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_VS_VARIANT_POLY_POS];
    return var->bin_size ? var : NULL;
 }
 #endif

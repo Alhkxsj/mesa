@@ -527,6 +527,13 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+#if PAN_ARCH >= 10
+      bool needs_poly_pos =
+         !state->rs || state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
+      _mesa_blake3_update(&blake3_ctx, &needs_poly_pos, sizeof(needs_poly_pos));
+#endif
    }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -1821,6 +1828,178 @@ panvk_nir_lower_vs_to_xfb_cs(nir_shader *nir, const nir_xfb_info *xfb_info)
 
    return true;
 }
+
+struct poly_pos_cs_rewrite_ctx {
+   nir_def *params_addr;
+   nir_def *out_pos_ptr;
+   nir_def *vtx_id;
+   nir_def *inst_idx;
+   nir_def *draw_id;
+};
+
+static bool
+poly_pos_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct poly_pos_cs_rewrite_ctx *ctx = data;
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_raw_vertex_id:
+   case nir_intrinsic_load_vertex_id:
+      nir_def_replace(&intr->def, ctx->vtx_id);
+      return true;
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_vertex: {
+      nir_def *first_vtx = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_poly_pos_params, first_vertex)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, first_vtx);
+      return true;
+   }
+   case nir_intrinsic_load_base_instance: {
+      nir_def *base_inst = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_poly_pos_params, base_instance)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, base_inst);
+      return true;
+   }
+   case nir_intrinsic_load_vertex_id_zero_base: {
+      nir_def *first_vtx = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_poly_pos_params, first_vertex)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, nir_isub(b, ctx->vtx_id, first_vtx));
+      return true;
+   }
+   case nir_intrinsic_load_instance_id:
+      nir_def_replace(&intr->def, ctx->inst_idx);
+      return true;
+   case nir_intrinsic_load_draw_id:
+      nir_def_replace(&intr->def, ctx->draw_id);
+      return true;
+   case nir_intrinsic_load_view_index:
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_view_output: {
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      unsigned off_slots = nir_src_as_uint(*nir_get_io_offset_src(intr));
+      unsigned loc = sem.location + off_slots;
+      if (loc == VARYING_SLOT_POS) {
+         unsigned comp = nir_intrinsic_component(intr);
+         unsigned write_mask = nir_intrinsic_write_mask(intr);
+         nir_def *src = intr->src[0].ssa;
+         if (src->bit_size == 32) {
+            for (unsigned c = 0; c < src->num_components; c++) {
+               if (!(write_mask & BITFIELD_BIT(c)))
+                  continue;
+               unsigned dst_c = comp + c;
+               if (dst_c >= 4)
+                  continue;
+               nir_store_global(
+                  b, nir_channel(b, src, c),
+                  nir_iadd_imm(b, ctx->out_pos_ptr, dst_c * sizeof(float)),
+                  .align_mul = 4);
+            }
+         }
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+panvk_nir_lower_vs_to_poly_pos_cs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *params_addr = load_sysval(&b, graphics, 64, vs.xfb_params);
+   nir_def *global_id =
+      nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *total_verts = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, total_verts)),
+      .align_mul = 4);
+
+   nir_if *outer_if = nir_push_if(&b, nir_ult(&b, global_id, total_verts));
+
+   nir_def *src_idx_addr = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, src_tri_idx_addr)),
+      .align_mul = 8);
+   nir_def *out_pos_base = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, out_pos_addr)),
+      .align_mul = 8);
+   nir_def *vertex_offset = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, vertex_offset)),
+      .align_mul = 4);
+   nir_def *inst_idx = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, instance_id)),
+      .align_mul = 4);
+   nir_def *draw_id = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_poly_pos_params, draw_id)),
+      .align_mul = 4);
+
+   nir_def *raw_idx = nir_load_global(
+      &b, 1, 32,
+      nir_iadd(&b, src_idx_addr,
+               nir_u2u64(&b, nir_imul_imm(&b, global_id, sizeof(uint32_t)))),
+      .align_mul = 4);
+   nir_def *vtx_id = nir_iadd(&b, raw_idx, vertex_offset);
+
+   nir_def *out_pos_ptr = nir_iadd(
+      &b, out_pos_base,
+      nir_u2u64(&b, nir_imul_imm(&b, global_id, 4 * sizeof(float))));
+
+   /* Default gl_Position to (0, 0, 0, 1) in case VS only writes partial components */
+   nir_store_global(&b,
+                    nir_vec4(&b, nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 1.0f)),
+                    out_pos_ptr, .align_mul = 16);
+
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, outer_if);
+
+   nir_progress(true, impl, nir_metadata_none);
+
+   struct poly_pos_cs_rewrite_ctx ctx = {
+      .params_addr = params_addr,
+      .out_pos_ptr = out_pos_ptr,
+      .vtx_id = vtx_id,
+      .inst_idx = inst_idx,
+      .draw_id = draw_id,
+   };
+   nir_shader_intrinsics_pass(nir, poly_pos_cs_rewrite_intr, nir_metadata_none,
+                              &ctx);
+
+   return true;
+}
 #endif
 
 static VkResult
@@ -1867,6 +2046,12 @@ panvk_compile_shader(struct panvk_device *dev,
          info->nir->xfb_info != NULL && info->nir->xfb_info->output_count > 0;
       const nir_xfb_info *xfb_info = has_xfb ? info->nir->xfb_info : NULL;
       nir_shader *xfb_nir = has_xfb ? nir_shader_clone(NULL, info->nir) : NULL;
+
+      const bool needs_poly_pos =
+         !state || !state->rs || state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
+      nir_shader *poly_pos_nir =
+         needs_poly_pos ? nir_shader_clone(NULL, info->nir) : NULL;
 
       if (has_xfb) {
          shader->xfb.buffers_written = xfb_info->buffers_written;
@@ -1949,6 +2134,7 @@ panvk_compile_shader(struct panvk_device *dev,
          if (result != VK_SUCCESS) {
 #if PAN_ARCH >= 10
             ralloc_free(xfb_nir);
+            ralloc_free(poly_pos_nir);
 #endif
             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
             return result;
@@ -2015,6 +2201,73 @@ panvk_compile_shader(struct panvk_device *dev,
                                     state, NULL, &shader->desc_info,
                                     xfb_variant);
          ralloc_free(xfb_nir);
+
+         if (result != VK_SUCCESS) {
+            ralloc_free(poly_pos_nir);
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return result;
+         }
+      }
+
+      if (needs_poly_pos) {
+         struct panvk_shader_variant *poly_variant =
+            &shader->variants[PANVK_VS_VARIANT_POLY_POS];
+         struct panvk_shader_desc_info poly_desc_info = {0};
+
+         panvk_lower_nir(dev, poly_pos_nir, info->set_layout_count,
+                         info->set_layouts, info->robustness,
+                         state, &poly_desc_info, false);
+
+         nir_foreach_shader_in_variable(var, poly_pos_nir) {
+            assert(var->data.location >= VERT_ATTRIB_GENERIC0 &&
+                   var->data.location <= VERT_ATTRIB_GENERIC15);
+            var->data.driver_location =
+               var->data.location - VERT_ATTRIB_GENERIC0;
+         }
+         nir_assign_io_var_locations(poly_pos_nir, nir_var_shader_out);
+         NIR_PASS(_, poly_pos_nir, nir_lower_var_copies);
+         NIR_PASS(_, poly_pos_nir, nir_lower_indirect_derefs_to_if_else_trees,
+                  nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
+         NIR_PASS(_, poly_pos_nir, nir_lower_io,
+                  nir_var_shader_in | nir_var_shader_out, glsl_type_size,
+                  nir_lower_io_use_interpolated_input_intrinsics);
+         NIR_PASS(_, poly_pos_nir, nir_opt_constant_folding);
+         NIR_PASS(_, poly_pos_nir, pan_nir_lower_vs_inputs);
+
+         poly_pos_nir->info.stage = MESA_SHADER_COMPUTE;
+         poly_pos_nir->info.workgroup_size[0] = 64;
+         poly_pos_nir->info.workgroup_size[1] = 1;
+         poly_pos_nir->info.workgroup_size[2] = 1;
+         poly_pos_nir->info.workgroup_size_variable = false;
+         poly_pos_nir->info.has_transform_feedback_varyings = false;
+         poly_pos_nir->info.inputs_read = 0;
+         poly_pos_nir->info.outputs_written = 0;
+         ralloc_free(poly_pos_nir->xfb_info);
+         poly_pos_nir->xfb_info = NULL;
+         poly_pos_nir->options = pan_get_nir_shader_compiler_options(
+            PAN_ARCH, MESA_SHADER_COMPUTE, false);
+
+         NIR_PASS(_, poly_pos_nir, panvk_nir_lower_vs_to_poly_pos_cs);
+
+         nir_lower_compute_system_values_options cs_opts = {
+            .has_base_workgroup_id = false,
+         };
+         NIR_PASS(_, poly_pos_nir, nir_lower_compute_system_values, &cs_opts);
+         NIR_PASS(_, poly_pos_nir, nir_opt_dce);
+         NIR_PASS(_, poly_pos_nir, nir_remove_dead_variables,
+                  nir_var_shader_in | nir_var_shader_out, NULL);
+         NIR_PASS(_, poly_pos_nir, nir_opt_constant_folding);
+         poly_pos_nir->info.writes_memory = true;
+
+         struct pan_compile_inputs poly_inputs = inputs;
+         poly_inputs.varying_layout = NULL;
+         poly_inputs.view_mask = 0;
+
+         poly_variant->own_bin = true;
+         result = panvk_compile_nir(dev, poly_pos_nir, info->flags, &poly_inputs,
+                                    state, NULL, &shader->desc_info,
+                                    poly_variant);
+         ralloc_free(poly_pos_nir);
 
          if (result != VK_SUCCESS) {
             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);

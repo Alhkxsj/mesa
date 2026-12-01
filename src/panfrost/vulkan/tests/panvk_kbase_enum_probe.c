@@ -1579,8 +1579,9 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
             optional -= 24;
          }
          if (api >= VK_API_VERSION_1_4) {
-            CHECK(features.alphaToOne && features.inheritedQueries);
-            optional -= 2;
+            CHECK(features.alphaToOne && features.inheritedQueries &&
+                  features.fillModeNonSolid);
+            optional -= 3;
          }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);

@@ -469,6 +469,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->textureCompressionASTC_LDR = api12;
       features->occlusionQueryPrecise = api12;
       features->inheritedQueries = api14;
+      features->fillModeNonSolid = api14;
       features->shaderImageGatherExtended = api12;
       features->shaderStorageImageExtendedFormats = api12;
       features->shaderStorageImageReadWithoutFormat = api12;
@@ -601,6 +602,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->internallySynchronizedQueues = api14;
 
       features->extendedDynamicState3DepthClampEnable = api14;
+      features->extendedDynamicState3PolygonMode = api14;
       features->extendedDynamicState3RasterizationSamples = api14;
       features->extendedDynamicState3SampleMask = api14;
       features->extendedDynamicState3AlphaToCoverageEnable = api14;
@@ -740,6 +742,9 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
     * UINT32_MAX.  The generic INT64_MAX advertisement is only truthful for a
     * 64-bit payload, so scope the limit to the width kbase actually has. */
    properties->maxTimelineSemaphoreValueDifference = UINT32_MAX;
+
+   if (properties->apiVersion < VK_API_VERSION_1_4)
+      properties->polygonModePointSize = false;
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {
       /* On apiVersion1.0/1.1 rollback surfaces, wideLines, largePoints and

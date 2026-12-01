@@ -168,6 +168,12 @@ struct panvk_device {
    } xfb;
 
    struct {
+      simple_mtx_t lock;
+      struct vk_shader *tri_extract_shader;
+      struct vk_shader *cull_emit_shader;
+   } poly;
+
+   struct {
       struct pandecode_context *decode_ctx;
    } debug;
 
