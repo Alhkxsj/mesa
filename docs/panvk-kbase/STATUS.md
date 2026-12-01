@@ -4,15 +4,27 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `b18bf026650f711e70ecf72d389b85e4ab1319ec68a5a3a9bdb36e2f31c48b20`（20,966,088 bytes，对应本地提交 `8db13f5`） |
-| 同期调试版（`-O0`） | `b81ee719631290f79a79db2cf5cc58b90a78e82eeef9ca9ad7e142e3b3039958`（128,439,312 bytes） |
+| 当前 Pin（`-O3` 性能版） | `330866896061cdb2ca67bd6197598f2cd9ddc1b69c5d8f18322bcf6c09efb80f`（20,967,264 bytes，对应本地提交 `69d3b40`） |
+| 同期调试版（`-O0`） | `1edda2d82565436b011f6bff36a42d7168406e28e9e82cf36cc2c5ab2f5c6e6f`（128,460,152 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`../mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → **`b18bf026…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → **`33086689…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 相对上一版（`a57e466d…` / `20261202-1`）的核心增量
+### 相对上一版（`b18bf026…` / `20261202-2`）的核心增量
+
+1. **GPU 原生 `shaderCullDistance`（`69d3b40`）**：
+   - 复用并扩展 CSF（`PAN_ARCH >= 10`）上的 `PANVK_VS_VARIANT_POLY_POS` / `panvk_poly_tri_extract` / `panvk_poly_cull_emit` GPU 管线，支持全部 6 种基础图元拓扑（`POINTS`/`LINES`/`LINE_STRIP`/`TRIANGLES`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`）与 `FIRST`/`LAST` provoking vertex，在片元前按 Vulkan 规范精确完成每图元全顶点 `< 0.0` 剔除（`-0.0` 与 `NaN` 不误剔除）。
+   - 严格区分合并存储于 `VARYING_SLOT_CLIP_DIST0/1` 中的 `gl_ClipDistance` 与 `gl_CullDistance` 平面索引（FS 仅对 `clip_dist_count` 平面执行 `nir_demote_if`，同时完整透传 `gl_CullDistance` 供 FS 读回），对未声明 `gl_CullDistance` 的常规着色器零开销。
+   - 默认在 `api14` 面启用 `shaderCullDistance = true`、`maxCullDistances = 8`、`maxCombinedClipAndCullDistances = 8`（`< 1.4` 回退自动清零）。
+   - **实测门禁（安装态默认 `-O3` & `-O0` Debug）**：
+     - `dEQP-VK.clipping.*` 从 71 例跃升至 **100 / 100 Pass（0 Fail，0 Warnings）**（全量顶点阶段 `clip_cull_distance`、`*_fragmentshader_read`、`*_dynamic_index` 与 `negative_and_non_negative_cull_distance` 全过）；
+     - 额外联动解锁 54 例 `transform_feedback` 组合用例：`dEQP-VK.transform_feedback.simple.*` 从 273 例跃升至 **327 / 327 Pass（0 Fail）**；
+     - 回归：`rasterization.culling.*` **42/42**、`extended_dynamic_state.*.polygon_mode_*` **48/48**、双队列时间戳 **64/64（`failures=0/7`）**、`pan-kmod-host` **87/87 OK**；
+     - **Zink 实机解锁**：在 OpenGL 3.3（Core + Compatibility）下额外暴露 **`GL_ARB_cull_distance`**（OpenGL 4.5 核心扩展），继续保持零 Zink 基础要求缺失告警。
+
+### 上一版（`b18bf026…` / `20261202-2`）已合入的核心特性
 
 1. **GPU 原生 `fillModeNonSolid` + `extendedDynamicState3PolygonMode` + `polygonModePointSize`（`8db13f5`）**：
    - 在 CSF（`PAN_ARCH >= 10`）上实现完整的非实心多边形（`VK_POLYGON_MODE_LINE` / `VK_POLYGON_MODE_POINT`）GPU 管线，对常规 `VK_POLYGON_MODE_FILL` 零编译/零运行开销：
@@ -74,14 +86,14 @@
 - **Vulkan 1.1–1.4 直接提升扩展**：**84 / 86（97.7%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**79 / 81**（仅缺 `VK_EXT_shader_viewport_index_layer`［硬件具备，待接多视口索引］与 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 34 项分类**（较上版减少 1 项：`fillModeNonSolid` 已转正）：
+- **核心 Feature 默认为 `false` 的 33 项分类**（较上版减少 1 项：`shaderCullDistance` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 28 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`shaderOutputViewportIndex` / `multiViewport`（2）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（10：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderCullDistance`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 27 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`shaderOutputViewportIndex` / `multiViewport`（2）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（9：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
@@ -90,5 +102,5 @@
 1. **`vertexPipelineStoresAndAtomics`（已定位硬件根因并优化 opt-in，仍保持默认关闭）**：
    - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
    - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
-2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，且**基础 Zink 要求 100% 满足（零告警）**；若未来需要继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项依次为 `shaderResourceMinLod`、`shaderCullDistance`、`multiViewport`、`geometryShader`、`tessellationShader`（以及桌面 GL 4.0 所需的 `shaderFloat64`，Mali-G925 硅片无原生 FP64 需软件模拟）。
+2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30，含 `GL_ARB_cull_distance`）与 OpenGL ES 3.1（GLSL ES 3.10）**，且**基础 Zink 要求 100% 满足（零告警）**；若未来需要继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项依次为 `multiViewport`、`geometryShader`、`tessellationShader`（以及桌面 GL 4.0 所需的 `shaderFloat64`，Mali-G925 硅片无原生 FP64 需软件模拟）。
 3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
