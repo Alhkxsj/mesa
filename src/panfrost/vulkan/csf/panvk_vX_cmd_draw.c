@@ -11,7 +11,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "genxml/gen_macros.h"
 
 #include "drm-uapi/panthor_drm.h"
@@ -26,6 +30,7 @@
 #include "panvk_cmd_precomp.h"
 #include "panvk_cmd_ts.h"
 #include "panvk_device.h"
+#include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
@@ -58,6 +63,48 @@ cmdbuf_skips_gpu_heap_ops(const struct panvk_cmd_buffer *cmdbuf)
 {
    const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    return panvk_device_uses_kbase(dev);
+}
+
+static inline bool
+cmdbuf_emits_gpu_heap_ops(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   return !cmdbuf_skips_gpu_heap_ops(cmdbuf) ||
+          panvk_device_kbase_heap_ops(dev);
+}
+
+/* 单变量探针（heap-ops-dynamic-20261102）：在全量堆操作基础上单独抑制某一侧。 */
+static inline bool
+cmdbuf_emits_gpu_vt_end(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   return cmdbuf_emits_gpu_heap_ops(cmdbuf) &&
+          !panvk_device_kbase_heap_ops_no_vt_end(dev);
+}
+
+static inline bool
+cmdbuf_emits_gpu_finish_fragment(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   return cmdbuf_emits_gpu_heap_ops(cmdbuf) &&
+          !panvk_device_kbase_heap_ops_no_frag(dev);
+}
+
+/* 单变量探针（heap-op-timing-20261102）：堆操作发射时序的两个开关。 */
+static inline bool
+cmdbuf_emits_gpu_vt_start_lead(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   return cmdbuf_emits_gpu_vt_end(cmdbuf) &&
+          panvk_device_kbase_heap_vt_start_lead(dev);
+}
+
+static inline bool
+cmdbuf_uses_gpu_vt_end_sync(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   return cmdbuf_emits_gpu_vt_end(cmdbuf) &&
+          panvk_device_kbase_heap_vt_end_sync(dev);
 }
 
 static bool
@@ -1430,7 +1477,10 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
    cs_next_iter_sb(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER,
                    cs_scratch_reg_tuple(b, 0, 2));
 
-   cs_vt_start(b, cs_now());
+   if (!cmdbuf_emits_gpu_vt_start_lead(cmdbuf) ||
+       !panvk_device_kbase_heap_vt_start_take(
+          to_panvk_device(cmdbuf->vk.base.device)))
+      cs_vt_start(b, cs_now());
    return VK_SUCCESS;
 }
 
@@ -2423,23 +2473,26 @@ wrap_prev_oq(struct panvk_cmd_buffer *cmdbuf)
 static VkResult
 prepare_oq(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (!gfx_state_dirty(cmdbuf, OQ) ||
-       cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED ||
-       cmdbuf->state.gfx.occlusion_query.syncobj ==
-          cmdbuf->state.gfx.render.oq.last)
+   if (cmdbuf->state.gfx.occlusion_query.inherited ||
+       !gfx_state_dirty(cmdbuf, OQ) ||
+       cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED)
       return VK_SUCCESS;
 
-   VkResult result = wrap_prev_oq(cmdbuf);
-   if (result)
-      return result;
+   if (cmdbuf->state.gfx.occlusion_query.syncobj !=
+       cmdbuf->state.gfx.render.oq.last) {
+      VkResult result = wrap_prev_oq(cmdbuf);
+      if (result)
+         return result;
+
+      cmdbuf->state.gfx.render.oq.last =
+         cmdbuf->state.gfx.occlusion_query.syncobj;
+   }
 
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    cs_move64_to(b, cs_sr_reg64(b, IDVS, OQ),
                 cmdbuf->state.gfx.occlusion_query.ptr);
 
-   cmdbuf->state.gfx.render.oq.last =
-      cmdbuf->state.gfx.occlusion_query.syncobj;
    return VK_SUCCESS;
 }
 
@@ -3132,6 +3185,12 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
 #endif
    }
 
+   struct cs_index draw_id_reg = cs_undef();
+   if (draw->draw_id != 0) {
+      draw_id_reg = cs_scratch_reg32(b, 5);
+      cs_move32_to(b, draw_id_reg, draw->draw_id);
+   }
+
    panvk_cond_render(cmdbuf, b)
    {
       if (idvs_count > 1 || dynamic_idvs_count) {
@@ -3155,13 +3214,13 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
          cs_while(b, MALI_CS_CONDITION_GREATER, counter_reg) {
 #if PAN_ARCH >= 12
             cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
-                               flags_override.opaque[0], true, cs_undef(),
+                               flags_override.opaque[0], true, draw_id_reg,
                                MALI_IDVS_SHADING_MODE_EARLY);
 #else
             cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                               flags_override.opaque[0], true,
                               cs_shader_res_sel(0, 0, 1, 0),
-                              cs_shader_res_sel(2, 2, 2, 0), cs_undef());
+                              cs_shader_res_sel(2, 2, 2, 0), draw_id_reg);
 #endif
 
             cs_add_imm32(b, counter_reg, counter_reg, -1);
@@ -3181,13 +3240,13 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
       } else {
 #if PAN_ARCH >= 12
          cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
-                            flags_override.opaque[0], true, cs_undef(),
+                            flags_override.opaque[0], true, draw_id_reg,
                             MALI_IDVS_SHADING_MODE_EARLY);
 #else
          cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                            flags_override.opaque[0], true,
                            cs_shader_res_sel(0, 0, 1, 0),
-                           cs_shader_res_sel(2, 2, 2, 0), cs_undef());
+                           cs_shader_res_sel(2, 2, 2, 0), draw_id_reg);
 #endif
       }
    }
@@ -3470,6 +3529,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
    VkResult result;
 
+   /* Counted for the kbase per-generation tiler-heap budget; an indirect draw
+    * is charged its upper bound and skipped draws are charged too, so the
+    * estimate can only overshoot (renewing earlier, never later). */
+   cmdbuf->state.draw_count++;
+   if (draw.indirect.buffer_dev_addr)
+      cmdbuf->state.draw_count += draw.indirect.draw_count;
+
    /* If there's no vertex shader, we can skip the draw. */
    if (!panvk_priv_mem_check_alloc(vs->spd))
       return;
@@ -3530,7 +3596,61 @@ panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
          return result;
    }
 
-   return prepare_oq(primary);
+   if (primary->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED)
+      return prepare_oq(primary);
+
+   if (secondary->state.gfx.occlusion_query.inherited) {
+      struct cs_builder *b =
+         panvk_get_cs_builder(primary, PANVK_SUBQUEUE_VERTEX_TILER);
+      cs_add_imm64(b, cs_sr_reg64(b, IDVS, OQ), cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context, render.dummy_oq));
+      gfx_state_set_dirty(primary, OQ);
+   }
+
+   return VK_SUCCESS;
+}
+
+/* Read-only command/resource diagnostics, enabled only with
+ * PANVK_KBASE_DIAG_RES=1.  Nothing here feeds a decision. */
+static bool
+panvk_diag_res(void)
+{
+   static int state = -1;
+   if (state < 0) {
+      const char *v = getenv("PANVK_KBASE_DIAG_RES");
+      state = v && *v && strcmp(v, "0") != 0;
+   }
+   return state != 0;
+}
+
+static void
+panvk_diag_cmd_draw(uint32_t vertexCount, uint32_t instanceCount)
+{
+   if (!panvk_diag_res())
+      return;
+   fprintf(stderr, "KBASE_DIAG_CMD draw verts=%u inst=%u\n",
+           vertexCount, instanceCount);
+}
+
+static void
+panvk_diag_render_target(const VkRenderingInfo *ri)
+{
+   if (!panvk_diag_res() || !ri)
+      return;
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      VkImageView iv = ri->pColorAttachments[i].imageView;
+      if (iv == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(panvk_image_view, view, iv);
+      struct panvk_image *img = (struct panvk_image *)view->vk.image;
+      struct panvk_device_memory *mem = img->planes[0].mem;
+      fprintf(stderr,
+              "KBASE_DIAG_RT idx=%u loadOp=%d dev=0x%" PRIx64
+              " mem_host=%p mem_off=%" PRIu64 "\n",
+              i, (int)ri->pColorAttachments[i].loadOp,
+              mem ? mem->addr.dev : 0, mem ? mem->addr.host : NULL,
+              img->planes[0].mem_offset);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3539,6 +3659,7 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                         uint32_t firstInstance)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_diag_cmd_draw(vertexCount, instanceCount);
 
    if (instanceCount == 0 || vertexCount == 0)
       return;
@@ -3587,6 +3708,71 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    };
 
    panvk_cmd_draw(cmdbuf, draw);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
+                                uint32_t drawCount,
+                                const VkMultiDrawInfoEXT *pVertexInfo,
+                                uint32_t instanceCount,
+                                uint32_t firstInstance,
+                                uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (drawCount == 0 || instanceCount == 0)
+      return;
+
+   assert(firstInstance < INT32_MAX);
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw(info, i, pVertexInfo, drawCount, stride) {
+      if (info->vertexCount == 0)
+         continue;
+      assert(info->firstVertex < INT32_MAX);
+      struct panvk_draw_info draw = {
+         .vertex.base = info->firstVertex,
+         .vertex.count = info->vertexCount,
+         .instance.base = firstInstance,
+         .instance.count = instanceCount,
+         .prim = panvk_get_client_prim(cmdbuf),
+         .draw_id = i,
+      };
+      panvk_cmd_draw(cmdbuf, draw);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer,
+                                       uint32_t drawCount,
+                                       const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                                       uint32_t instanceCount,
+                                       uint32_t firstInstance,
+                                       uint32_t stride,
+                                       const int32_t *pVertexOffset)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (drawCount == 0 || instanceCount == 0)
+      return;
+
+   assert(firstInstance < INT32_MAX);
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw_indexed(info, i, pIndexInfo, drawCount, stride) {
+      if (info->indexCount == 0)
+         continue;
+      struct panvk_draw_info draw = {
+         .index = panvk_draw_info_index(cmdbuf, info->firstIndex),
+         .vertex.base = pVertexOffset ? *pVertexOffset : info->vertexOffset,
+         .vertex.count = info->indexCount,
+         .instance.count = instanceCount,
+         .instance.base = firstInstance,
+         .prim = panvk_get_client_prim(cmdbuf),
+         .draw_id = i,
+      };
+      panvk_cmd_draw(cmdbuf, draw);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3854,6 +4040,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                   const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_diag_render_target(pRenderingInfo);
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
    /* patch rendering info in-place for Android efr support */
@@ -4233,8 +4420,16 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
                 offsetof(struct panvk_cs_subqueue_context, syncobjs));
 
    cs_move64_to(b, add_val, 1);
-   if (!cmdbuf_skips_gpu_heap_ops(cmdbuf))
-      cs_vt_end(b, cs_defer_indirect());
+   if (cmdbuf_emits_gpu_vt_end(cmdbuf))
+      cs_vt_end(b, cmdbuf_uses_gpu_vt_end_sync(cmdbuf) ? cs_now()
+                                                       : cs_defer_indirect());
+   if (cmdbuf_emits_gpu_vt_start_lead(cmdbuf)) {
+      /* 探针：预发下一 renderpass 的 VT_STARTED，压掉 E(r)→S(r+1) 的
+       * vt_end == vt_start 非法窗口。 */
+      cs_vt_start(b, cs_now());
+      panvk_device_kbase_heap_vt_start_prepaid_inc(
+         to_panvk_device(cmdbuf->vk.base.device));
+   }
    panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
                           MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
                           cs_defer_indirect());
@@ -4251,7 +4446,7 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
    cs_move64_to(b, add_val, 1);
 
    cs_match_iter_sb(b, x, iter_sb, cmp_scratch) {
-      if (!cmdbuf_skips_gpu_heap_ops(cmdbuf))
+      if (cmdbuf_emits_gpu_vt_end(cmdbuf))
          cs_vt_end(b, cs_defer(SB_WAIT_ITER(x), SB_ID(DEFERRED_SYNC)));
       panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
                              MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
@@ -4668,10 +4863,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
          cs_defer(SB_WAIT_ITER(sb_upd_ctx.cur_sb), SB_ITER(sb_upd_ctx.next_sb));
 #endif
 
-      if (!cmdbuf_skips_gpu_heap_ops(cmdbuf) && td_count == 1) {
+      if (cmdbuf_emits_gpu_finish_fragment(cmdbuf) && td_count == 1) {
          cs_load_to(b, completed, cur_tiler, BITFIELD_MASK(4), 40);
          cs_finish_fragment(b, true, completed_top, completed_bottom, async);
-      } else if (!cmdbuf_skips_gpu_heap_ops(cmdbuf) && td_count > 1) {
+      } else if (cmdbuf_emits_gpu_finish_fragment(cmdbuf) && td_count > 1) {
          cs_while(b, MALI_CS_CONDITION_GREATER, tiler_count) {
             cs_load_to(b, completed, cur_tiler, BITFIELD_MASK(4), 40);
             cs_finish_fragment(b, false, completed_top, completed_bottom,
@@ -4814,6 +5009,8 @@ panvk_per_arch(CmdEndRendering2KHR)(
    VkCommandBuffer commandBuffer,
    UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
+   if (panvk_diag_res())
+      fprintf(stderr, "KBASE_DIAG_END_RENDERING\n");
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
    VkResult result;
@@ -4851,6 +5048,8 @@ panvk_per_arch(CmdEndRendering2KHR)(
       }
 
       if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+         if (panvk_diag_res())
+            fprintf(stderr, "KBASE_DIAG_FLUSH_TILING\n");
          flush_tiling(cmdbuf);
          issue_fragment_jobs(cmdbuf);
 

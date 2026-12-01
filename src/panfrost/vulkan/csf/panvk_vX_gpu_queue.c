@@ -1395,8 +1395,14 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    struct panvk_gpu_queue *kqueue =
       container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *kdev = to_panvk_device(vk_queue->base.device);
-   if (panvk_device_uses_kbase(kdev))
-      return kbase_compute_submit(kqueue, vk_submit);
+   if (panvk_device_uses_kbase(kdev)) {
+      if (kdev->kbase.event_scheduler_initialized)
+         simple_mtx_lock(&kdev->kbase.event_lock);
+      VkResult kbase_result = kbase_compute_submit(kqueue, vk_submit);
+      if (kdev->kbase.event_scheduler_initialized)
+         simple_mtx_unlock(&kdev->kbase.event_lock);
+      return kbase_result;
+   }
 #endif
 
    if (vk_queue_submit_has_bind(vk_submit)) {
@@ -1468,11 +1474,42 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *dev,
 
 #if defined(HAVE_PAN_KMOD_KBASE)
    if (panvk_device_uses_kbase(dev)) {
-      result = kbase_compute_init(queue);
+      const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+         vk_find_struct_const(create_info->pNext,
+                              DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+      const VkQueueGlobalPriorityKHR vk_priority =
+         priority_info ? priority_info->globalPriority
+                       : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+      uint8_t kbase_priority = 1; /* BASE_QUEUE_GROUP_PRIORITY_MEDIUM */
+      switch (vk_priority) {
+      case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR:
+         kbase_priority = 0; /* BASE_QUEUE_GROUP_PRIORITY_HIGH */
+         break;
+      case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
+         kbase_priority = 1; /* BASE_QUEUE_GROUP_PRIORITY_MEDIUM */
+         break;
+      case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
+         kbase_priority = 2; /* BASE_QUEUE_GROUP_PRIORITY_LOW */
+         break;
+      case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR:
+         kbase_priority = 3; /* BASE_QUEUE_GROUP_PRIORITY_REALTIME */
+         break;
+      default:
+         break;
+      }
+      result = kbase_compute_init_with_priority(queue, kbase_priority);
       if (result != VK_SUCCESS) {
          if (!kbase_compute_cleanup(queue))
             return vk_queue_set_lost(&queue->vk, "kbase queue initialization could not stop");
          goto err_finish_queue;
+      }
+      kbase_event_queue_init(queue);
+      if (dev->kbase.event_scheduler_initialized) {
+         simple_mtx_lock(&dev->kbase.event_lock);
+         list_addtail(&queue->kbase.event.device_link,
+                      &dev->kbase.event_queues);
+         queue->kbase.event.registered = true;
+         simple_mtx_unlock(&dev->kbase.event_lock);
       }
       queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
       *out_queue = &queue->vk;
@@ -1533,7 +1570,16 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
 
 #if defined(HAVE_PAN_KMOD_KBASE)
    if (panvk_device_uses_kbase(dev)) {
-      if (!kbase_compute_cleanup(queue)) {
+      if (dev->kbase.event_scheduler_initialized)
+         simple_mtx_lock(&dev->kbase.event_lock);
+      if (queue->kbase.event.registered) {
+         list_del(&queue->kbase.event.device_link);
+         queue->kbase.event.registered = false;
+      }
+      bool cleaned = kbase_compute_cleanup(queue);
+      if (dev->kbase.event_scheduler_initialized)
+         simple_mtx_unlock(&dev->kbase.event_lock);
+      if (!cleaned) {
          vk_queue_set_lost(&queue->vk, "kbase queue could not stop");
          return;
       }
@@ -1558,7 +1604,7 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 #if defined(HAVE_PAN_KMOD_KBASE)
    if (panvk_device_uses_kbase(dev)) {
-      if (kbase_csf_context_status(dev->kbase.ctx))
+      if (kbase_csf_context_status_fast(dev->kbase.ctx))
          return vk_queue_set_lost(vk_queue, "kbase CSF context lost");
       return VK_SUCCESS;
    }

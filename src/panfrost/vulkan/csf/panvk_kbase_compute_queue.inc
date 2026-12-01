@@ -1,21 +1,137 @@
 #if defined(HAVE_PAN_KMOD_KBASE)
 
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
+#include "util/os_time.h"
+
+#include "panvk_kbase_device.h"
+#include "panvk_event.h"
+
+#include "vk_sync_timeline.h"
+
+static void kbase_event_queue_cleanup(struct panvk_gpu_queue *queue);
+
+/* 换新代价隐藏（heap-renewal-hiding-20261102）P-1 计时探针：只打印、不改行为。 */
+static bool
+kbase_hide_timing_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = getenv("PANVK_KBASE_HIDE_TIMING") != NULL;
+   return enabled;
+}
+
+/* ts-query-promote-20261104：含 timestamp 写入的命令缓冲在 kbase 提交路径上已验证可用
+ * （E1 oracle + CTS 32 例），故该项默认不再参与守卫拒绝；设回滚 token 可恢复旧行为。 */
+static bool
+kbase_ts_query_reject(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = getenv("PANVK_KBASE_TS_QUERY_REJECT") != NULL;
+   return enabled;
+}
+
+/* 换新代价隐藏 B（heap-renewal-hiding-20261102）：旧堆的销毁（TERM 归还整代分块页，
+ * 实测 p50 ≈ 104 ms，见阶段 README §5.1）从提交路径挪到后台线程；线程句柄由队列持有，
+ * `kbase_compute_cleanup()` 时 join。销毁失败只落 stderr。 */
+static int
+kbase_heap_retire_thread(void *arg)
+{
+   struct kbase_kmod_heap *heap = arg;
+   const uint64_t t0 = kbase_hide_timing_enabled() ? os_time_get_nano() : 0;
+   const int err = kbase_kmod_heap_destroy(heap);
+   if (kbase_hide_timing_enabled())
+      fprintf(stderr, "KBASE_HIDE_TIMING destroy_thread_us=%llu\n",
+              (unsigned long long)((os_time_get_nano() - t0) / 1000));
+   if (err)
+      fprintf(stderr, "KBASE_HIDE_RETIRE_FAIL errno=%d (%s)\n", errno,
+              strerror(errno));
+   return 0;
+}
+
+static bool
+kbase_retire_heap_async(struct panvk_gpu_queue *queue,
+                        struct kbase_kmod_heap *heap)
+{
+   /* 上一次的销毁线程未收 ⇒ 先 join（销毁间隔 ≥ 一个世代，正常为已完成）。 */
+   if (queue->kbase.retire_thread_valid) {
+      const uint64_t join_t0 =
+         kbase_hide_timing_enabled() ? os_time_get_nano() : 0;
+      thrd_join(queue->kbase.retire_thread, NULL);
+      if (kbase_hide_timing_enabled())
+         fprintf(stderr, "KBASE_HIDE_TIMING join_us=%llu\n",
+                 (unsigned long long)((os_time_get_nano() - join_t0) / 1000));
+      queue->kbase.retire_thread_valid = false;
+   }
+   if (thrd_create(&queue->kbase.retire_thread, kbase_heap_retire_thread,
+                   heap) != thrd_success)
+      return false;
+   queue->kbase.retire_thread_valid = true;
+   return true;
+}
+
+#define KBASE_TIMELINE_MAX_SUBMIT_SYNCS 16
+/* The CALL-time GPU wait list carries both timeline payload waits and the
+ * counter waits a binary semaphore's armed completion describes, so it is
+ * larger than the number of timeline syncs a submission may name. */
+#define KBASE_MAX_SUBMIT_GPU_WAITS 32
+
 struct kbase_compute_entry {
-   uint64_t commands[128];
+   uint64_t commands[512];
    uint32_t size;
    uint32_t subqueue;
    uint64_t target;
    uint64_t stream;
    uint32_t stream_size;
    const uint64_t *stream_cpu;
+   /* GPU-side waits that gate this stream's work, and (for the signal entry)
+    * the payload value that has to be in place before its add. */
+   const struct panvk_kbase_timeline_wait *timeline_waits;
+   uint32_t timeline_wait_count;
+   const struct panvk_kbase_timeline_wait *completion_waits;
+   uint32_t completion_wait_count;
+   const struct panvk_kbase_timeline_signal *timeline_signals;
+   uint32_t timeline_signal_count;
+   /* Set when the encoded stream blocks on a timeline wait: the ring reclaim
+    * path must not call the queue lost while it is legitimately blocked. */
+   bool gpu_timeline_wait;
 };
+
+/* PANVK_KBASE_EXPERIMENT token match, kept local so this file has no extra
+ * link dependency. */
+static bool
+kbase_experiment_enabled(const char *name)
+{
+   const char *env = getenv("PANVK_KBASE_EXPERIMENT");
+   if (!env || !*env)
+      return false;
+
+   const size_t name_len = strlen(name);
+   for (const char *p = env; *p;) {
+      const char *end = strchr(p, ',');
+      const size_t len = end ? (size_t)(end - p) : strlen(p);
+      if (len == name_len && !memcmp(p, name, len))
+         return true;
+      if (!end)
+         break;
+      p = end + 1;
+   }
+   return false;
+}
 
 static bool
 kbase_compute_encode(struct panvk_gpu_queue *queue, uint32_t subqueue,
                        uint64_t stream, uint32_t stream_size, uint64_t heap,
+                       const struct panvk_kbase_timeline_wait *timeline_waits,
+                       uint32_t timeline_wait_count,
+                       const struct panvk_kbase_timeline_wait *completion_waits,
+                       uint32_t completion_wait_count,
+                       const struct panvk_kbase_timeline_signal *timeline_signals,
+                       uint32_t timeline_signal_count,
                        struct kbase_compute_entry *entry)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
@@ -37,6 +153,12 @@ kbase_compute_encode(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .stream_size = stream_size,
       .flush_id = panvk_get_flush_id(dev),
       .seqno_address = kbase_csf_queue_seqno_va(queue->kbase.queues[subqueue]),
+      .timeline_waits = timeline_waits,
+      .timeline_wait_count = timeline_wait_count,
+      .completion_waits = completion_waits,
+      .completion_wait_count = completion_wait_count,
+      .timeline_signals = timeline_signals,
+      .timeline_signal_count = timeline_signal_count,
    };
    /* Probe writeback: opt-in through PANVK_DEBUG=alias_writeback so the
     * production stream is byte-identical unless someone asks for it.
@@ -69,13 +191,16 @@ kbase_compute_encode(struct panvk_gpu_queue *queue, uint32_t subqueue,
    entry->subqueue = subqueue;
    entry->stream = stream;
    entry->stream_size = stream_size;
+   entry->timeline_waits = timeline_waits;
+   entry->timeline_wait_count = timeline_wait_count;
+   entry->gpu_timeline_wait = timeline_wait_count != 0;
    return panvk_per_arch(kbase_csf_encode)(&info, entry->commands,
                                            sizeof(entry->commands), &entry->size);
 }
 
 static VkResult
 kbase_compute_execute(struct panvk_gpu_queue *queue,
-                        const struct kbase_compute_entry *entries, uint32_t count,
+                        const struct kbase_compute_entry *const *entries, uint32_t count,
                         bool wait_for_completion)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
@@ -84,13 +209,23 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
    uint64_t targets[PANVK_SUBQUEUE_COUNT];
    if (!count || count > PANVK_SUBQUEUE_COUNT)
       return VK_ERROR_UNKNOWN;
+   static int diag_res = -1;
+   if (diag_res < 0)
+      diag_res = getenv("PANVK_KBASE_DIAG_RES") != NULL;
+   if (diag_res) {
+      fprintf(stderr, "KBASE_DIAG_SUBMIT count=%u", count);
+      for (uint32_t di = 0; di < count; di++)
+         fprintf(stderr, " %u:%" PRIu64, entries[di]->subqueue,
+                 entries[di]->target);
+      fprintf(stderr, "\n");
+   }
    for (uint32_t i = 0; i < count; i++) {
-      uint32_t sq = entries[i].subqueue;
+      uint32_t sq = entries[i]->subqueue;
       queues[i] = queue->kbase.queues[sq];
-      targets[i] = entries[i].target;
+      targets[i] = entries[i]->target;
       submit[i] = (struct kbase_csf_submit_entry){
-         .queue = queues[i], .commands = entries[i].commands,
-         .size = entries[i].size, .target = targets[i],
+         .queue = queues[i], .commands = entries[i]->commands,
+         .size = entries[i]->size, .target = targets[i],
       };
    }
    /* KCPU completion probe.
@@ -106,7 +241,7 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
    struct kbase_csf_kcpu *kcpu_probe = NULL;
    int kcpu_probe_fd = -1;
    if (PANVK_DEBUG(KCPU_EVENT) && count == 1 &&
-       entries[0].subqueue == PANVK_SUBQUEUE_COMPUTE) {
+       entries[0]->subqueue == PANVK_SUBQUEUE_COMPUTE) {
       uint64_t seqno_va = kbase_csf_queue_seqno_va(queues[0]);
       uint64_t expect = targets[0] - 1;
       kcpu_probe = kbase_csf_kcpu_create(dev->kbase.ctx);
@@ -139,22 +274,35 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
             kbase_csf_kcpu_destroy(kcpu_probe);
          return vk_queue_set_lost(&queue->vk, "kbase submission failed");
       }
+      uint64_t reclaim_ns = 5000000000ull;
+      for (uint32_t i = 0; i < count; i++) {
+         if (entries[i]->gpu_timeline_wait) {
+            reclaim_ns = 60000000000ull;
+            break;
+         }
+      }
+      const char *reclaim_env = getenv("PANVK_KBASE_TEST_RECLAIM_NS");
+      if (reclaim_env && *reclaim_env) {
+         long long v = strtoll(reclaim_env, NULL, 0);
+         if (v > 0)
+            reclaim_ns = (uint64_t)v;
+      }
       uint64_t pending[PANVK_SUBQUEUE_COUNT];
       bool any = false;
       for (uint32_t i = 0; i < count; i++) {
-         pending[i] = queue->kbase.targets[entries[i].subqueue];
+         pending[i] = queue->kbase.targets[entries[i]->subqueue];
          any |= pending[i] != 0;
       }
       if (!any ||
           kbase_csf_wait(queues, count, pending,
-                         os_time_get_nano() + 5000000000ull) != 1) {
+                         os_time_get_nano() + reclaim_ns) != 1) {
          if (kcpu_probe)
             kbase_csf_kcpu_destroy(kcpu_probe);
          return vk_queue_set_lost(&queue->vk, "kbase ring reclaim failed");
       }
    }
    for (uint32_t i = 0; i < count; i++)
-      queue->kbase.targets[entries[i].subqueue] = targets[i];
+      queue->kbase.targets[entries[i]->subqueue] = targets[i];
    if (!wait_for_completion)
       return VK_SUCCESS;
    uint64_t wait_ns = 5000000000ull;
@@ -176,7 +324,7 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
          const uint8_t *cells = panvk_priv_mem_host_addr(queue->syncobjs);
          uint64_t wanted[PANVK_SUBQUEUE_COUNT] = {0};
          for (uint32_t i = 0; i < count; i++)
-            wanted[entries[i].subqueue] = targets[i];
+            wanted[entries[i]->subqueue] = targets[i];
          if (!cells) {
             fprintf(stderr, "KBASE_TEST_SYNCOBJS cpu_ptr=null\n");
          } else {
@@ -201,14 +349,14 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
          uint32_t subqueues = 0;
          uint64_t wanted[PANVK_SUBQUEUE_COUNT] = {0};
          for (uint32_t i = 0; i < count; i++) {
-            subqueues |= BITFIELD_BIT(entries[i].subqueue);
-            wanted[entries[i].subqueue] = targets[i];
+            subqueues |= BITFIELD_BIT(entries[i]->subqueue);
+            wanted[entries[i]->subqueue] = targets[i];
          }
          fprintf(stderr,
                  "KBASE_TEST_WAIT first=%u count=%u subqueues=0x%x "
                  "vt_target=%" PRIu64 " frag_target=%" PRIu64
                  " vt_current=%" PRIu64 " frag_current=%" PRIu64 "\n",
-                 entries[0].subqueue, count, subqueues, wanted[0], wanted[1],
+                 entries[0]->subqueue, count, subqueues, wanted[0], wanted[1],
                  queue->kbase.targets[0], queue->kbase.targets[1]);
          for (uint32_t i = 0; i < count; i++) {
             struct kbase_csf_queue *q = queues[i];
@@ -218,15 +366,15 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
                     " seqno_va=0x%" PRIx64 " published=%" PRIu64
                     " seqno_now=%" PRIu64 " err=%u"
                     " insert=%" PRIu64 " extract=%" PRIu64 " active=%u\n",
-                    i, entries[i].subqueue, targets[i],
+                    i, entries[i]->subqueue, targets[i],
                     kbase_csf_queue_seqno_va(q),
                     kbase_csf_queue_published_target(q),
                     map ? map[0] : 0,
                     map ? *(uint32_t *)((uint8_t *)map + 8) : 0,
                     kbase_csf_queue_published_insert(q),
                     kbase_csf_queue_extract(q), kbase_csf_queue_active(q));
-            if (entries[i].stream_cpu && entries[i].stream_size) {
-               uint64_t words = entries[i].stream_size / 8;
+            if (entries[i]->stream_cpu && entries[i]->stream_size) {
+               uint64_t words = entries[i]->stream_size / 8;
                if (words > 96)
                   words = 96;
                fprintf(stderr, "KBASE_TEST_STREAM idx=%u words=%" PRIu64 "\n",
@@ -234,7 +382,7 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
                for (uint64_t w = 0; w < words; w += 8) {
                   fprintf(stderr, "  +%03" PRIu64 ":", w * 8);
                   for (uint64_t k = 0; k < 8 && w + k < words; k++)
-                     fprintf(stderr, " %016" PRIx64, entries[i].stream_cpu[w + k]);
+                     fprintf(stderr, " %016" PRIx64, entries[i]->stream_cpu[w + k]);
                   fprintf(stderr, "\n");
                }
             }
@@ -297,10 +445,20 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
    return VK_SUCCESS;
 }
 
+static VkResult kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
+                                                 uint8_t priority);
+
+static inline VkResult
+kbase_compute_init(struct panvk_gpu_queue *queue)
+{
+   return kbase_compute_init_with_priority(queue, 1);
+}
+
 static bool
 kbase_compute_cleanup(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   kbase_event_queue_cleanup(queue);
    bool stopped = true;
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       if (queue->kbase.queues[i] && kbase_csf_queue_stop(queue->kbase.queues[i]))
@@ -309,6 +467,11 @@ kbase_compute_cleanup(struct panvk_gpu_queue *queue)
    if (!stopped) {
       dev->kbase.quarantined = true;
       return false;
+   }
+   /* 隐藏模式：等后台销毁线程收尾，再拆堆。 */
+   if (queue->kbase.retire_thread_valid) {
+      thrd_join(queue->kbase.retire_thread, NULL);
+      queue->kbase.retire_thread_valid = false;
    }
    if (queue->kbase.retired_heap && kbase_kmod_heap_destroy(queue->kbase.retired_heap)) {
       dev->kbase.quarantined = true;
@@ -350,6 +513,12 @@ kbase_compute_cleanup(struct panvk_gpu_queue *queue)
       panvk_priv_bo_unref(queue->kbase.init_stream);
       queue->kbase.init_stream = NULL;
    }
+   if (queue->kbase.dvs_bo) {
+      /* The DVS buffer must outlive the group: it is unrefed only after all
+       * streams (and therefore the shared group) are gone. */
+      panvk_priv_bo_unref(queue->kbase.dvs_bo);
+      queue->kbase.dvs_bo = NULL;
+   }
    return true;
 }
 
@@ -357,15 +526,24 @@ static struct kbase_kmod_heap *
 kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   return kbase_kmod_heap_create(dev->kmod.dev, 1024 * 1024, 10, 400,
-                                 UINT16_MAX, 0);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   return kbase_kmod_heap_create(dev->kmod.dev, dev->kmod.vm,
+                                 phys_dev->csf.tiler.chunk_size,
+                                 phys_dev->csf.tiler.initial_chunks,
+                                 phys_dev->csf.tiler.max_chunks,
+                                 UINT16_MAX, 0,
+                                 panvk_kbase_heap_buf_desc_enabled());
 }
 
 static void
 kbase_graphics_heap_desc(struct panvk_gpu_queue *queue, struct kbase_kmod_heap *heap)
 {
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
    queue->tiler_heap.context.dev_addr = kbase_kmod_heap_context(heap);
-   queue->tiler_heap.chunk_size = 1024 * 1024;
+   queue->tiler_heap.chunk_size = phys_dev->csf.tiler.chunk_size;
    panvk_priv_mem_write_desc(queue->tiler_heap.desc, 0, TILER_HEAP, cfg) {
       cfg.size = queue->tiler_heap.chunk_size;
       cfg.base = kbase_kmod_heap_first_chunk(heap);
@@ -435,33 +613,139 @@ kbase_graphics_resources(struct panvk_gpu_queue *queue)
    return VK_SUCCESS;
 }
 
+#define PANVK_DVS_PAGES_PER_CORE 6
+
+/* Deferred vertex shading work buffer (dvs_buf in group create).  The low 12
+ * bits of the VA carry the page count per core, matching the vendor layout
+ * (base | PANVK_DVS_PAGES_PER_CORE).  Only allocated for the `dvs` experiment;
+ * 0 keeps the group in early-vertex-shading mode. */
+static uint64_t
+kbase_alloc_dvs_buf(struct panvk_gpu_queue *queue)
+{
+#if PAN_ARCH < 12
+   return 0;
+#else
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   const uint32_t cores =
+      MAX2(util_last_bit64(phys_dev->kmod.dev->props.shader_present), 1);
+   const uint64_t size =
+      (uint64_t)(PANVK_DVS_PAGES_PER_CORE * cores + 1) * 4096;
+   if (panvk_priv_bo_create(dev, size, PAN_KMOD_BO_FLAG_NO_MMAP,
+                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                            &queue->kbase.dvs_bo) != VK_SUCCESS) {
+      queue->kbase.dvs_bo = NULL;
+      return 0;
+   }
+   assert(!(queue->kbase.dvs_bo->addr.dev & 0xfff));
+   return queue->kbase.dvs_bo->addr.dev | PANVK_DVS_PAGES_PER_CORE;
+#endif
+}
+
 static VkResult
-kbase_compute_init(struct panvk_gpu_queue *queue)
+kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
+                                 uint8_t priority)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    if (PANVK_DEBUG(TRACE))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    if (kbase_kmod_jit_init(dev->kmod.dev, 1ull << 25, 1ull << 25, 255))
       return VK_ERROR_INITIALIZATION_FAILED;
-   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      queue->kbase.queues[i] = kbase_csf_queue_create(dev->kbase.ctx, 65536, 1);
-      if (!queue->kbase.queues[i])
+   /* Single-CSG experiment: one persistent group per Vulkan queue holding one
+    * command stream per subqueue (CSI0 = vertex/tiler, CSI1 = fragment,
+    * CSI2 = compute), instead of one group per subqueue with csi_index 0.
+    * Only the layout changes; heap ops, OOM handling and heap renewal keep
+    * their existing token-controlled behaviour. */
+   /* P1-42 promotion: single-CSG is the default layout.  csgPerSubqueue rolls
+    * back to the previous one-group-per-subqueue behaviour (which also turns
+    * heap ops off and re-enables whole-heap renewal). */
+   const bool single_csg = !kbase_experiment_enabled("csgPerSubqueue");
+   /* The tiler-OOM exception handler is only meaningful when every subqueue
+    * shares one group: the firmware accounts heap chunks and in-flight
+    * fragment work per group, and the exception is registered on the
+    * fragment stream of that same group.  On the multi-CSG layout this is
+    * deliberately off (the legacy per-queue groups never set csi_handlers). */
+   const bool oom_handler =
+      single_csg && panvk_device_kbase_heap_ops(dev);
+   struct kbase_csf_group *single_group = NULL;
+   if (single_csg) {
+      /* DVS is a separate opt-in experiment: it changes vertex scheduling,
+       * not heap behaviour.  0 keeps early vertex shading. */
+      const uint64_t dvs_buf = kbase_experiment_enabled("dvs")
+                                  ? kbase_alloc_dvs_buf(queue)
+                                  : 0;
+      single_group = kbase_csf_group_create(dev->kbase.ctx,
+                                            PANVK_SUBQUEUE_COUNT, priority,
+                                            oom_handler, dvs_buf);
+      if (!single_group)
          return VK_ERROR_INITIALIZATION_FAILED;
    }
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      queue->kbase.queues[i] =
+         single_csg
+            ? kbase_csf_queue_create_in_group(dev->kbase.ctx, single_group, i,
+                                              65536, priority)
+            : kbase_csf_queue_create(dev->kbase.ctx, 65536, priority);
+      if (!queue->kbase.queues[i]) {
+         if (single_group)
+            kbase_csf_group_unref(single_group);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
+   if (single_group)
+      kbase_csf_group_unref(single_group);
    VkResult result = kbase_graphics_resources(queue);
    if (result != VK_SUCCESS)
       return result;
+   if (oom_handler) {
+      /* Incremental rendering needs a scratch FBD for the tiler-OOM exception
+       * handler.  The multi-CSG/default paths never allocate it. */
+      struct panvk_pool_alloc_info oom_alloc = {
+         .size = get_fbd_size(true, MAX_RTS),
+#if PAN_ARCH >= 14
+         .alignment = alignof(struct panvk_fb_layer_state),
+#else
+         .alignment = pan_alignment(FRAMEBUFFER),
+#endif
+      };
+      queue->tiler_heap.oom_fbd =
+         panvk_pool_alloc_mem(&dev->mempools.rw, oom_alloc);
+      if (!panvk_priv_mem_check_alloc(queue->tiler_heap.oom_fbd))
+         return panvk_catch_indirect_alloc_failure(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+   queue->kbase.hide_retire_enabled = kbase_experiment_enabled("heapHideRetire");
    struct panvk_pool_alloc_info alloc = {
       .size = ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) * PANVK_SUBQUEUE_COUNT,
       .alignment = 64,
    };
-   queue->syncobjs = panvk_pool_alloc_mem(&dev->mempools.rw, alloc);
+   /* Cross-group waits require a BASE_MEM_CSF_EVENT allocation.  A cached
+    * rw-pool slice does not wake the waiting command stream, and the old
+    * seqno-16 workaround permanently hides missed dependencies.  Refuse
+    * initialization when the native event protocol is unavailable instead of
+    * silently selecting an incorrect synchronization mode. */
+   if (kbase_experiment_enabled("syncCellLegacy") ||
+       kbase_experiment_enabled("syncCellMitigation") ||
+       !(dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_CSF_EVENT))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   struct panvk_priv_bo *sync_bo;
+   result = panvk_priv_bo_create(dev, alloc.size,
+                                 PAN_KMOD_BO_FLAG_CSF_EVENT,
+                                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &sync_bo);
+   if (result != VK_SUCCESS)
+      return result;
+   queue->syncobjs = (struct panvk_priv_mem){
+      .bo = (uintptr_t)sync_bo,
+      .offset = 0,
+   };
    if (!panvk_priv_mem_check_alloc(queue->syncobjs))
       return panvk_catch_indirect_alloc_failure(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       panvk_priv_mem_write(queue->syncobjs, i * sizeof(struct panvk_cs_sync64),
                            struct panvk_cs_sync64, cell) {
-         *cell = (struct panvk_cs_sync64){.seqno = 16};
+         *cell = (struct panvk_cs_sync64){.seqno = 1};
       }
    }
    result = panvk_priv_bo_create(dev, 4096 * (PANVK_SUBQUEUE_COUNT + 1),
@@ -500,6 +784,13 @@ kbase_compute_init(struct panvk_gpu_queue *queue)
                .ptr = queue->render_desc_ringbuf.addr.dev,
             };
          }
+         if (oom_handler && i == PANVK_SUBQUEUE_FRAGMENT) {
+            /* The tiler-OOM exception handler is registered on the fragment
+             * stream, so only that subqueue gets the scratch FBD (same
+             * contract as the panthor path). */
+            ctx->tiler_oom_ctx.ir_scratch_fbd_ptr =
+               panvk_priv_mem_dev_addr(queue->tiler_heap.oom_fbd);
+         }
       }
       struct cs_builder_conf conf = {.nr_registers = csif->cs_reg_count,
                                      .nr_kernel_registers = csif->unpreserved_cs_reg_count,
@@ -522,7 +813,8 @@ kbase_compute_init(struct panvk_gpu_queue *queue)
       panvk_priv_bo_flush(queue->kbase.init_stream, i * 4096, queue->kbase.init_size[i]);
       init_entries[i].target = 1;
       if (!kbase_compute_encode(queue, i, buffer.gpu, queue->kbase.init_size[i],
-                                 queue->tiler_heap.context.dev_addr, &init_entries[i]))
+                                 queue->tiler_heap.context.dev_addr,
+                                 NULL, 0, NULL, 0, NULL, 0, &init_entries[i]))
          return VK_ERROR_INITIALIZATION_FAILED;
    }
    memset((uint8_t *)queue->kbase.init_stream->addr.host +
@@ -530,7 +822,10 @@ kbase_compute_init(struct panvk_gpu_queue *queue)
    panvk_priv_bo_flush(queue->kbase.init_stream, PANVK_SUBQUEUE_COUNT * 4096,
                         sizeof(uint64_t));
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
-   return kbase_compute_execute(queue, init_entries, PANVK_SUBQUEUE_COUNT,
+   const struct kbase_compute_entry *init_ptrs[PANVK_SUBQUEUE_COUNT];
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      init_ptrs[i] = &init_entries[i];
+   return kbase_compute_execute(queue, init_ptrs, PANVK_SUBQUEUE_COUNT,
                                 true);
 }
 
@@ -611,18 +906,66 @@ kbase_completion_release(void *data)
 {
 }
 
+/* The (queue, target) pairs a signal submission armed: waiting until those
+ * targets retire is exactly waiting for that submission's work, and the
+ * targets are queue seqno cells, so each pair becomes a counter wait the
+ * encoder can poll.  A queue with no seqno address, or a count that does not
+ * fit the caller's room, leaves the wait on the host instead. */
+static bool
+kbase_completion_describe(void *data, uint32_t count, const uint64_t *targets,
+                          struct panvk_kbase_timeline_wait *out, uint32_t cap,
+                          uint32_t *described)
+{
+   struct panvk_gpu_queue *queue = data;
+   if (count == 0 || count > cap)
+      return false;
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t address = kbase_csf_queue_seqno_va(queue->kbase.queues[i]);
+      if (!address)
+         return false;
+      out[i] = (struct panvk_kbase_timeline_wait){
+         .address = address,
+         .value = targets[i],
+      };
+   }
+   *described = count;
+   return true;
+}
+
 static const struct panvk_kbase_completion_ops kbase_completion_ops = {
    .wait = kbase_completion_wait,
+   .describe = kbase_completion_describe,
    .retain = kbase_completion_retain,
    .release = kbase_completion_release,
 };
 
+/* Per-generation tiler-heap budget, in draws.  Half the smallest generation
+ * capacity measured on the reference device (917,504 draws, see
+ * mesa-port-backups/heap-capacity-shape-20261101), leaving room for the load
+ * dimensions that have not been measured yet. */
+#define KBASE_TILER_DRAW_BUDGET 458752u
+
+static bool
+kbase_heap_renew_due(uint32_t submits, uint64_t draws, uint32_t submit_interval,
+                     uint64_t draw_budget)
+{
+   if (submits >= submit_interval)
+      return true;
+
+   return draw_budget && draws >= draw_budget;
+}
+
 static VkResult
-kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *submit)
+kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
+                               struct vk_queue_submit *submit)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   const char *async_env = getenv("PANVK_KBASE_ASYNC_SUBMIT");
-   const bool async_submit = async_env == NULL || strcmp(async_env, "0") != 0;
+   static int async_submit_state = -1;
+   if (async_submit_state < 0) {
+      const char *async_env = getenv("PANVK_KBASE_ASYNC_SUBMIT");
+      async_submit_state = async_env == NULL || strcmp(async_env, "0") != 0;
+   }
+   const bool async_submit = async_submit_state != 0;
    if (PANVK_DEBUG(FIRST_FRAME)) {
       struct kbase_first_frame_report r = kbase_first_frame_probe(queue, submit);
       fprintf(stderr,
@@ -636,23 +979,117 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
    }
    if (vk_queue_submit_has_bind(submit) || PANVK_DEBUG(TRACE))
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct vk_sync_wait cpu_waits_stack[16];
+   struct vk_sync_wait *cpu_waits = NULL;
+   bool cpu_waits_heap = false;
+   if (submit->wait_count) {
+      if (submit->wait_count <= ARRAY_SIZE(cpu_waits_stack)) {
+         cpu_waits = cpu_waits_stack;
+      } else {
+         cpu_waits = calloc(submit->wait_count, sizeof(*cpu_waits));
+         if (!cpu_waits)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         cpu_waits_heap = true;
+      }
+   }
+   uint32_t cpu_wait_count = 0;
+   struct vk_sync_wait timeline_waits_src[KBASE_TIMELINE_MAX_SUBMIT_SYNCS];
+   uint32_t timeline_wait_count = 0;
+   /* Length of the CALL-time GPU wait list the encoder receives: the binary
+    * waits described below plus the timeline waits reserved further down. */
+   uint32_t gpu_wait_count = 0;
+   /* Gating waits as the encoder needs them: the payload address each stream
+    * must poll and the value it must reach.  Filled once `result` exists. */
+   struct panvk_kbase_timeline_wait timeline_waits[KBASE_MAX_SUBMIT_GPU_WAITS];
+   struct vk_sync *timeline_signal_syncs[KBASE_TIMELINE_MAX_SUBMIT_SYNCS];
+   uint64_t timeline_signal_values[KBASE_TIMELINE_MAX_SUBMIT_SYNCS];
+   struct panvk_kbase_timeline_signal timeline_signals[KBASE_TIMELINE_MAX_SUBMIT_SYNCS];
+   uint32_t timeline_signal_count = 0;
+   bool timeline_signal_reserved[KBASE_TIMELINE_MAX_SUBMIT_SYNCS] = {0};
    for (uint32_t i = 0; i < submit->wait_count; i++) {
-      if (submit->waits[i].sync->type != &panvk_kbase_sync_type || submit->waits[i].wait_value)
+      if (panvk_kbase_timeline_is_sync(submit->waits[i].sync)) {
+         bool merged = false;
+         for (uint32_t j = 0; j < timeline_wait_count; j++) {
+            if (timeline_waits_src[j].sync == submit->waits[i].sync) {
+               if (submit->waits[i].wait_value > timeline_waits_src[j].wait_value)
+                  timeline_waits_src[j].wait_value = submit->waits[i].wait_value;
+               merged = true;
+               break;
+            }
+         }
+         if (merged)
+            continue;
+         if (timeline_wait_count == KBASE_TIMELINE_MAX_SUBMIT_SYNCS) {
+            if (cpu_waits_heap)
+               free(cpu_waits);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+         timeline_waits_src[timeline_wait_count] = submit->waits[i];
+         timeline_wait_count++;
+      } else if (submit->waits[i].sync->type == &panvk_kbase_sync_type &&
+                 submit->waits[i].wait_value == 0) {
+         /* A binary semaphore that a submission signalled carries the (queue,
+          * target) pairs whose retirement makes it signaled, so the CS can poll
+          * them instead of this thread.  Everything else stays on the host, and
+          * so does an already-signaled semaphore: its wait is a no-op, but the
+          * reset that consumes it still has to happen. */
+         uint32_t described = 0;
+         if (gpu_wait_count < KBASE_MAX_SUBMIT_GPU_WAITS &&
+             panvk_kbase_sync_describe_wait(
+                submit->waits[i].sync, &timeline_waits[gpu_wait_count],
+                KBASE_MAX_SUBMIT_GPU_WAITS - gpu_wait_count,
+                &described) == VK_SUCCESS &&
+             described)
+            gpu_wait_count += described;
+         else
+            cpu_waits[cpu_wait_count++] = submit->waits[i];
+      } else {
+         if (cpu_waits_heap)
+            free(cpu_waits);
          return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
    }
    for (uint32_t i = 0; i < submit->signal_count; i++) {
-      if (submit->signals[i].sync->type != &panvk_kbase_sync_type || submit->signals[i].signal_value)
+      if (panvk_kbase_timeline_is_sync(submit->signals[i].sync)) {
+         bool merged = false;
+         for (uint32_t j = 0; j < timeline_signal_count; j++) {
+            if (timeline_signal_syncs[j] == submit->signals[i].sync) {
+               if (submit->signals[i].signal_value > timeline_signal_values[j])
+                  timeline_signal_values[j] = submit->signals[i].signal_value;
+               merged = true;
+               break;
+            }
+         }
+         if (merged)
+            continue;
+         if (timeline_signal_count == KBASE_TIMELINE_MAX_SUBMIT_SYNCS) {
+            if (cpu_waits_heap)
+               free(cpu_waits);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+         timeline_signal_syncs[timeline_signal_count] = submit->signals[i].sync;
+         timeline_signal_values[timeline_signal_count] =
+            submit->signals[i].signal_value;
+         timeline_signal_count++;
+      } else if (submit->signals[i].sync->type != &panvk_kbase_sync_type ||
+                 submit->signals[i].signal_value != 0) {
+         if (cpu_waits_heap)
+            free(cpu_waits);
          return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
    }
-   if (submit->command_buffer_count > SIZE_MAX / (PANVK_SUBQUEUE_COUNT * sizeof(struct kbase_compute_entry)))
+   if (submit->command_buffer_count > SIZE_MAX / (PANVK_SUBQUEUE_COUNT * sizeof(struct kbase_compute_entry))) {
+      if (cpu_waits_heap)
+         free(cpu_waits);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    bool graphics = false;
    uint64_t next_targets[PANVK_SUBQUEUE_COUNT];
    memcpy(next_targets, queue->kbase.targets, sizeof(next_targets));
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct panvk_cmd_buffer *cmdbuf = container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
-      if (cmdbuf->state.contains_event_waits || cmdbuf->state.contains_timestamp_queries ||
-          cmdbuf->state.uses_poly_heap)
+      if (cmdbuf->state.uses_poly_heap ||
+          (cmdbuf->state.contains_timestamp_queries && kbase_ts_query_reject()))
          return VK_ERROR_FEATURE_NOT_PRESENT;
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
          struct cs_builder *b = panvk_get_cs_builder(cmdbuf, j);
@@ -675,36 +1112,75 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
     * amortize renewal over several submissions the way the reference
     * implementation does. */
    bool renew_heap = false;
-   if (graphics) {
+   const struct panvk_device *heap_ops_dev =
+      to_panvk_device(queue->vk.base.device);
+   const bool heap_ops_mode = panvk_device_kbase_heap_ops(heap_ops_dev);
+   if (graphics && !heap_ops_mode) {
+      static bool knobs_loaded;
       static uint32_t renew_interval;
-      if (!renew_interval) {
+      static uint64_t renew_draws;
+      if (!knobs_loaded) {
          const char *iv = getenv("PANVK_KBASE_TEST_HEAP_INTERVAL");
          long v = (iv && *iv) ? strtol(iv, NULL, 0) : 128;
          renew_interval = (v > 0 && v <= UINT32_MAX) ? (uint32_t)v : 1;
+         const char *dv = getenv("PANVK_KBASE_TEST_HEAP_DRAWS");
+         long long d = (dv && *dv) ? strtoll(dv, NULL, 0) : KBASE_TILER_DRAW_BUDGET;
+         renew_draws = (d > 0) ? (uint64_t)d : 0;
+         knobs_loaded = true;
+      }
+      uint64_t draws = 0;
+      for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+         struct panvk_cmd_buffer *cmdbuf = container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+         draws += cmdbuf->state.draw_count;
       }
       queue->kbase.tiler_submit_count++;
-      renew_heap = queue->kbase.tiler_submit_count >= renew_interval;
+      queue->kbase.tiler_draw_count += draws;
+      renew_heap = kbase_heap_renew_due(queue->kbase.tiler_submit_count,
+                                        queue->kbase.tiler_draw_count,
+                                        renew_interval, renew_draws);
    }
    struct kbase_kmod_heap *replacement = NULL;
    if (renew_heap) {
+      const uint64_t create_t0 =
+         kbase_hide_timing_enabled() ? os_time_get_nano() : 0;
       replacement = kbase_graphics_heap_create(queue);
+      if (kbase_hide_timing_enabled())
+         fprintf(stderr, "KBASE_HIDE_TIMING create_us=%llu\n",
+                 (unsigned long long)((os_time_get_nano() - create_t0) / 1000));
       if (!replacement) {
          if (PANVK_DEBUG(FIRST_FRAME))
             fprintf(stderr, "KBASE_FIRST_FRAME_HEAP_FAIL errno=%d (%s)\n",
                     errno, strerror(errno));
+         if (cpu_waits_heap)
+            free(cpu_waits);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
       queue->kbase.tiler_submit_count = 0;
+      queue->kbase.tiler_draw_count = 0;
    }
    uint32_t wave_count = submit->command_buffer_count;
-   struct kbase_compute_entry *entries = wave_count ?
-      calloc((size_t)wave_count * PANVK_SUBQUEUE_COUNT, sizeof(*entries)) : NULL;
-   if (wave_count && !entries) {
-      if (replacement && kbase_kmod_heap_destroy(replacement)) {
-         queue->kbase.retired_heap = replacement;
-         dev->kbase.quarantined = true;
+   struct kbase_compute_entry entries_stack[PANVK_SUBQUEUE_COUNT];
+   struct kbase_compute_entry *entries = NULL;
+   bool entries_heap = false;
+   if (wave_count == 1) {
+      entries = entries_stack;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         entries[j].size = 0;
+         entries[j].stream_cpu = NULL;
+         entries[j].gpu_timeline_wait = false;
       }
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   } else if (wave_count > 1) {
+      entries = calloc((size_t)wave_count * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
+      if (!entries) {
+         if (replacement && kbase_kmod_heap_destroy(replacement)) {
+            queue->kbase.retired_heap = replacement;
+            dev->kbase.quarantined = true;
+         }
+         if (cpu_waits_heap)
+            free(cpu_waits);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      entries_heap = true;
    }
    struct kbase_compute_entry rearm[2];
    uint64_t planned[PANVK_SUBQUEUE_COUNT];
@@ -712,6 +1188,22 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
    uint64_t heap = renew_heap ? kbase_kmod_heap_context(replacement) :
                                 kbase_kmod_heap_context(queue->kbase.heap);
    VkResult result = VK_SUCCESS;
+   /* Resolve every timeline wait into a GPU-side wait description.  This is
+    * the only place a wait is turned into something the GPU polls: the host
+    * never waits for these values, so a wait whose signal has not been
+    * submitted yet simply leaves the stream blocked in the CS. */
+   for (uint32_t i = 0; i < timeline_wait_count; i++) {
+      if (gpu_wait_count == KBASE_MAX_SUBMIT_GPU_WAITS) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto out;
+      }
+      result = panvk_kbase_timeline_reserve_wait(timeline_waits_src[i].sync,
+                                                timeline_waits_src[i].wait_value,
+                                                &timeline_waits[gpu_wait_count]);
+      if (result != VK_SUCCESS)
+         goto out;
+      gpu_wait_count++;
+   }
    if (renew_heap) {
       for (unsigned j = 0; j < 2; j++) {
          if (planned[j] == UINT64_MAX) {
@@ -721,7 +1213,8 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
          rearm[j].target = ++planned[j];
          uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
                                 PANVK_SUBQUEUE_COUNT * 4096;
-         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t), heap, &rearm[j])) {
+         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t), heap,
+                                   NULL, 0, NULL, 0, NULL, 0, &rearm[j])) {
             result = VK_ERROR_UNKNOWN;
             goto out;
          }
@@ -739,19 +1232,22 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
             goto out;
          }
          entry->target = ++planned[j];
-         if (!kbase_compute_encode(queue, j, cs_root_chunk_gpu_addr(b), cs_root_chunk_size(b), heap, entry)) {
+         if (!kbase_compute_encode(queue, j, cs_root_chunk_gpu_addr(b),
+                                   cs_root_chunk_size(b), heap,
+                                   timeline_waits, gpu_wait_count,
+                                   NULL, 0, NULL, 0, entry)) {
             result = VK_ERROR_UNKNOWN;
             goto out;
          }
          entry->stream_cpu = b->root_chunk.buffer.cpu;
       }
    }
-   result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
+   result = vk_sync_wait_many(&dev->vk, cpu_wait_count, cpu_waits,
                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
    if (result != VK_SUCCESS)
       goto out;
-   for (uint32_t i = 0; i < submit->wait_count; i++) {
-      result = vk_sync_reset(&dev->vk, submit->waits[i].sync);
+   for (uint32_t i = 0; i < cpu_wait_count; i++) {
+      result = vk_sync_reset(&dev->vk, cpu_waits[i].sync);
       if (result != VK_SUCCESS) {
          result = vk_queue_set_lost(&queue->vk, "kbase wait consumption failed");
          goto out;
@@ -764,32 +1260,157 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
       replacement = NULL;
       kbase_graphics_heap_desc(queue, queue->kbase.heap);
       pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
-      result = kbase_compute_execute(queue, rearm, 2, true);
+      const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
+      result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
       if (result != VK_SUCCESS)
          goto out;
-      if (kbase_kmod_heap_destroy(old)) {
-         dev->kbase.quarantined = true;
-         result = vk_queue_set_lost(&queue->vk, "kbase old heap retirement failed");
-         goto out;
+      if (!queue->kbase.hide_retire_enabled ||
+          !kbase_retire_heap_async(queue, old)) {
+         const uint64_t destroy_t0 =
+            kbase_hide_timing_enabled() ? os_time_get_nano() : 0;
+         const int destroy_err = kbase_kmod_heap_destroy(old);
+         if (kbase_hide_timing_enabled())
+            fprintf(stderr, "KBASE_HIDE_TIMING destroy_us=%llu\n",
+                    (unsigned long long)((os_time_get_nano() - destroy_t0) / 1000));
+         if (destroy_err) {
+            dev->kbase.quarantined = true;
+            result = vk_queue_set_lost(&queue->vk, "kbase old heap retirement failed");
+            goto out;
+         }
       }
       queue->kbase.retired_heap = NULL;
    }
+   /* Waits the signal entry itself has to respect: its add may only run once
+    * the previous value is in place, and that gate belongs in the stream too,
+    * not on the submitting host thread. */
+   struct panvk_kbase_timeline_wait signal_waits[KBASE_TIMELINE_MAX_SUBMIT_SYNCS];
+   uint32_t signal_wait_count = 0;
+   for (uint32_t i = 0; i < timeline_signal_count; i++) {
+      result = panvk_kbase_timeline_reserve_signal(
+         timeline_signal_syncs[i], timeline_signal_values[i],
+         &timeline_signals[i]);
+      if (result != VK_SUCCESS)
+         goto out;
+      timeline_signal_reserved[i] = true;
+      if (timeline_signals[i].previous_value) {
+         if (signal_wait_count == KBASE_TIMELINE_MAX_SUBMIT_SYNCS) {
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
+            goto out;
+         }
+         result = panvk_kbase_timeline_reserve_wait(
+            timeline_signal_syncs[i], timeline_signals[i].previous_value,
+            &signal_waits[signal_wait_count]);
+         if (result != VK_SUCCESS)
+            goto out;
+         signal_wait_count++;
+      }
+   }
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+   bool submitted_any_work = false;
    for (uint32_t i = 0; i < wave_count; i++) {
-      struct kbase_compute_entry wave[PANVK_SUBQUEUE_COUNT];
+      const struct kbase_compute_entry *wave[PANVK_SUBQUEUE_COUNT];
       uint32_t count = 0;
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
          struct kbase_compute_entry *entry = &entries[i * PANVK_SUBQUEUE_COUNT + j];
          if (entry->size)
-            wave[count++] = *entry;
+            wave[count++] = entry;
       }
       if (!count)
          continue;
+      submitted_any_work = true;
       result = kbase_compute_execute(queue, wave, count, !async_submit);
       if (result != VK_SUCCESS)
          goto out;
    }
+   if (gpu_wait_count && !submitted_any_work) {
+      /* Empty submit waiting only on binary semaphores already armed on this
+       * same queue (e.g. WSI vkQueuePresentKHR forwarding render_done ->
+       * swapchain_fence): queue->kbase.targets already dominates every wait,
+       * so skip submitting a redundant noop compute GPU job + L2 flush. */
+      bool all_dominated_by_self = async_submit && !timeline_wait_count;
+      for (uint32_t w = 0; all_dominated_by_self && w < gpu_wait_count; w++) {
+         bool matched = false;
+         for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+            if (timeline_waits[w].address ==
+                   kbase_csf_queue_seqno_va(queue->kbase.queues[j]) &&
+                timeline_waits[w].value <= queue->kbase.targets[j]) {
+               matched = true;
+               break;
+            }
+         }
+         if (!matched)
+            all_dominated_by_self = false;
+      }
+      if (!all_dominated_by_self) {
+         struct kbase_compute_entry wait_entry = {0};
+         uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
+                                PANVK_SUBQUEUE_COUNT * 4096;
+         if (queue->kbase.targets[PANVK_SUBQUEUE_COMPUTE] == UINT64_MAX) {
+            result = VK_ERROR_UNKNOWN;
+            goto out;
+         }
+         wait_entry.target = queue->kbase.targets[PANVK_SUBQUEUE_COMPUTE] + 1;
+         if (!kbase_compute_encode(queue, PANVK_SUBQUEUE_COMPUTE, noop_stream,
+                                   sizeof(uint64_t), heap,
+                                   timeline_waits, gpu_wait_count,
+                                   NULL, 0, NULL, 0,
+                                   &wait_entry)) {
+            result = VK_ERROR_UNKNOWN;
+            goto out;
+         }
+         const struct kbase_compute_entry *wait_ptr = &wait_entry;
+         result = kbase_compute_execute(queue, &wait_ptr, 1, !async_submit);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
+   }
+   if (timeline_signal_count) {
+      struct panvk_kbase_timeline_wait completion_waits[PANVK_SUBQUEUE_COUNT];
+      uint32_t completion_wait_count = 0;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         if (!queue->kbase.targets[j])
+            continue;
+         completion_waits[completion_wait_count++] =
+            (struct panvk_kbase_timeline_wait){
+               .address = kbase_csf_queue_seqno_va(queue->kbase.queues[j]),
+               .value = queue->kbase.targets[j],
+            };
+      }
+      struct kbase_compute_entry signal_entry = {0};
+      uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
+                             PANVK_SUBQUEUE_COUNT * 4096;
+      if (queue->kbase.targets[PANVK_SUBQUEUE_COMPUTE] == UINT64_MAX) {
+         result = VK_ERROR_UNKNOWN;
+         goto out;
+      }
+      signal_entry.target = queue->kbase.targets[PANVK_SUBQUEUE_COMPUTE] + 1;
+      if (!signal_entry.target ||
+          !kbase_compute_encode(queue, PANVK_SUBQUEUE_COMPUTE, noop_stream,
+                                sizeof(uint64_t), heap,
+                                signal_waits, signal_wait_count,
+                                completion_waits, completion_wait_count,
+                                timeline_signals, timeline_signal_count,
+                                &signal_entry)) {
+         result = VK_ERROR_UNKNOWN;
+         goto out;
+      }
+      const struct kbase_compute_entry *sig_ptr = &signal_entry;
+      result = kbase_compute_execute(queue, &sig_ptr, 1, !async_submit);
+      if (result != VK_SUCCESS)
+         goto out;
+      for (uint32_t i = 0; i < timeline_signal_count; i++) {
+         result = panvk_kbase_timeline_commit_signal(
+            &timeline_signals[i],
+            &queue->kbase.queues[PANVK_SUBQUEUE_COMPUTE], 1,
+            &queue->kbase.targets[PANVK_SUBQUEUE_COMPUTE]);
+         timeline_signal_reserved[i] = false;
+         if (result != VK_SUCCESS)
+            goto out;
+      }
+   }
    for (uint32_t i = 0; i < submit->signal_count; i++) {
+      if (panvk_kbase_timeline_is_sync(submit->signals[i].sync))
+         continue;
       if (async_submit) {
          result = panvk_kbase_sync_set_pending(
             submit->signals[i].sync, &kbase_completion_ops, queue,
@@ -803,11 +1424,561 @@ kbase_compute_submit(struct panvk_gpu_queue *queue, struct vk_queue_submit *subm
       }
    }
 out:
-   free(entries);
+   for (uint32_t i = 0; i < timeline_signal_count; i++) {
+      if (timeline_signal_reserved[i])
+         panvk_kbase_timeline_fail_signal(timeline_signals[i].sync);
+   }
+   if (cpu_waits_heap)
+      free(cpu_waits);
+   if (entries_heap)
+      free(entries);
    if (replacement && kbase_kmod_heap_destroy(replacement)) {
       queue->kbase.retired_heap = replacement;
       dev->kbase.quarantined = true;
    }
    return result;
+}
+
+struct kbase_event_state {
+   struct list_head link;
+   struct panvk_event *event;
+   bool set_submitted;
+};
+
+struct kbase_deferred_submit {
+   struct list_head link;
+   struct vk_queue_submit submit;
+   struct panvk_event **events;
+   bool *ready;
+   enum panvk_event_update *last_update;
+   uint32_t event_count;
+   bool owns_sync;
+};
+
+static void
+kbase_event_queue_init(struct panvk_gpu_queue *queue)
+{
+   if (queue->kbase.event.initialized)
+      return;
+
+   list_inithead(&queue->kbase.event.deferred);
+   list_inithead(&queue->kbase.event.states);
+   queue->kbase.event.initialized = true;
+}
+
+static struct kbase_event_state *
+kbase_event_state_find(struct panvk_gpu_queue *queue,
+                       struct panvk_event *event)
+{
+   list_for_each_entry(struct kbase_event_state, state,
+                       &queue->kbase.event.states, link) {
+      if (state->event == event)
+         return state;
+   }
+   return NULL;
+}
+
+static VkResult
+kbase_event_state_reserve(struct panvk_gpu_queue *queue,
+                          struct panvk_event *event)
+{
+   if (kbase_event_state_find(queue, event))
+      return VK_SUCCESS;
+
+   struct kbase_event_state *state = calloc(1, sizeof(*state));
+   if (!state)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   state->event = panvk_event_ref(event);
+   list_addtail(&state->link, &queue->kbase.event.states);
+   return VK_SUCCESS;
+}
+
+static VkResult
+kbase_submission_reserve_events(struct panvk_gpu_queue *queue,
+                                const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         VkResult result = kbase_event_state_reserve(
+            queue, cmdbuf->state.events[j].event);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+   return VK_SUCCESS;
+}
+
+static bool
+kbase_event_ready(struct panvk_gpu_queue *queue, struct panvk_event *event)
+{
+   struct kbase_event_state *state = kbase_event_state_find(queue, event);
+   assert(state);
+   if (state->set_submitted)
+      return true;
+   if (!panvk_per_arch(event_is_set)(event))
+      return false;
+   state->set_submitted = true;
+   return true;
+}
+
+static bool
+kbase_submission_has_waits(const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         if (cmdbuf->state.events[j].wait)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+kbase_submission_waits_ready(struct panvk_gpu_queue *queue,
+                             const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         const struct panvk_event_ref *ref = &cmdbuf->state.events[j];
+         if (ref->wait && !kbase_event_ready(queue, ref->event))
+            return false;
+      }
+   }
+   return true;
+}
+
+static void
+kbase_deferred_destroy(struct panvk_gpu_queue *queue,
+                       struct kbase_deferred_submit *deferred)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct vk_queue_submit *submit = &deferred->submit;
+
+   if (deferred->owns_sync) {
+      if (submit->_wait_temps) {
+         for (uint32_t i = 0; i < submit->wait_count; i++) {
+            if (submit->_wait_temps[i])
+               vk_sync_destroy(&dev->vk, submit->_wait_temps[i]);
+         }
+      }
+      if (submit->_wait_points) {
+         for (uint32_t i = 0; i < submit->wait_count; i++) {
+            if (submit->_wait_points[i])
+               vk_sync_timeline_point_unref(&dev->vk,
+                                            submit->_wait_points[i]);
+         }
+      }
+   }
+
+   for (uint32_t i = 0; i < deferred->event_count; i++)
+      panvk_per_arch(event_unref)(dev, deferred->events[i]);
+
+   free(deferred->events);
+   free(deferred->ready);
+   free(deferred->last_update);
+   free(submit->waits);
+   free(submit->command_buffers);
+   free(submit->signals);
+   free(submit->buffer_binds);
+   free(submit->image_opaque_binds);
+   free(submit->image_binds);
+   free(submit->_bind_entries);
+   free(submit->_image_bind_entries);
+   free(submit->_wait_temps);
+   free(submit->_wait_points);
+   free(deferred);
+}
+
+static VkResult
+kbase_deferred_create(struct panvk_gpu_queue *queue,
+                      struct vk_queue_submit *source,
+                      struct kbase_deferred_submit **out)
+{
+   struct kbase_deferred_submit *deferred = calloc(1, sizeof(*deferred));
+   if (!deferred)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   deferred->submit = *source;
+   deferred->submit.waits = NULL;
+   deferred->submit.command_buffers = NULL;
+   deferred->submit.signals = NULL;
+   deferred->submit.buffer_binds = NULL;
+   deferred->submit.image_opaque_binds = NULL;
+   deferred->submit.image_binds = NULL;
+   deferred->submit._bind_entries = NULL;
+   deferred->submit._image_bind_entries = NULL;
+   deferred->submit._wait_temps = NULL;
+   deferred->submit._wait_points = NULL;
+   deferred->submit._signal_points = NULL;
+
+   struct vk_queue_submit *submit = &deferred->submit;
+   if (submit->wait_count) {
+      submit->waits = calloc(submit->wait_count, sizeof(*submit->waits));
+      if (!submit->waits)
+         goto fail;
+      typed_memcpy(submit->waits, source->waits, submit->wait_count);
+   }
+   if (submit->command_buffer_count) {
+      submit->command_buffers =
+         calloc(submit->command_buffer_count, sizeof(*submit->command_buffers));
+      if (!submit->command_buffers)
+         goto fail;
+      typed_memcpy(submit->command_buffers, source->command_buffers,
+                   submit->command_buffer_count);
+   }
+   if (submit->signal_count) {
+      submit->signals = calloc(submit->signal_count, sizeof(*submit->signals));
+      if (!submit->signals)
+         goto fail;
+      typed_memcpy(submit->signals, source->signals, submit->signal_count);
+   }
+   if (source->_wait_temps && submit->wait_count) {
+      submit->_wait_temps =
+         calloc(submit->wait_count, sizeof(*submit->_wait_temps));
+      if (!submit->_wait_temps)
+         goto fail;
+      typed_memcpy(submit->_wait_temps, source->_wait_temps,
+                   submit->wait_count);
+   }
+   if (source->_wait_points && submit->wait_count) {
+      submit->_wait_points =
+         calloc(submit->wait_count, sizeof(*submit->_wait_points));
+      if (!submit->_wait_points)
+         goto fail;
+      typed_memcpy(submit->_wait_points, source->_wait_points,
+                   submit->wait_count);
+   }
+
+   if (submit->buffer_bind_count) {
+      submit->buffer_binds =
+         calloc(submit->buffer_bind_count, sizeof(*submit->buffer_binds));
+      if (!submit->buffer_binds)
+         goto fail;
+      typed_memcpy(submit->buffer_binds, source->buffer_binds,
+                   submit->buffer_bind_count);
+   }
+   if (submit->image_opaque_bind_count) {
+      submit->image_opaque_binds =
+         calloc(submit->image_opaque_bind_count,
+                sizeof(*submit->image_opaque_binds));
+      if (!submit->image_opaque_binds)
+         goto fail;
+      typed_memcpy(submit->image_opaque_binds, source->image_opaque_binds,
+                   submit->image_opaque_bind_count);
+   }
+   if (submit->image_bind_count) {
+      submit->image_binds =
+         calloc(submit->image_bind_count, sizeof(*submit->image_binds));
+      if (!submit->image_binds)
+         goto fail;
+      typed_memcpy(submit->image_binds, source->image_binds,
+                   submit->image_bind_count);
+   }
+
+   uint32_t bind_entry_count = 0;
+   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
+      if (UINT32_MAX - bind_entry_count < submit->buffer_binds[i].bindCount)
+         goto fail;
+      bind_entry_count += submit->buffer_binds[i].bindCount;
+   }
+   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
+      if (UINT32_MAX - bind_entry_count <
+          submit->image_opaque_binds[i].bindCount)
+         goto fail;
+      bind_entry_count += submit->image_opaque_binds[i].bindCount;
+   }
+   if (bind_entry_count) {
+      submit->_bind_entries =
+         calloc(bind_entry_count, sizeof(*submit->_bind_entries));
+      if (!submit->_bind_entries)
+         goto fail;
+   }
+   uint32_t bind_offset = 0;
+   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
+      uint32_t count = submit->buffer_binds[i].bindCount;
+      if (count) {
+         memcpy(submit->_bind_entries + bind_offset,
+                source->buffer_binds[i].pBinds,
+                count * sizeof(*submit->_bind_entries));
+         submit->buffer_binds[i].pBinds = submit->_bind_entries + bind_offset;
+         bind_offset += count;
+      } else {
+         submit->buffer_binds[i].pBinds = NULL;
+      }
+   }
+   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
+      uint32_t count = submit->image_opaque_binds[i].bindCount;
+      if (count) {
+         memcpy(submit->_bind_entries + bind_offset,
+                source->image_opaque_binds[i].pBinds,
+                count * sizeof(*submit->_bind_entries));
+         submit->image_opaque_binds[i].pBinds =
+            submit->_bind_entries + bind_offset;
+         bind_offset += count;
+      } else {
+         submit->image_opaque_binds[i].pBinds = NULL;
+      }
+   }
+   submit->_bind_entry_count = bind_offset;
+
+   uint32_t image_entry_count = 0;
+   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
+      if (UINT32_MAX - image_entry_count < submit->image_binds[i].bindCount)
+         goto fail;
+      image_entry_count += submit->image_binds[i].bindCount;
+   }
+   if (image_entry_count) {
+      submit->_image_bind_entries =
+         calloc(image_entry_count, sizeof(*submit->_image_bind_entries));
+      if (!submit->_image_bind_entries)
+         goto fail;
+   }
+   uint32_t image_offset = 0;
+   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
+      uint32_t count = submit->image_binds[i].bindCount;
+      if (count) {
+         memcpy(submit->_image_bind_entries + image_offset,
+                source->image_binds[i].pBinds,
+                count * sizeof(*submit->_image_bind_entries));
+         submit->image_binds[i].pBinds =
+            submit->_image_bind_entries + image_offset;
+         image_offset += count;
+      } else {
+         submit->image_binds[i].pBinds = NULL;
+      }
+   }
+   submit->_image_bind_entry_count = image_offset;
+
+   uint32_t required_capacity = 0;
+   for (uint32_t i = 0; i < source->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(source->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         if (!cmdbuf->state.events[j].wait)
+            continue;
+         if (required_capacity == UINT32_MAX)
+            goto fail;
+         required_capacity++;
+      }
+   }
+   if (required_capacity) {
+      deferred->events = calloc(required_capacity, sizeof(*deferred->events));
+      deferred->ready = calloc(required_capacity, sizeof(*deferred->ready));
+      deferred->last_update = calloc(required_capacity,
+                                     sizeof(*deferred->last_update));
+      if (!deferred->events || !deferred->ready || !deferred->last_update)
+         goto fail;
+   }
+
+   for (uint32_t i = 0; i < source->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(source->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         struct panvk_event *event = cmdbuf->state.events[j].event;
+         if (!cmdbuf->state.events[j].wait)
+            continue;
+         uint32_t k = 0;
+         while (k < deferred->event_count && deferred->events[k] != event)
+            k++;
+         if (k < deferred->event_count)
+            continue;
+         assert(deferred->event_count < required_capacity);
+         deferred->events[k] = panvk_event_ref(event);
+         deferred->ready[k] = kbase_event_ready(queue, event);
+         deferred->event_count++;
+      }
+   }
+
+   for (uint32_t i = 0; i < source->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(source->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         const struct panvk_event_ref *ref = &cmdbuf->state.events[j];
+         struct panvk_event *event = ref->event;
+         uint32_t k = 0;
+         while (k < deferred->event_count && deferred->events[k] != event)
+            k++;
+         assert(k < deferred->event_count);
+         const bool uncovered = ref->has_uncovered_wait &&
+                                deferred->last_update[k] != PANVK_EVENT_UPDATE_SET;
+         const bool set_after = ref->set_after_wait ||
+                                (uncovered && ref->update == PANVK_EVENT_UPDATE_SET);
+         if (uncovered && !set_after)
+            deferred->ready[k] = false;
+         else
+            deferred->ready[k] = true;
+         if (ref->update != PANVK_EVENT_UPDATE_NONE)
+            deferred->last_update[k] = ref->update;
+      }
+   }
+
+   *out = deferred;
+   return VK_SUCCESS;
+
+fail:
+   kbase_deferred_destroy(queue, deferred);
+   return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static bool
+kbase_deferred_ready(const struct kbase_deferred_submit *deferred)
+{
+   for (uint32_t i = 0; i < deferred->event_count; i++) {
+      if (!deferred->ready[i])
+         return false;
+   }
+   return true;
+}
+
+static void
+kbase_event_apply(struct panvk_gpu_queue *queue, struct panvk_event *event,
+                  bool set)
+{
+   struct kbase_event_state *state = kbase_event_state_find(queue, event);
+   if (state)
+      state->set_submitted = set;
+
+   list_for_each_entry(struct kbase_deferred_submit, deferred,
+                       &queue->kbase.event.deferred, link) {
+      for (uint32_t i = 0; i < deferred->event_count; i++) {
+         if (deferred->events[i] == event)
+            deferred->ready[i] = set;
+      }
+   }
+}
+
+static void
+kbase_submission_apply_events(struct panvk_gpu_queue *queue,
+                              const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      for (uint32_t j = 0; j < cmdbuf->state.event_count; j++) {
+         const struct panvk_event_ref *ref = &cmdbuf->state.events[j];
+         if (ref->update == PANVK_EVENT_UPDATE_SET)
+            kbase_event_apply(queue, ref->event, true);
+         else if (ref->update == PANVK_EVENT_UPDATE_RESET)
+            kbase_event_apply(queue, ref->event, false);
+      }
+   }
+}
+
+static VkResult
+kbase_release_deferred(struct panvk_gpu_queue *queue)
+{
+   while (!list_is_empty(&queue->kbase.event.deferred)) {
+      struct kbase_deferred_submit *deferred =
+         list_first_entry(&queue->kbase.event.deferred,
+                          struct kbase_deferred_submit, link);
+      if (!kbase_deferred_ready(deferred))
+         break;
+
+      list_del(&deferred->link);
+      VkResult result =
+         kbase_compute_submit_immediate(queue, &deferred->submit);
+      if (result == VK_SUCCESS)
+         kbase_submission_apply_events(queue, &deferred->submit);
+      kbase_deferred_destroy(queue, deferred);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return VK_SUCCESS;
+}
+
+static void
+kbase_deferred_adopt(struct panvk_gpu_queue *queue,
+                     struct kbase_deferred_submit *deferred,
+                     struct vk_queue_submit *source)
+{
+   deferred->owns_sync = true;
+   if (source->_signal_points) {
+      struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+      for (uint32_t i = 0; i < source->signal_count; i++) {
+         if (!source->_signal_points[i])
+            continue;
+         vk_sync_timeline_point_install(&dev->vk, source->_signal_points[i]);
+         source->_signal_points[i] = NULL;
+      }
+   }
+   source->wait_count = 0;
+   list_addtail(&deferred->link, &queue->kbase.event.deferred);
+}
+
+static void
+kbase_event_queue_cleanup(struct panvk_gpu_queue *queue)
+{
+   if (!queue->kbase.event.initialized)
+      return;
+
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   list_for_each_entry_safe(struct kbase_deferred_submit, deferred,
+                            &queue->kbase.event.deferred, link) {
+      list_del(&deferred->link);
+      kbase_deferred_destroy(queue, deferred);
+   }
+   list_for_each_entry_safe(struct kbase_event_state, state,
+                            &queue->kbase.event.states, link) {
+      list_del(&state->link);
+      panvk_per_arch(event_unref)(dev, state->event);
+      free(state);
+   }
+   queue->kbase.event.initialized = false;
+}
+
+static VkResult
+kbase_compute_submit(struct panvk_gpu_queue *queue,
+                     struct vk_queue_submit *submit)
+{
+   kbase_event_queue_init(queue);
+   VkResult result = kbase_submission_reserve_events(queue, submit);
+   if (result != VK_SUCCESS)
+      return result;
+
+   bool has_waits = kbase_submission_has_waits(submit);
+   bool defer = has_waits &&
+                (!list_is_empty(&queue->kbase.event.deferred) ||
+                 !kbase_submission_waits_ready(queue, submit));
+   if (defer) {
+      struct kbase_deferred_submit *deferred;
+      result = kbase_deferred_create(queue, submit, &deferred);
+      if (result != VK_SUCCESS)
+         return result;
+      kbase_deferred_adopt(queue, deferred, submit);
+      return kbase_release_deferred(queue);
+   }
+
+   result = kbase_compute_submit_immediate(queue, submit);
+   if (result != VK_SUCCESS)
+      return result;
+   kbase_submission_apply_events(queue, submit);
+   return kbase_release_deferred(queue);
+}
+
+VkResult
+panvk_per_arch(kbase_event_host_update)(struct panvk_device *dev,
+                                        struct panvk_event *event, bool set)
+{
+   if (!dev->kbase.event_scheduler_initialized)
+      return VK_SUCCESS;
+
+   list_for_each_entry(struct panvk_gpu_queue, queue, &dev->kbase.event_queues,
+                       kbase.event.device_link) {
+      kbase_event_queue_init(queue);
+      kbase_event_apply(queue, event, set);
+      if (set) {
+         VkResult result = kbase_release_deferred(queue);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+   return VK_SUCCESS;
 }
 #endif

@@ -28,7 +28,7 @@ main(void)
       .flush_id = 17,
       .seqno_address = 0x400000,
    };
-   uint64_t commands[128];
+   uint64_t commands[256];
    uint32_t size = 0;
    assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
    assert(size > 0 && size <= sizeof(commands) && !(size & 7));
@@ -89,7 +89,7 @@ main(void)
    assert(state_count == 0);
 #endif
    memset(commands, 0xa5, sizeof(commands));
-   uint64_t before[128];
+   uint64_t before[256];
    memcpy(before, commands, sizeof(before));
    assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, 8, &size) && size == 0);
    assert(memcmp(before, commands, sizeof(before)) == 0);
@@ -132,5 +132,121 @@ main(void)
    info.probe_value = 0;
    assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
    assert(size == baseline_size);
+
+   const struct panvk_kbase_timeline_wait completion_wait = {
+      .address = 0x700000,
+      .value = 9,
+   };
+   const struct panvk_kbase_timeline_signal timeline_signal = {
+      .address = 0x800000,
+      .previous_value = 7,
+      .value = 11,
+      .add_value = 4,
+   };
+   info.completion_waits = &completion_wait;
+   info.completion_wait_count = 1;
+   info.timeline_signals = &timeline_signal;
+   info.timeline_signal_count = 1;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned completion_wait_count = 0;
+   unsigned timeline_add32_count = 0;
+   unsigned timeline_call_index = UINT32_MAX;
+   unsigned completion_wait_index = UINT32_MAX;
+   for (unsigned i = 0; i < size / 8; i++) {
+      uint8_t opcode = commands[i] >> 56;
+      if (opcode == MALI_CS_OPCODE_CALL)
+         timeline_call_index = i;
+      if (opcode == MALI_CS_OPCODE_SYNC_WAIT64)
+         completion_wait_count++;
+      if (opcode == MALI_CS_OPCODE_SYNC_ADD32)
+         timeline_add32_count++;
+      if (opcode == MALI_CS_OPCODE_SYNC_WAIT64 &&
+          timeline_call_index != UINT32_MAX)
+         completion_wait_index = i;
+   }
+   assert(completion_wait_count == 1);
+   assert(timeline_add32_count == 1);
+   assert(timeline_call_index < completion_wait_index);
+
+   /* GPU-side timeline waits: the wait is emitted before the call into the gated
+    * stream so the CS blocks on the payload before any gated work can run.  The
+    * captured vendor ring wait has exactly this shape: MOVE48 addr; MOVE32 lo;
+    * MOVE32 hi; SYNC_WAIT64 with the threshold as value - 1, Condition =
+    * Greater and no error reject. */
+   info.completion_waits = NULL;
+   info.completion_wait_count = 0;
+   info.timeline_signals = NULL;
+   info.timeline_signal_count = 0;
+   const struct panvk_kbase_timeline_wait gating_wait = {
+      .address = UINT64_C(0x910000),
+      .value = 9,
+   };
+   info.timeline_waits = &gating_wait;
+   info.timeline_wait_count = 1;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   uint64_t gating_regs[96] = {0};
+   unsigned gating_flush_index = UINT32_MAX, gating_wait_index = UINT32_MAX;
+   unsigned gating_call_index = UINT32_MAX, gating_wait64_count = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      uint8_t opcode = commands[i] >> 56;
+      if (opcode == MALI_CS_OPCODE_MOVE32) {
+         struct MALI_CS_MOVE32 packet;
+         MALI_CS_MOVE32_unpack((const struct mali_cs_move32_packed *)&commands[i], &packet);
+         assert(packet.destination < 96);
+         gating_regs[packet.destination] = packet.immediate;
+      } else if (opcode == MALI_CS_OPCODE_MOVE48) {
+         struct MALI_CS_MOVE48 packet;
+         MALI_CS_MOVE48_unpack((const struct mali_cs_move48_packed *)&commands[i], &packet);
+         assert(packet.destination + 1 < 96);
+         gating_regs[packet.destination] = packet.immediate;
+         gating_regs[packet.destination + 1] = packet.immediate >> 32;
+      } else if (opcode == MALI_CS_OPCODE_FLUSH_CACHE2) {
+         gating_flush_index = i;
+      } else if (opcode == MALI_CS_OPCODE_CALL) {
+         gating_call_index = i;
+      } else if (opcode == MALI_CS_OPCODE_SYNC_WAIT64) {
+         struct MALI_CS_SYNC_WAIT64 packet;
+         MALI_CS_SYNC_WAIT64_unpack((const struct mali_cs_sync_wait64_packed *)&commands[i], &packet);
+         gating_wait64_count++;
+         if (gating_wait_index != UINT32_MAX)
+            continue;
+         gating_wait_index = i;
+         assert(!packet.error_reject);
+         assert(packet.condition == MALI_CS_CONDITION_GREATER);
+         /* The scratch pair: register_count is 96, so the address pair is
+          * r92/r93 and the threshold pair r94/r95. */
+         assert(packet.address == 92 && packet.data == 94);
+         assert(gating_regs[packet.address] == gating_wait.address);
+         assert(gating_regs[packet.address + 1] == 0);
+         assert(gating_regs[packet.data] == gating_wait.value - 1);
+         assert(gating_regs[packet.data + 1] == 0);
+      }
+   }
+   assert(gating_wait64_count == 1);
+   /* After the flush (so the load observes invalidated L2 state) and before the
+    * call (so nothing gated can start early). */
+   assert(gating_flush_index < gating_wait_index);
+   assert(gating_wait_index < gating_call_index);
+
+   /* A wait description with no address, or one that is not 4-byte aligned, is
+    * refused rather than encoded. */
+   info.timeline_waits = NULL;
+   assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size) && size == 0);
+   struct panvk_kbase_timeline_wait bad_wait = {
+      .address = gating_wait.address + 2,
+      .value = 9,
+   };
+   info.timeline_waits = &bad_wait;
+   assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size) && size == 0);
+   /* Value 0 is vacuously satisfied, so nothing is emitted for it. */
+   bad_wait.address = gating_wait.address;
+   bad_wait.value = 0;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned ungated_wait64_count = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      if ((commands[i] >> 56) == MALI_CS_OPCODE_SYNC_WAIT64)
+         ungated_wait64_count++;
+   }
+   assert(ungated_wait64_count == 0);
    return 0;
 }

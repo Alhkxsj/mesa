@@ -28,6 +28,7 @@
 #endif
 #include "util/perf/u_trace.h"
 
+#include "util/list.h"
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
 #include "util/u_printf.h"
@@ -78,6 +79,26 @@ struct panvk_device {
       struct kbase_csf_context *ctx;
       struct drm_panthor_csif_info csif_info;
       bool quarantined;
+      bool tiler_heap_ops;
+      bool tiler_heap_ops_no_frag;
+      bool tiler_heap_ops_no_vt_end;
+      bool heap_vt_start_lead;
+      bool heap_vt_end_sync;
+      uint8_t heap_vt_start_prepaid;
+
+      /* Timeline payload BOs are recycled rather than unmapped.  A submitted
+       * stream can still be polling a payload's device address after the
+       * semaphore owning it is destroyed, so freeing the BO there would make
+       * the GPU read unmapped memory.  Recycling also keeps a parked stale
+       * wait from stalling the ring: the payload is set to UINT32_MAX before
+       * it goes back to the pool, which satisfies any wait still on it. */
+      util_once_flag timeline_payload_once;
+      mtx_t timeline_payload_lock;
+      struct list_head timeline_payload_free;
+      bool timeline_payload_closed;
+      simple_mtx_t event_lock;
+      struct list_head event_queues;
+      bool event_scheduler_initialized;
    } kbase;
 #endif
 
@@ -179,6 +200,76 @@ panvk_device_uses_kbase(const struct panvk_device *dev)
 #else
    return false;
 #endif
+}
+
+static inline bool
+panvk_device_kbase_heap_ops(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.tiler_heap_ops;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_heap_ops_no_frag(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.tiler_heap_ops_no_frag;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_heap_ops_no_vt_end(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.tiler_heap_ops_no_vt_end;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_heap_vt_start_lead(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.heap_vt_start_lead;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_heap_vt_end_sync(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.heap_vt_end_sync;
+#else
+   return false;
+#endif
+}
+
+static inline void
+panvk_device_kbase_heap_vt_start_prepaid_inc(struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   dev->kbase.heap_vt_start_prepaid++;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_heap_vt_start_take(struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (dev->kbase.heap_vt_start_prepaid) {
+      dev->kbase.heap_vt_start_prepaid--;
+      return true;
+   }
+#endif
+   return false;
 }
 
 static inline const struct drm_panthor_csif_info *

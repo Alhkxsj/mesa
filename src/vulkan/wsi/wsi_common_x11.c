@@ -71,6 +71,11 @@
 #include <sys/shm.h>
 #endif
 
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#endif
+
 #ifndef XCB_PRESENT_OPTION_ASYNC_MAY_TEAR
 #define XCB_PRESENT_OPTION_ASYNC_MAY_TEAR 16
 #endif
@@ -1816,6 +1821,29 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
       };
 
    xcb_void_cookie_t cookie;
+#ifdef __linux__
+   if (chain->base.wsi->wait_present_before_queue &&
+       image->base.dma_buf_fd >= 0) {
+      /* On non-IO-coherent kbase devices, the X server reads exported
+       * dma-heap swapchain buffers via CPU mmap when copying the pixmap
+       * to the window. Invalidate CPU cachelines after GPU completion so
+       * the X server never reads stale pixels from a previous frame or
+       * initial kernel page zeroing. */
+      struct dma_buf_sync sync = {
+         .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+      };
+      int sync_ret;
+      do {
+         sync_ret = ioctl(image->base.dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+      } while (sync_ret == -1 && errno == EINTR);
+      if (sync_ret == 0) {
+         sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+         do {
+            sync_ret = ioctl(image->base.dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+         } while (sync_ret == -1 && errno == EINTR);
+      }
+   }
+#endif
 #ifdef HAVE_DRI3_EXPLICIT_SYNC
    if (chain->base.image_info.explicit_sync) {
       uint64_t acquire_point = image->base.explicit_sync[WSI_ES_ACQUIRE].timeline;
@@ -2271,7 +2299,49 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
    chain->images[image_index].timing_request = chain->timing_request;
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
-   wsi_queue_push(&chain->present_queue, image_index);
+   if (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+       !chain->base.image_info.explicit_sync &&
+       !chain->base.present_timing.active &&
+       present_id == 0 &&
+       chain->images[image_index].timing_request.serial == 0) {
+      bool did_replace = false;
+      uint32_t replaced = 0;
+
+      mtx_lock(&chain->present_queue.mutex);
+      if (u_vector_length(&chain->present_queue.vector) > 0) {
+         uint32_t *last = u_vector_head(&chain->present_queue.vector);
+         uint32_t prev = *last;
+         if (prev < chain->base.image_count &&
+             chain->images[prev].present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+             chain->images[prev].present_id == 0 &&
+             chain->images[prev].timing_request.serial == 0) {
+            *last = image_index;
+            replaced = prev;
+            did_replace = true;
+         }
+      }
+      if (!did_replace) {
+         if (u_vector_length(&chain->present_queue.vector) == 0)
+            u_cnd_monotonic_signal(&chain->present_queue.cond);
+         uint32_t *elem = u_vector_add(&chain->present_queue.vector);
+         *elem = image_index;
+      }
+      mtx_unlock(&chain->present_queue.mutex);
+
+      if (did_replace) {
+         if (chain->base.async_present_fence_wait &&
+             !chain->base.image_info.explicit_sync) {
+            VkResult wait_res = chain->base.wsi->WaitForFences(
+               chain->base.device, 1, &chain->base.fences[replaced],
+               true, UINT64_MAX);
+            if (wait_res != VK_SUCCESS)
+               return x11_swapchain_result(chain, VK_ERROR_OUT_OF_DATE_KHR);
+         }
+         wsi_queue_push(&chain->acquire_queue, replaced);
+      }
+   } else {
+      wsi_queue_push(&chain->present_queue, image_index);
+   }
    return x11_swapchain_read_status_atomic(chain);
 }
 
@@ -2547,7 +2617,8 @@ x11_manage_present_queue(void *state)
       /* Not necessary to block when we have explicit sync */
       bool need_fence_wait =
             (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) ||
-             chain->no_present_idle_fence) &&
+             chain->no_present_idle_fence ||
+             chain->base.async_present_fence_wait) &&
             !chain->base.image_info.explicit_sync;
 
       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
@@ -2601,6 +2672,19 @@ x11_manage_present_queue(void *state)
          /* If next present is not FIFO, we still need to ensure we don't override that
           * present. If FIFO, we need to ensure MSC is larger than the COMPLETED frame. */
          target_msc = chain->last_present_msc + 1;
+      } else if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+                 !chain->base.image_info.explicit_sync &&
+                 chain->base.image_count >= 3 &&
+                 chain->images[image_index].present_id == 0 &&
+                 chain->images[image_index].timing_request.serial == 0) {
+         /* Keep at most one in-flight PresentPixmap in the X server so the
+          * remaining swapchain images stay available for MAILBOX replacement
+          * instead of all piling up behind the X server's PresentIdleNotify. */
+         while (chain->status >= 0 &&
+                chain->images[image_index].present_queued_count != 0) {
+            u_cnd_monotonic_wait(&chain->thread_state_cond,
+                                 &chain->thread_state_lock);
+         }
       }
 
       mtx_unlock(&chain->thread_state_lock);
@@ -3336,8 +3420,16 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    /* Termux:X11 stops delivering Present events entirely when PresentPixmap
     * carries a DRI3 idle fence, which leaves images stuck in the present
     * queue.  Opt in to passing no idle fence to that server. */
-   chain->no_present_idle_fence =
+   chain->no_present_idle_fence = wsi_device->x11.no_present_idle_fence ||
       getenv("MESA_X11_NO_PRESENT_IDLE_FENCE") != NULL;
+   /* When the background X11 presentation thread already waits on the image
+    * fence before PresentPixmap (no_present_idle_fence / raw-fd kbase path),
+    * the submitting thread does not need to stall synchronously or export a
+    * throwaway KCPU sync_file into the dma-buf on every frame. */
+   chain->base.async_present_fence_wait =
+      !wsi_device->sw &&
+      !chain->base.image_info.explicit_sync &&
+      (chain->no_present_idle_fence || wsi_device->x11.use_raw_fd_modifier);
 
    /* When images in the swapchain don't fit the window, X can still present them, but it won't
     * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change

@@ -22,7 +22,37 @@ get_resource_mask(uint32_t subqueue)
           CS_IDVS_RES | CS_TILER_RES;
 }
 
+#include "csf/panvk_event.h"
+
+void
+panvk_per_arch(event_unref)(struct panvk_device *device,
+                            struct panvk_event *event)
+{
+   (void)device;
+   (void)event;
+}
+
 #include "../csf/panvk_kbase_compute_queue.inc"
+
+static bool
+experiment_enabled(const char *name)
+{
+   const char *env = getenv("PANVK_KBASE_EXPERIMENT");
+   if (!env || !*env)
+      return false;
+
+   const size_t name_len = strlen(name);
+   for (const char *p = env; *p;) {
+      const char *end = strchr(p, ',');
+      const size_t len = end ? (size_t)(end - p) : strlen(p);
+      if (len == name_len && !memcmp(p, name, len))
+         return true;
+      if (!end)
+         break;
+      p = end + 1;
+   }
+   return false;
+}
 
 struct kbase_csf_queue {
    unsigned id;
@@ -53,6 +83,7 @@ struct allocation {
 
 static struct {
    struct panvk_device device;
+   struct panvk_physical_device phys_dev;
    struct panvk_gpu_queue queue;
    struct pan_kmod_dev kdev;
    struct pan_kmod_vm vm;
@@ -85,6 +116,19 @@ static struct {
    unsigned lost_calls;
    unsigned releases;
 } fixture;
+
+/* Mirror the production default: native event cells are required. */
+static bool
+expected_syncobjs_csf_event(void)
+{
+   return fixture.kdev.props.supported_bo_flags & PAN_KMOD_BO_FLAG_CSF_EVENT;
+}
+
+static uint64_t
+expected_sync_cell_seqno(void)
+{
+   return 1;
+}
 
 uint64_t panvk_debug;
 const struct pan_kmod_ops kbase_kmod_ops = {0};
@@ -218,6 +262,46 @@ kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
    return &fixture.queues[id];
 }
 
+/* Single-CSG stubs.  The default init path never calls these (the singleCsg
+ * token is off in this fixture); they exist so the .inc keeps linking, and
+ * they assert the shape the real implementation must produce if the token is
+ * ever enabled here. */
+struct kbase_csf_group {
+   int unused;
+};
+static struct kbase_csf_group fixture_group;
+static unsigned group_create_calls;
+
+struct kbase_csf_group *
+kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
+                       uint8_t priority, bool tiler_oom_handler,
+                       uint64_t dvs_buf)
+{
+   assert(ctx == fixture.device.kbase.ctx);
+   assert(stream_count == PANVK_SUBQUEUE_COUNT && priority == 1);
+   /* This fixture enables neither tilerOomHandler nor dvs. */
+   assert(!tiler_oom_handler && !dvs_buf);
+   group_create_calls++;
+   return &fixture_group;
+}
+
+void
+kbase_csf_group_unref(struct kbase_csf_group *group)
+{
+   assert(group == &fixture_group);
+}
+
+struct kbase_csf_queue *
+kbase_csf_queue_create_in_group(struct kbase_csf_context *ctx,
+                                struct kbase_csf_group *group,
+                                uint32_t csi_index, uint32_t ring_size,
+                                uint8_t priority)
+{
+   assert(group == &fixture_group);
+   assert(csi_index == fixture.queue_count);
+   return kbase_csf_queue_create(ctx, ring_size, priority);
+}
+
 int
 kbase_csf_queue_stop(struct kbase_csf_queue *queue)
 {
@@ -298,12 +382,15 @@ panthor_kmod_get_flush_id(const struct pan_kmod_dev *dev)
 }
 
 struct kbase_kmod_heap *
-kbase_kmod_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_size,
-                       uint32_t initial_chunks, uint32_t max_chunks,
-                       uint32_t target_in_flight, uint32_t group)
+kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+                       uint32_t chunk_size, uint32_t initial_chunks,
+                       uint32_t max_chunks, uint32_t target_in_flight,
+                       uint32_t group, bool with_buf_desc)
 {
+   (void)vm;
+   (void)with_buf_desc;
    assert(dev == &fixture.kdev && fixture.jit_calls == 2);
-   assert(chunk_size == 1024 * 1024 && initial_chunks == 10 && max_chunks == 400);
+   assert(chunk_size == 2 * 1024 * 1024 && initial_chunks == 1 && max_chunks == 552);
    assert(target_in_flight == UINT16_MAX && group == 0);
    if (!acquire())
       return NULL;
@@ -314,6 +401,12 @@ kbase_kmod_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_size,
       .chunk = 0x90000000 + fixture.heap_count * 1024 * 1024, .live = true,
    };
    return heap;
+}
+
+bool
+panvk_kbase_heap_buf_desc_enabled(void)
+{
+   return false;
 }
 
 int
@@ -349,13 +442,14 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
 {
    assert(pool == &fixture.device.mempools.rw);
    fixture.pool_count++;
+   const bool csf_event = expected_syncobjs_csf_event();
    if (fixture.pool_count == 1)
       assert(info.size == 4096 + 65536 && info.alignment == 4096);
    else {
       assert(info.alignment == 64);
       if (fixture.pool_count == 2)
          assert(info.size == sizeof(struct panvk_cs_sync32));
-      else if (fixture.pool_count == 3)
+      else if (!csf_event && fixture.pool_count == 3)
          assert(info.size == ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) *
                              PANVK_SUBQUEUE_COUNT);
       else {
@@ -378,8 +472,14 @@ VkResult
 panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
                      VkSystemAllocationScope scope, struct panvk_priv_bo **out)
 {
-   assert(dev == &fixture.device && size == 4096 * (PANVK_SUBQUEUE_COUNT + 1));
-   assert(flags == PAN_KMOD_BO_FLAG_WB_MMAP && scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   assert(dev == &fixture.device && scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   const bool init_stream = size == 4096 * (PANVK_SUBQUEUE_COUNT + 1) &&
+                            flags == PAN_KMOD_BO_FLAG_WB_MMAP;
+   const bool sync_events = expected_syncobjs_csf_event() &&
+                            size == ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) *
+                                       PANVK_SUBQUEUE_COUNT &&
+                            flags == PAN_KMOD_BO_FLAG_CSF_EVENT;
+   assert(init_stream || sync_events);
    if (!acquire()) {
       *out = NULL;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -614,9 +714,11 @@ check_wrapper(const struct kbase_csf_submit_entry *entry, unsigned id)
 static void
 check_initialization(void)
 {
+   const bool csf_event = expected_syncobjs_csf_event();
    unsigned save_regions = 0;
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       save_regions += fixture.dump_sizes[i] != 0;
+   /* The dedicated CSF_EVENT BO replaces the rw-pool slice one-for-one. */
    assert(fixture.jit_calls == 2 && fixture.acquired == 13 + save_regions);
    assert(fixture.init_flush_mask == BITFIELD_MASK(PANVK_SUBQUEUE_COUNT + 1));
    assert(fixture.queue.kbase.graphics_ready && fixture.queue.kbase.heap == &fixture.heaps[0]);
@@ -627,14 +729,25 @@ check_initialization(void)
    struct panvk_priv_mem desc = fixture.queue.tiler_heap.desc;
    struct MALI_TILER_HEAP heap;
    MALI_TILER_HEAP_unpack((const struct mali_tiler_heap_packed *)panvk_priv_mem_host_addr(desc), &heap);
-   assert(heap.size == 1024 * 1024 && heap.base == fixture.heaps[0].chunk);
+   assert(heap.size == 2 * 1024 * 1024 && heap.base == fixture.heaps[0].chunk);
    assert(heap.bottom == heap.base + 64 && heap.top == heap.base + heap.size);
    assert(panvk_priv_mem_dev_addr(desc) != fixture.heaps[0].context);
    struct panvk_cs_sync32 *ring = panvk_priv_mem_host_addr(fixture.queue.render_desc_ringbuf.syncobj);
    assert(ring->seqno == RENDER_DESC_RINGBUF_SIZE && ring->error == 0);
+   struct panvk_priv_bo *sync_bo = panvk_priv_mem_bo(fixture.queue.syncobjs);
+   assert(sync_bo);
+   if (csf_event) {
+      /* Dedicated BASE_MEM_CSF_EVENT BO, not a slice of the rw pool. */
+      assert(sync_bo->bo->flags == PAN_KMOD_BO_FLAG_CSF_EVENT);
+      assert(sync_bo->bo->size ==
+             ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) * PANVK_SUBQUEUE_COUNT);
+   } else {
+      assert(sync_bo->bo->flags == PAN_KMOD_BO_FLAG_WB_MMAP);
+   }
    struct panvk_cs_sync64 *syncs = panvk_priv_mem_host_addr(fixture.queue.syncobjs);
+   const uint64_t sync_cell_seqno = expected_sync_cell_seqno();
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      assert(syncs[i].seqno == 1 && syncs[i].error == 0 && syncs[i].pad == 0);
+      assert(syncs[i].seqno == sync_cell_seqno && syncs[i].error == 0 && syncs[i].pad == 0);
       const struct panvk_cs_subqueue_context *ctx = panvk_priv_mem_host_addr(fixture.queue.subqueues[i].context);
       struct panvk_cs_subqueue_context expected = {
          .syncobjs = panvk_priv_mem_dev_addr(fixture.queue.syncobjs),
@@ -671,7 +784,10 @@ check_initialization(void)
    const uint64_t *noop = (const void *)((const uint8_t *)fixture.queue.kbase.init_stream->addr.host + PANVK_SUBQUEUE_COUNT * 4096);
    assert(*noop == 0);
    for (unsigned i = 0; i < fixture.allocation_count; i++) {
+      /* Only CPU-cached BOs need a cache flush after a host write; the
+       * CSF_EVENT sync cells are uncached by construction. */
       if (!fixture.allocs[i].native &&
+          (fixture.allocs[i].kbo.flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
           &fixture.allocs[i].priv != panvk_priv_mem_bo(fixture.queue.subqueues[0].regs_save) &&
           &fixture.allocs[i].priv != panvk_priv_mem_bo(fixture.queue.subqueues[1].regs_save) &&
           &fixture.allocs[i].priv != panvk_priv_mem_bo(fixture.queue.subqueues[2].regs_save))
@@ -718,6 +834,8 @@ fixture_init(void)
    fixture.bad_seqno = -1;
    fixture.wait_result = 1;
    fixture.kdev.ops = &kbase_kmod_ops;
+   fixture.kdev.props.supported_bo_flags =
+      PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_CSF_EVENT;
    fixture.vm.dev = &fixture.kdev;
    fixture.device.kmod.dev = &fixture.kdev;
    fixture.device.kmod.vm = &fixture.vm;
@@ -730,6 +848,10 @@ fixture_init(void)
    fixture.device.csf.sb.all_mask = 0xff;
    fixture.device.csf.sb.all_iters_mask = 0xf8;
    fixture.device.dump_region_size = fixture.dump_sizes;
+   fixture.phys_dev.csf.tiler.chunk_size = 2 * 1024 * 1024;
+   fixture.phys_dev.csf.tiler.initial_chunks = 1;
+   fixture.phys_dev.csf.tiler.max_chunks = 552;
+   fixture.device.vk.physical = &fixture.phys_dev.vk;
    fixture.queue.vk.base.device = &fixture.device.vk;
    panvk_debug = 0;
    errno = 0;
@@ -773,15 +895,19 @@ test_acquisition_failures(void)
    for (unsigned failure = 1; failure <= 13; failure++) {
       fixture_init();
       fixture.fail_acquire = failure;
+      /* 9 is the sync-cells BO and 10 the init stream BO: both are created
+       * through panvk_priv_bo_create(), which reports a host allocation
+       * failure directly instead of routing it through the pool. */
       VkResult expected = failure <= 3 ? VK_ERROR_INITIALIZATION_FAILED :
-                          failure == 10 ? VK_ERROR_OUT_OF_HOST_MEMORY :
-                          VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                          failure == 9 || failure == 10 ?
+                             VK_ERROR_OUT_OF_HOST_MEMORY :
+                             VK_ERROR_OUT_OF_DEVICE_MEMORY;
       assert(kbase_compute_init(&fixture.queue) == expected);
       assert(fixture.acquired == failure && !fixture.submit_calls && !fixture.wait_calls);
       assert(cleanup());
       fixture_finish();
    }
-   static const unsigned indirect[] = {5, 8, 9, 11, 12, 13};
+   static const unsigned indirect[] = {5, 8, 11, 12, 13};
    for (unsigned i = 0; i < ARRAY_SIZE(indirect); i++) {
       fixture_init();
       fixture.fail_acquire = indirect[i];
@@ -912,6 +1038,91 @@ test_gates(void)
    fixture_finish();
 }
 
+static void
+check_sync_cell_seqnos(uint64_t expected)
+{
+   const struct panvk_cs_sync64 *cells =
+      panvk_priv_mem_host_addr(fixture.queue.syncobjs);
+   assert(cells);
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      assert(cells[i].seqno == expected && cells[i].error == 0 &&
+             cells[i].pad == 0);
+}
+
+static void
+check_syncobjs_csf_event(bool expect_csf)
+{
+   struct panvk_priv_bo *bo = panvk_priv_mem_bo(fixture.queue.syncobjs);
+   assert(bo);
+   if (expect_csf) {
+      assert(bo->bo->flags == PAN_KMOD_BO_FLAG_CSF_EVENT);
+      assert(bo->bo->size ==
+             ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) * PANVK_SUBQUEUE_COUNT);
+   } else {
+      assert(bo->bo->flags == PAN_KMOD_BO_FLAG_WB_MMAP);
+   }
+}
+
+struct sync_cell_case {
+   const char *env;
+   bool drop_csf_support;
+   bool expect_csf;
+   bool expect_init_success;
+};
+
+static const struct sync_cell_case sync_cell_cases[] = {
+   /* Post-flip default: event cells, upstream seqno. */
+   {NULL, false, true, true},
+   /* Only the token in the middle of a longer list. */
+   {"apiVersion1.3,dynamicRendering", false, true, true},
+   /* Known-invalid workarounds must fail instead of changing semantics. */
+   {"syncCellLegacy", false, false, false},
+   {"syncCellLegacy,syncCellInit", false, false, false},
+   {"syncCellMitigation", false, false, false},
+   /* A stack without CSF event allocations has no native sync protocol. */
+   {NULL, true, false, false},
+   /* Token matching is exact: a prefix must not select legacy. */
+   {"syncCellLega", false, true, true},
+};
+
+static void
+test_sync_cells(void)
+{
+   const char *env = getenv("PANVK_KBASE_EXPERIMENT");
+   char *saved = env ? strdup(env) : NULL;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(sync_cell_cases); k++) {
+      const struct sync_cell_case *c = &sync_cell_cases[k];
+      if (c->env)
+         setenv("PANVK_KBASE_EXPERIMENT", c->env, 1);
+      else
+         unsetenv("PANVK_KBASE_EXPERIMENT");
+
+      fixture_init();
+      if (c->drop_csf_support)
+         fixture.kdev.props.supported_bo_flags &= ~PAN_KMOD_BO_FLAG_CSF_EVENT;
+      VkResult result = kbase_compute_init(&fixture.queue);
+      if (!c->expect_init_success) {
+         assert(result == VK_ERROR_FEATURE_NOT_PRESENT);
+         assert(cleanup());
+         fixture_finish();
+         continue;
+      }
+      assert(result == VK_SUCCESS);
+      check_syncobjs_csf_event(c->expect_csf);
+      check_sync_cell_seqnos(1);
+      assert(cleanup());
+      fixture_finish();
+   }
+
+   if (saved) {
+      setenv("PANVK_KBASE_EXPERIMENT", saved, 1);
+      free(saved);
+   } else {
+      unsetenv("PANVK_KBASE_EXPERIMENT");
+   }
+}
+
 int
 main(void)
 {
@@ -921,6 +1132,7 @@ main(void)
    test_cleanup_failures();
    test_register_save();
    test_gates();
+   test_sync_cells();
    return 0;
 }
 

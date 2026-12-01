@@ -30,5 +30,11 @@ void panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *
                                              struct vk_features *features);
 void panvk_kbase_physical_device_setup(struct panvk_physical_device *device);
 void panvk_kbase_physical_device_properties(struct vk_properties *properties);
+bool panvk_kbase_tiler_heap_ops_enabled(void);
+bool panvk_kbase_tiler_heap_ops_no_frag_enabled(void);
+bool panvk_kbase_tiler_heap_ops_no_vt_end_enabled(void);
+bool panvk_kbase_heap_vt_start_lead_enabled(void);
+bool panvk_kbase_heap_vt_end_sync_enabled(void);
+bool panvk_kbase_heap_buf_desc_enabled(void);
 
 #endif

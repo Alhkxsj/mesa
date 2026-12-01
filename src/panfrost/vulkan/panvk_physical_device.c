@@ -43,6 +43,8 @@
 #if defined(HAVE_PAN_KMOD_KBASE)
 #include "kmod/kbase_kmod.h"
 #include "panvk_kbase_device.h"
+#include "panvk_kbase_dvfs.h"
+#include "panvk_kbase_timeline.h"
 #endif
 
 #include "genxml/gen_macros.h"
@@ -469,9 +471,9 @@ physical_device_init(struct panvk_physical_device *device,
       device->csf.tiler.initial_chunks = 5;
       device->csf.tiler.max_chunks = 64;
       if (panvk_physical_device_uses_kbase(device)) {
-         device->csf.tiler.chunk_size = 1024 * 1024;
-         device->csf.tiler.initial_chunks = 10;
-         device->csf.tiler.max_chunks = 400;
+         device->csf.tiler.chunk_size = 2 * 1024 * 1024;
+         device->csf.tiler.initial_chunks = 1;
+         device->csf.tiler.max_chunks = 552;
       }
    }
 
@@ -560,8 +562,11 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
                                              &device->kmod.dev);
    if (result != VK_SUCCESS)
       return result;
+   panvk_kbase_configure_dvfs(path);
    struct pan_kmod_dev *kdev = device->kmod.dev;
-   kdev->props.allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
+   kdev->props.allowed_group_priorities_mask =
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
    kdev->props.gpu_can_query_timestamp = false;
    kdev->props.timestamp_frequency = 0;
    kdev->props.timestamp_cycles_to_ns_factor = 0;
@@ -620,6 +625,14 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
    unsigned arch = pan_arch(physical_device->kmod.dev->props.gpu_id);
+   uint32_t gpu_queue_count = arch >= 10 ? 2 : 1;
+#if defined(HAVE_PAN_KMOD_KBASE)
+   if (panvk_physical_device_uses_kbase(physical_device))
+      gpu_queue_count = panvk_kbase_timeline_experiment_enabled() ? 2 : 1;
+#else
+   if (panvk_physical_device_uses_kbase(physical_device))
+      gpu_queue_count = 1;
+#endif
 
    const VkQueueFamilyProperties qfamily_props[PANVK_QUEUE_FAMILY_COUNT] = {
       [PANVK_QUEUE_FAMILY_GPU] = {
@@ -628,10 +641,8 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
             (physical_device->vk.supported_features.sparseBinding
                 ? VK_QUEUE_SPARSE_BINDING_BIT
                 : 0),
-         /* On v10+ we can support up to 127 queues but this causes timeout on
-            some CTS tests */
-         .queueCount = panvk_physical_device_uses_kbase(physical_device) ? 1 :
-                       arch >= 10 ? 2 : 1,
+         /* Keep kbase at one queue except for the timeline cross-queue test. */
+         .queueCount = gpu_queue_count,
          .timestampValidBits =
             arch >= 10 &&
                   physical_device->kmod.dev->props.gpu_can_query_timestamp
@@ -774,6 +785,8 @@ panvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    return vk_outarray_status(&out);
 }
 
+alignas(8) uint64_t panvk_process_heap_used = 0;
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_GetPhysicalDeviceMemoryProperties2(
    VkPhysicalDevice physicalDevice,
@@ -800,7 +813,7 @@ panvk_GetPhysicalDeviceMemoryProperties2(
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
 
-         uint64_t used = p_atomic_read(&physical_device->memory.heap_used);
+         uint64_t used = p_atomic_read(&panvk_process_heap_used);
          uint64_t heap_size = physical_device->memory.heaps[0].size;
 
          /* From the Vulkan 1.3.278 spec:
@@ -1469,7 +1482,9 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
        (format_feature_flags &
         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
-       !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       (!(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
+        (info->flags &
+         VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
        !(all_usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       sampleCounts |=
          get_image_format_sample_counts(physical_device, info->format);

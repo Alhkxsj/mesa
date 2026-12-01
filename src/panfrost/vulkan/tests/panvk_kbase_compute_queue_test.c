@@ -7,12 +7,14 @@
 #include "panvk_queue.h"
 #include "kmod/kbase_csf.h"
 #include "panvk_kbase_sync.h"
+#include "panvk_kbase_timeline.h"
 #include "panvk_kbase_csf_encode.h"
 #include "kmod/pan_kmod.h"
 #include "vk_sync.h"
 #include "vk_queue.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <string.h>
 
 static uint32_t
@@ -25,11 +27,16 @@ get_resource_mask(uint32_t subqueue)
 #include "../csf/panvk_kbase_compute_queue.inc"
 
 static unsigned wait_many_calls;
+static uint32_t last_wait_many_count;
 static VkResult wait_many_result = VK_SUCCESS;
 static unsigned transport_calls;
 static unsigned completion_calls;
-static uint64_t last_targets[PANVK_SUBQUEUE_COUNT];
-static struct kbase_csf_queue *last_queues[PANVK_SUBQUEUE_COUNT];
+/* Model of the published per-subqueue state: queue->kbase.targets as last
+ * submitted.  A wait may cover any subset (the ring-reclaim path) or all three
+ * subqueues (the completion object), and it may happen before the next submit,
+ * so the invariant is per subqueue rather than "same count as the last submit". */
+static uint64_t model_targets[PANVK_SUBQUEUE_COUNT];
+static struct kbase_csf_queue *model_queues[PANVK_SUBQUEUE_COUNT];
 static unsigned last_count;
 static unsigned heap_create_calls;
 static unsigned heap_destroy_calls;
@@ -42,6 +49,10 @@ static struct vk_sync *expected_signal;
 static uint64_t rearm_stream;
 static uint64_t recorded_stream_base = 0x300000;
 static bool last_was_rearm;
+static bool event_stream_log_active;
+static uint64_t event_stream_log[64];
+static unsigned event_stream_count;
+static uint64_t event_decoded_stream;
 static bool cleanup_active;
 static unsigned cleanup_stop_calls;
 static unsigned cleanup_queue_unref_calls;
@@ -49,6 +60,69 @@ static unsigned cleanup_alias_destroy_calls;
 static unsigned cleanup_bo_unref_calls;
 static unsigned cleanup_backing_put_calls;
 static struct kbase_csf_queue *fail_stop_queue;
+/* Fake timeline sync: the submit path only asks is_sync() and reserve_wait(),
+ * so a stack object plus an explicit switch is enough to drive the GPU-wait
+ * path without pulling in the real timeline implementation. */
+static struct vk_sync fake_timeline_sync;
+static bool fake_timeline_active;
+static unsigned reserve_wait_calls;
+static VkResult reserve_wait_result = VK_SUCCESS;
+static struct panvk_kbase_timeline_wait last_reserved_wait;
+
+bool
+panvk_kbase_timeline_is_sync(const struct vk_sync *sync)
+{
+   return fake_timeline_active && sync == &fake_timeline_sync;
+}
+
+VkResult
+panvk_kbase_timeline_reserve_wait(struct vk_sync *sync, uint64_t value,
+                                  struct panvk_kbase_timeline_wait *wait)
+{
+   assert(sync == &fake_timeline_sync && wait);
+   if (reserve_wait_result != VK_SUCCESS)
+      return reserve_wait_result;
+   reserve_wait_calls++;
+   *wait = (struct panvk_kbase_timeline_wait){
+      .address = 0xab0000,
+      .value = value,
+   };
+   last_reserved_wait = *wait;
+   return VK_SUCCESS;
+}
+
+/* What the encoded gating entry carried, captured by the submit wrapper. */
+static bool expect_timeline_wait_entry;
+static bool saw_timeline_wait_before_call;
+static uint64_t decoded_wait_address;
+static uint64_t decoded_wait_threshold;
+/* Ring-reclaim observation: how much of its budget the execute path actually
+ * handed to kbase_csf_wait, and a one-shot way to make the ring look full. */
+static bool record_reclaim_deadline;
+static uint64_t last_reclaim_budget_ns;
+static unsigned submit_eagain_count;
+
+VkResult
+panvk_kbase_timeline_reserve_signal(
+   struct vk_sync *sync, uint64_t value,
+   struct panvk_kbase_timeline_signal *signal)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VkResult
+panvk_kbase_timeline_commit_signal(
+   struct panvk_kbase_timeline_signal *signal,
+   struct kbase_csf_queue *const *queues, uint32_t count,
+   const uint64_t *targets)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+void
+panvk_kbase_timeline_fail_signal(struct vk_sync *sync)
+{
+}
 
 void
 pan_kmod_bo_put(struct pan_kmod_bo *bo)
@@ -104,6 +178,25 @@ __wrap__vk_queue_set_lost(struct vk_queue *queue, const char *file, int line,
 uint64_t panvk_debug;
 const struct pan_kmod_ops kbase_kmod_ops = {0};
 
+bool
+panvk_per_arch(event_is_set)(struct panvk_event *event)
+{
+   const struct panvk_cs_sync32 *cells =
+      panvk_priv_mem_host_addr(event->syncobjs);
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (!cells[i].seqno)
+         return false;
+   }
+   return true;
+}
+
+void
+panvk_per_arch(event_unref)(struct panvk_device *dev,
+                            struct panvk_event *event)
+{
+   assert(p_atomic_read(&event->refcnt) > 0);
+   p_atomic_dec(&event->refcnt);
+}
 
 struct kbase_kmod_heap {
    uint64_t context;
@@ -111,14 +204,23 @@ struct kbase_kmod_heap {
 };
 
 struct kbase_kmod_heap *
-kbase_kmod_heap_create(struct pan_kmod_dev *dev, uint32_t chunk, uint32_t initial,
-                       uint32_t max, uint32_t inflight, uint32_t group)
+kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+                       uint32_t chunk, uint32_t initial, uint32_t max,
+                       uint32_t inflight, uint32_t group, bool with_buf_desc)
 {
+   (void)vm;
+   (void)with_buf_desc;
    struct kbase_kmod_heap *heap = calloc(1, sizeof(*heap));
-   assert(heap && chunk == 1024 * 1024 && initial <= max);
+   assert(heap && chunk == 2 * 1024 * 1024 && initial <= max);
    heap->context = 0x800000 + (++heap_create_calls) * 4096;
    heap->chunk = 0x1000000 + heap_create_calls * 1024 * 1024;
    return heap;
+}
+
+bool
+panvk_kbase_heap_buf_desc_enabled(void)
+{
+   return false;
 }
 
 int
@@ -234,10 +336,10 @@ __wrap_vk_sync_wait_many(struct vk_device *device, uint32_t wait_count,
                   uint64_t abs_timeout_ns)
 {
    (void)device;
-   (void)wait_count;
    (void)waits;
    (void)flags;
    (void)abs_timeout_ns;
+   last_wait_many_count = wait_count;
    wait_many_calls++;
    return wait_many_result;
 }
@@ -250,6 +352,7 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
    uint64_t heap = 0, stream = 0;
    uint32_t stream_size = 0;
    unsigned heaps = 0, calls = 0;
+   unsigned wait64_index = UINT32_MAX, call_index = UINT32_MAX;
    for (unsigned i = 0; i < entry->size / sizeof(*commands); i++) {
       switch (commands[i] >> 56) {
       case MALI_CS_OPCODE_MOVE32: {
@@ -283,6 +386,22 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
          stream = regs[packet.address] | ((uint64_t)regs[packet.address + 1] << 32);
          stream_size = regs[packet.length];
          calls++;
+         call_index = i;
+         break;
+      }
+      case MALI_CS_OPCODE_SYNC_WAIT64: {
+         struct MALI_CS_SYNC_WAIT64 packet;
+         MALI_CS_SYNC_WAIT64_unpack(
+            (const struct mali_cs_sync_wait64_packed *)&commands[i], &packet);
+         assert(!packet.error_reject &&
+                packet.condition == MALI_CS_CONDITION_GREATER);
+         assert(packet.address + 1 < ARRAY_SIZE(regs) &&
+                packet.data + 1 < ARRAY_SIZE(regs));
+         decoded_wait_address = regs[packet.address] |
+                                ((uint64_t)regs[packet.address + 1] << 32);
+         decoded_wait_threshold = regs[packet.data] |
+                                  ((uint64_t)regs[packet.data + 1] << 32);
+         wait64_index = i;
          break;
       }
       default:
@@ -290,6 +409,17 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
       }
    }
    assert(calls == 1 && stream_size);
+   if (expect_timeline_wait_entry) {
+      /* A pure gating submission: the noop stream carries the wait, the wait
+       * has to precede the call into that stream, and nothing about it may
+       * depend on the host having waited first. */
+      assert(subqueue == PANVK_SUBQUEUE_COMPUTE && heaps == 0);
+      assert(stream == rearm_stream && stream_size == sizeof(uint64_t));
+      assert(wait64_index != UINT32_MAX && call_index != UINT32_MAX);
+      assert(wait64_index < call_index);
+      saw_timeline_wait_before_call = true;
+      return false;
+   }
    if (subqueue == PANVK_SUBQUEUE_COMPUTE)
       assert(heaps == 0);
    else
@@ -298,7 +428,10 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
       assert(subqueue != PANVK_SUBQUEUE_COMPUTE && stream_size == sizeof(uint64_t));
       return true;
    }
-   assert(stream == recorded_stream_base + subqueue * 4096);
+   if (event_stream_log_active)
+      event_decoded_stream = stream;
+   else
+      assert(stream == recorded_stream_base + subqueue * 4096);
    return false;
 }
 
@@ -311,6 +444,12 @@ kbase_csf_submit(const struct kbase_csf_submit_entry *entries, uint32_t count)
              VK_TIMEOUT);
    last_count = count;
    last_was_rearm = false;
+   if (submit_eagain_count) {
+      /* Model a full userspace ring so the reclaim path runs. */
+      submit_eagain_count--;
+      errno = EAGAIN;
+      return -1;
+   }
    for (unsigned i = 0; i < count; i++) {
       assert(entries[i].commands && entries[i].size > 0);
       uint32_t subqueue = ((uintptr_t)entries[i].queue - 0x2000) / 16;
@@ -319,11 +458,15 @@ kbase_csf_submit(const struct kbase_csf_submit_entry *entries, uint32_t count)
       if (i)
          assert(rearm == last_was_rearm);
       last_was_rearm = rearm;
-      last_queues[i] = entries[i].queue;
-      last_targets[i] = entries[i].target;
+      assert(model_queues[subqueue] == entries[i].queue);
+      model_targets[subqueue] = entries[i].target;
    }
    if (last_was_rearm)
       assert(count == 2);
+   if (event_stream_log_active) {
+      assert(count == 1 && event_stream_count < ARRAY_SIZE(event_stream_log));
+      event_stream_log[event_stream_count++] = event_decoded_stream;
+   }
    transport_calls++;
    return 0;
 }
@@ -332,9 +475,16 @@ int
 kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                const uint64_t *targets, uint64_t deadline)
 {
-   assert(queues && count == last_count && targets);
-   for (unsigned i = 0; i < count; i++)
-      assert(queues[i] == last_queues[i] && targets[i] == last_targets[i]);
+   assert(queues && count > 0 && count <= PANVK_SUBQUEUE_COUNT && targets);
+   for (unsigned i = 0; i < count; i++) {
+      assert(queues[i]);
+      unsigned subqueue = ((uintptr_t)queues[i] - 0x2000) / 16;
+      assert(subqueue < PANVK_SUBQUEUE_COUNT);
+      assert(queues[i] == model_queues[subqueue]);
+      assert(targets[i] == model_targets[subqueue]);
+      for (unsigned j = 0; j < i; j++)
+         assert(queues[j] != queues[i]);
+   }
    if (expected_signal)
       assert(vk_sync_wait(NULL, expected_signal, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
              VK_TIMEOUT);
@@ -342,8 +492,110 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       return 0;
    if (last_was_rearm)
       saw_rearm = true;
+   if (record_reclaim_deadline)
+      last_reclaim_budget_ns = deadline - os_time_get_nano();
    completion_calls++;
    return 1;
+}
+
+struct event_test_event {
+   struct panvk_event event;
+   struct panvk_priv_bo bo;
+   struct panvk_cs_sync32 cells[PANVK_SUBQUEUE_COUNT];
+};
+
+struct event_test_cmd {
+   struct panvk_cmd_buffer cmd;
+   struct panvk_event_ref refs[2];
+   uint64_t commands[16];
+};
+
+static void
+event_test_event_init(struct event_test_event *event)
+{
+   memset(event, 0, sizeof(*event));
+   event->event.refcnt = 1;
+   event->event.syncobjs.bo = (uintptr_t)&event->bo;
+   event->bo.addr.host = event->cells;
+}
+
+static void
+event_test_cmd_init(struct event_test_cmd *recorded, uint64_t stream,
+                    struct panvk_event **events, uint32_t event_count,
+                    bool wait, enum panvk_event_update update)
+{
+   memset(recorded, 0, sizeof(*recorded));
+   assert(event_count && event_count <= ARRAY_SIZE(recorded->refs));
+   const struct cs_builder_conf conf = {
+      .nr_registers = 128,
+      .nr_kernel_registers = 4,
+      .ls_sb_slot = SB_ID(LS),
+   };
+   const struct cs_buffer buffer = {
+      .cpu = recorded->commands,
+      .gpu = stream + PANVK_SUBQUEUE_COMPUTE * 4096,
+      .capacity = ARRAY_SIZE(recorded->commands),
+   };
+   cs_builder_init(&recorded->cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder,
+                   &conf, buffer);
+   cs_req_res(&recorded->cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder,
+              CS_COMPUTE_RES);
+   cs_end(&recorded->cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+   recorded->cmd.state.events = recorded->refs;
+   recorded->cmd.state.event_count = event_count;
+   recorded->cmd.state.event_capacity = event_count;
+   recorded->cmd.state.contains_event_waits = wait;
+   for (uint32_t i = 0; i < event_count; i++) {
+      recorded->refs[i] = (struct panvk_event_ref){
+         .event = events[i],
+         .update = update,
+         .wait = wait,
+         .has_uncovered_wait = wait && update != PANVK_EVENT_UPDATE_SET,
+      };
+   }
+}
+
+static void
+event_test_cmd_fini(struct event_test_cmd *recorded)
+{
+   cs_builder_fini(&recorded->cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+}
+
+static VkResult
+event_test_submit(struct panvk_gpu_queue *queue, struct event_test_cmd *recorded,
+                  struct vk_sync *fence)
+{
+   struct vk_command_buffer *command_buffer = &recorded->cmd.vk;
+   struct vk_sync_signal signal = {.sync = fence};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = &command_buffer,
+      .signal_count = fence != NULL,
+      .signals = fence ? &signal : NULL,
+   };
+   return kbase_compute_submit(queue, &submit);
+}
+
+static struct vk_sync *
+event_test_fence(void)
+{
+   struct vk_sync *fence = calloc(1, panvk_kbase_sync_type.size);
+   assert(fence);
+   assert(vk_sync_init(NULL, fence, &panvk_kbase_sync_type, 0, 0) == VK_SUCCESS);
+   return fence;
+}
+
+static void
+event_test_fence_destroy(struct vk_sync *fence)
+{
+   vk_sync_finish(NULL, fence);
+   free(fence);
+}
+
+static bool
+event_test_pending(struct vk_sync *fence)
+{
+   return vk_sync_wait(NULL, fence, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
 }
 
 int
@@ -353,6 +605,10 @@ main(void)
     * graphics submission instead of waiting for the production interval. */
    setenv("PANVK_KBASE_TEST_HEAP_INTERVAL", "1", 1);
    struct panvk_device device = {0};
+   struct panvk_physical_device phys_dev = {0};
+   phys_dev.csf.tiler.chunk_size = 2 * 1024 * 1024;
+   phys_dev.csf.tiler.initial_chunks = 1;
+   phys_dev.csf.tiler.max_chunks = 552;
    struct panvk_gpu_queue queue = {0};
    struct pan_kmod_dev kdev = {.ops = &kbase_kmod_ops};
    device.kmod.dev = &kdev;
@@ -370,8 +626,13 @@ main(void)
       queue.kbase.queues[i] = (void *)(uintptr_t)(0x2000 + i * 16);
       queue.subqueues[i].context = (struct panvk_priv_mem){.bo = (uintptr_t)&context_bo};
    }
+   device.vk.physical = &phys_dev.vk;
    queue.vk.base.device = &device.vk;
    queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] = 17;
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      model_queues[i] = queue.kbase.queues[i];
+      model_targets[i] = queue.kbase.targets[i];
+   }
 
    struct vk_queue_submit submit = {0};
    assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
@@ -441,9 +702,25 @@ main(void)
    submit.command_buffers = &recorded;
    assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
    assert(transport_calls == 1 && completion_calls == 1 && queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == 18);
+   assert(unsetenv("PANVK_KBASE_EXPERIMENT") == 0);
    cmdbuf.state.contains_event_waits = true;
-   assert(kbase_compute_submit(&queue, &submit) == VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(transport_calls == 1);
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   assert(transport_calls == 2 && completion_calls == 1 &&
+          queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == 19);
+   unsigned transports_before_event_gate = transport_calls;
+   unsigned completions_before_event_gate = completion_calls;
+   unsigned wait_many_before_event_gate = wait_many_calls;
+   uint64_t target_before_event_gate = queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE];
+   assert(setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.0,eventWaitNative", 1) == 0);
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   assert(transport_calls == transports_before_event_gate + 1);
+   assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == target_before_event_gate + 1);
+   assert(unsetenv("PANVK_KBASE_EXPERIMENT") == 0);
+   transport_calls = transports_before_event_gate;
+   completion_calls = completions_before_event_gate;
+   wait_many_calls = wait_many_before_event_gate;
+   queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] = target_before_event_gate;
+   model_targets[PANVK_SUBQUEUE_COMPUTE] = target_before_event_gate;
    cmdbuf.state.contains_event_waits = false;
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       cs_builder_fini(&cmdbuf.state.cs[i].builder);
@@ -458,10 +735,13 @@ main(void)
    }
    recorded_stream_base = 0x500000;
    recorded = &graphics.vk;
+   graphics.state.draw_count = 12345;
    assert(kbase_compute_submit(&queue, &submit) == VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(transport_calls == 1);
+   assert(transport_calls == 2);
+   /* A rejected submission must not have charged the heap budget. */
+   assert(queue.kbase.tiler_submit_count == 0 && queue.kbase.tiler_draw_count == 0);
    queue.kbase.graphics_ready = true;
-   queue.kbase.heap = kbase_kmod_heap_create(&kdev, 1024 * 1024, 10, 400, 65535, 0);
+   queue.kbase.heap = kbase_kmod_heap_create(&kdev, NULL, 2 * 1024 * 1024, 1, 552, 65535, 0, false);
    initial_heap = queue.kbase.heap;
    uint64_t heap_storage[512] = {0};
    struct pan_kmod_bo heap_kbo = {.dev = &kdev, .size = 4096};
@@ -504,8 +784,18 @@ main(void)
           VK_SUCCESS);
    assert(saw_rearm && heap_create_calls == 2 && heap_destroy_calls == 1);
    assert(queue.kbase.retired_heap == NULL);
-   assert(transport_calls == 3 && completion_calls == 3 && last_count == 3);
-   assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == 19);
+   /* The renewal above reset both generation counters. */
+   assert(queue.kbase.tiler_submit_count == 0 && queue.kbase.tiler_draw_count == 0);
+   /* The draw budget decides renewal on its own (submit interval out of the
+    * way), and a zero budget disables the draw trigger entirely. */
+   assert(!kbase_heap_renew_due(1, 0, 128, 458752));
+   assert(kbase_heap_renew_due(128, 0, 128, 458752));
+   assert(!kbase_heap_renew_due(1, 458751, 1000000, 458752));
+   assert(kbase_heap_renew_due(1, 458752, 1000000, 458752));
+   assert(!kbase_heap_renew_due(1, UINT64_MAX, 1000000, 0));
+   assert(kbase_heap_renew_due(1000000, 0, 1000000, 0));
+   assert(transport_calls == 4 && completion_calls == 3 && last_count == 3);
+   assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == 20);
    assert(queue.kbase.targets[0] == 2 && queue.kbase.targets[1] == 2);
    struct kbase_kmod_heap *old_heap = queue.kbase.heap;
    unsigned destroyed_before_failure = heap_destroy_calls;
@@ -516,7 +806,7 @@ main(void)
    assert(lost_calls == 1 && queue.kbase.retired_heap == old_heap);
    assert(queue.kbase.heap != old_heap);
    assert(heap_destroy_calls == destroyed_before_failure && !saw_rearm);
-   assert(transport_calls == 4 && completion_calls == 3);
+   assert(transport_calls == 5 && completion_calls == 3);
    assert(queue.kbase.targets[0] == 3 && queue.kbase.targets[1] == 3);
    assert(vk_sync_wait(NULL, expected_signal, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
           VK_TIMEOUT);
@@ -524,8 +814,8 @@ main(void)
 
    struct panvk_gpu_queue retire_queue = queue;
    retire_queue.kbase.retired_heap = NULL;
-   retire_queue.kbase.heap = kbase_kmod_heap_create(&kdev, 1024 * 1024, 10,
-                                                  400, 65535, 0);
+   retire_queue.kbase.heap = kbase_kmod_heap_create(&kdev, NULL, 2 * 1024 * 1024, 1,
+                                                  552, 65535, 0, false);
    fail_destroy_heap = retire_queue.kbase.heap;
    unsigned transports_before_retirement = transport_calls;
    unsigned completions_before_retirement = completion_calls;
@@ -542,9 +832,272 @@ main(void)
    assert(kbase_kmod_heap_destroy(retire_queue.kbase.retired_heap) == 0);
    assert(kbase_kmod_heap_destroy(retire_queue.kbase.heap) == 0);
 
+   /* Timeline waits are resolved by the GPU, not by the submitting thread.  A
+    * pure gating submission therefore has to reach the ring with the wait
+    * encoded ahead of the gated stream, and must never block the host on the
+    * value first. */
+   fake_timeline_active = true;
+   struct vk_sync_wait timeline_submit_wait = {
+      .sync = &fake_timeline_sync,
+      .wait_value = 9,
+   };
+   submit.signal_count = 0;
+   submit.signals = NULL;
+   submit.command_buffer_count = 0;
+   submit.command_buffers = NULL;
+   submit.wait_count = 1;
+   submit.waits = &timeline_submit_wait;
+   uint64_t compute_target_before = queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE];
+   unsigned wait_many_before = wait_many_calls;
+   unsigned transports_before_gating = transport_calls;
+   expect_timeline_wait_entry = true;
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   expect_timeline_wait_entry = false;
+   assert(reserve_wait_calls == 1);
+   assert(last_reserved_wait.address == 0xab0000 && last_reserved_wait.value == 9);
+   /* The gating wait is never handed to the host.  vk_sync_wait_many is called
+    * unconditionally by the submit path, so the call count still advances, but
+    * it carries nothing: no timeline value is resolved on this thread. */
+   assert(wait_many_calls == wait_many_before + 1);
+   assert(last_wait_many_count == 0);
+   assert(transport_calls == transports_before_gating + 1);
+   assert(saw_timeline_wait_before_call);
+   assert(decoded_wait_address == 0xab0000);
+   assert(decoded_wait_threshold == 8);
+   assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == compute_target_before + 1);
+
+   /* A wait the implementation refuses is reported, and nothing is submitted. */
+   unsigned wait_many_gated = wait_many_calls;
+   reserve_wait_result = VK_ERROR_DEVICE_LOST;
+   assert(kbase_compute_submit(&queue, &submit) == VK_ERROR_DEVICE_LOST);
+   assert(lost_calls == 2 && wait_many_calls == wait_many_gated);
+   assert(last_wait_many_count == 0);
+   assert(transport_calls == transports_before_gating + 1);
+   reserve_wait_result = VK_SUCCESS;
+
+   /* The ring-reclaim window has to cover a gating wait instead of calling the
+    * queue lost after the default slice, and the override is honored. */
+   submit_eagain_count = 1;
+   record_reclaim_deadline = true;
+   assert(setenv("PANVK_KBASE_TEST_RECLAIM_NS", "100000000", 1) == 0);
+   expect_timeline_wait_entry = true;
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   expect_timeline_wait_entry = false;
+   assert(last_reclaim_budget_ns > 50000000ull &&
+          last_reclaim_budget_ns <= 100000000ull);
+   assert(unsetenv("PANVK_KBASE_TEST_RECLAIM_NS") == 0);
+   submit_eagain_count = 1;
+   expect_timeline_wait_entry = true;
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   expect_timeline_wait_entry = false;
+   assert(last_reclaim_budget_ns > 5000000000ull);
+   record_reclaim_deadline = false;
+   fake_timeline_active = false;
+   submit.wait_count = 0;
+   submit.waits = NULL;
+
+   /* A binary semaphore already dominated by this same queue's targets skips
+    * submitting a redundant noop compute job, while a semaphore carrying a
+    * target not yet covered by this queue still emits the GPU wait into the
+    * ring instead of blocking this thread. */
+   struct vk_sync *binary = calloc(1, panvk_kbase_sync_type.size);
+   assert(binary &&
+          vk_sync_init(NULL, binary, &panvk_kbase_sync_type, 0, 0) == VK_SUCCESS);
+   assert(panvk_kbase_sync_set_pending(binary, &kbase_completion_ops, &queue,
+                                       PANVK_SUBQUEUE_COUNT,
+                                       queue.kbase.targets) == VK_SUCCESS);
+   struct vk_sync_wait binary_submit_wait = {
+      .sync = binary,
+      .wait_value = 0,
+   };
+   submit.wait_count = 1;
+   submit.waits = &binary_submit_wait;
+   unsigned transports_before_same_q = transport_calls;
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   assert(transport_calls == transports_before_same_q);
+
+   uint64_t higher_targets[PANVK_SUBQUEUE_COUNT] = {0};
+   uint64_t binary_target = model_targets[PANVK_SUBQUEUE_COMPUTE] + 1;
+   higher_targets[PANVK_SUBQUEUE_COMPUTE] = binary_target;
+   assert(panvk_kbase_sync_set_pending(binary, &kbase_completion_ops, &queue,
+                                       PANVK_SUBQUEUE_COUNT,
+                                       higher_targets) == VK_SUCCESS);
+   unsigned wait_many_before_binary = wait_many_calls;
+   expect_timeline_wait_entry = true;
+   assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+   expect_timeline_wait_entry = false;
+   assert(wait_many_calls == wait_many_before_binary + 1);
+   assert(last_wait_many_count == 0);
+   assert(saw_timeline_wait_before_call);
+   assert(decoded_wait_address == 0x400000);
+   assert(decoded_wait_threshold == binary_target - 1);
+   submit.wait_count = 0;
+   submit.waits = NULL;
+   vk_sync_finish(NULL, binary);
+   free(binary);
+
    vk_sync_finish(NULL, expected_signal);
    free(expected_signal);
    expected_signal = NULL;
+
+   {
+      memcpy(model_targets, queue.kbase.targets, sizeof(model_targets));
+      simple_mtx_init(&device.kbase.event_lock, mtx_plain);
+      list_inithead(&device.kbase.event_queues);
+      device.kbase.event_scheduler_initialized = true;
+      list_addtail(&queue.kbase.event.device_link, &device.kbase.event_queues);
+      queue.kbase.event.registered = true;
+      assert(setenv("PANVK_KBASE_EXPERIMENT",
+                    "apiVersion1.0,eventWaitNative", 1) == 0);
+
+      struct event_test_event event_a, event_b, event_c;
+      event_test_event_init(&event_a);
+      event_test_event_init(&event_b);
+      event_test_event_init(&event_c);
+      struct panvk_event *a = &event_a.event;
+      struct panvk_event *b = &event_b.event;
+      struct panvk_event *c = &event_c.event;
+      struct panvk_event *ab[] = {a, b};
+      struct event_test_cmd wait_a, wait_b, wait_ab;
+      struct event_test_cmd set_a, set_b, set_c, reset_b;
+      event_test_cmd_init(&wait_a, 0x1000000, &a, 1, true,
+                          PANVK_EVENT_UPDATE_NONE);
+      event_test_cmd_init(&wait_b, 0x1100000, &b, 1, true,
+                          PANVK_EVENT_UPDATE_NONE);
+      event_test_cmd_init(&wait_ab, 0x1200000, ab, 2, true,
+                          PANVK_EVENT_UPDATE_NONE);
+      event_test_cmd_init(&set_a, 0x1300000, &a, 1, false,
+                          PANVK_EVENT_UPDATE_SET);
+      event_test_cmd_init(&set_b, 0x1400000, &b, 1, false,
+                          PANVK_EVENT_UPDATE_SET);
+      event_test_cmd_init(&set_c, 0x1500000, &c, 1, false,
+                          PANVK_EVENT_UPDATE_SET);
+      event_test_cmd_init(&reset_b, 0x1600000, &b, 1, false,
+                          PANVK_EVENT_UPDATE_RESET);
+      const uint64_t compute_offset = PANVK_SUBQUEUE_COMPUTE * 4096;
+      event_stream_log_active = true;
+      event_stream_count = 0;
+
+      struct vk_sync *signal_first = event_test_fence();
+      assert(event_test_submit(&queue, &set_a, NULL) == VK_SUCCESS);
+      assert(event_test_submit(&queue, &wait_a, signal_first) == VK_SUCCESS);
+      assert(event_stream_count == 2);
+      assert(event_stream_log[0] == 0x1300000 + compute_offset);
+      assert(event_stream_log[1] == 0x1000000 + compute_offset);
+      assert(list_is_empty(&queue.kbase.event.deferred));
+      assert(vk_sync_wait(NULL, signal_first, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+             VK_SUCCESS);
+      event_test_fence_destroy(signal_first);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, a, false) ==
+             VK_SUCCESS);
+
+      event_stream_count = 0;
+      struct vk_sync *multi = event_test_fence();
+      unsigned transports_before_defer = transport_calls;
+      assert(event_test_submit(&queue, &wait_ab, multi) == VK_SUCCESS);
+      assert(transport_calls == transports_before_defer);
+      assert(event_stream_count == 0 && event_test_pending(multi));
+      assert(!list_is_empty(&queue.kbase.event.deferred));
+      assert(event_test_submit(&queue, &set_c, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 1 && event_test_pending(multi));
+      assert(event_test_submit(&queue, &set_a, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 2 && event_test_pending(multi));
+      assert(event_test_submit(&queue, &set_b, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 4);
+      assert(event_stream_log[0] == 0x1500000 + compute_offset);
+      assert(event_stream_log[1] == 0x1300000 + compute_offset);
+      assert(event_stream_log[2] == 0x1400000 + compute_offset);
+      assert(event_stream_log[3] == 0x1200000 + compute_offset);
+      assert(vk_sync_wait(NULL, multi, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+             VK_SUCCESS);
+      assert(list_is_empty(&queue.kbase.event.deferred));
+      event_test_fence_destroy(multi);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, a, false) ==
+             VK_SUCCESS);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, b, false) ==
+             VK_SUCCESS);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, c, false) ==
+             VK_SUCCESS);
+
+      event_stream_count = 0;
+      struct vk_sync *first = event_test_fence();
+      struct vk_sync *second = event_test_fence();
+      assert(event_test_submit(&queue, &wait_a, first) == VK_SUCCESS);
+      assert(event_test_submit(&queue, &wait_b, second) == VK_SUCCESS);
+      assert(event_stream_count == 0);
+      assert(event_test_pending(first) && event_test_pending(second));
+      assert(event_test_submit(&queue, &set_b, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 1);
+      assert(event_test_pending(first) && event_test_pending(second));
+      assert(event_test_submit(&queue, &reset_b, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 2);
+      assert(event_test_pending(first) && event_test_pending(second));
+      assert(event_test_submit(&queue, &set_a, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 4);
+      assert(event_stream_log[2] == 0x1300000 + compute_offset);
+      assert(event_stream_log[3] == 0x1000000 + compute_offset);
+      assert(vk_sync_wait(NULL, first, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+             VK_SUCCESS);
+      assert(event_test_pending(second));
+      assert(event_test_submit(&queue, &set_b, NULL) == VK_SUCCESS);
+      assert(event_stream_count == 6);
+      assert(event_stream_log[4] == 0x1400000 + compute_offset);
+      assert(event_stream_log[5] == 0x1100000 + compute_offset);
+      assert(vk_sync_wait(NULL, second, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+             VK_SUCCESS);
+      event_test_fence_destroy(first);
+      event_test_fence_destroy(second);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, a, false) ==
+             VK_SUCCESS);
+      assert(panvk_per_arch(kbase_event_host_update)(&device, b, false) ==
+             VK_SUCCESS);
+
+      event_stream_count = 0;
+      struct vk_sync *host = event_test_fence();
+      assert(event_test_submit(&queue, &wait_ab, host) == VK_SUCCESS);
+      assert(event_stream_count == 0 && event_test_pending(host));
+      for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         event_a.cells[i].seqno = 1;
+         event_b.cells[i].seqno = 1;
+      }
+      assert(panvk_per_arch(kbase_event_host_update)(&device, a, true) ==
+             VK_SUCCESS);
+      assert(event_stream_count == 0 && event_test_pending(host));
+      assert(panvk_per_arch(kbase_event_host_update)(&device, b, true) ==
+             VK_SUCCESS);
+      assert(event_stream_count == 1);
+      assert(event_stream_log[0] == 0x1200000 + compute_offset);
+      assert(vk_sync_wait(NULL, host, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+             VK_SUCCESS);
+      event_test_fence_destroy(host);
+      for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+         event_a.cells[i].seqno = 0;
+      assert(panvk_per_arch(kbase_event_host_update)(&device, a, false) ==
+             VK_SUCCESS);
+
+      event_stream_count = 0;
+      struct vk_sync *teardown = event_test_fence();
+      assert(event_test_submit(&queue, &wait_a, teardown) == VK_SUCCESS);
+      assert(event_stream_count == 0 && event_test_pending(teardown));
+      kbase_event_queue_cleanup(&queue);
+      assert(event_test_pending(teardown));
+      event_test_fence_destroy(teardown);
+
+      list_del(&queue.kbase.event.device_link);
+      queue.kbase.event.registered = false;
+      device.kbase.event_scheduler_initialized = false;
+      simple_mtx_destroy(&device.kbase.event_lock);
+      event_stream_log_active = false;
+      assert(unsetenv("PANVK_KBASE_EXPERIMENT") == 0);
+      event_test_cmd_fini(&wait_a);
+      event_test_cmd_fini(&wait_b);
+      event_test_cmd_fini(&wait_ab);
+      event_test_cmd_fini(&set_a);
+      event_test_cmd_fini(&set_b);
+      event_test_cmd_fini(&set_c);
+      event_test_cmd_fini(&reset_b);
+   }
+
    queue.kbase.desc_alias = (void *)0x9000;
    struct pan_kmod_bo ring_bo = {.dev = &kdev};
    queue.render_desc_ringbuf.bo = &ring_bo;

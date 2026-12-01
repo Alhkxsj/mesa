@@ -1,13 +1,17 @@
 #include "panvk_device.h"
 #include "panvk_kbase_device.h"
 #include "panvk_kbase_sync.h"
+#include "panvk_kbase_timeline.h"
 #include "panvk_physical_device.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include "c11/threads.h"
 #include "kmod/kbase_kmod.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
@@ -20,6 +24,11 @@
 
 const struct pan_kmod_ops kbase_kmod_ops = {0};
 
+/* Provided by panvk_kbase_timeline_test_stubs.c: the doorbell the timeline
+ * implementation rings when a payload it owns is signalled. */
+extern unsigned panvk_kbase_timeline_test_wake_calls;
+extern int panvk_kbase_timeline_test_wake_result;
+
 struct runtime_fixture {
    struct panvk_instance instance;
    struct panvk_physical_device physical_device;
@@ -29,6 +38,26 @@ struct runtime_fixture {
    VkAllocationCallbacks allocation_callbacks;
    bool fail_allocation;
 };
+
+struct timeline_wait_args {
+   struct vk_device *device;
+   struct vk_sync *sync;
+   uint64_t value;
+   VkResult result;
+   atomic_bool started;
+   atomic_bool done;
+};
+
+static int
+timeline_wait_thread(void *data)
+{
+   struct timeline_wait_args *args = data;
+   atomic_store_explicit(&args->started, true, memory_order_release);
+   args->result = vk_sync_wait(args->device, args->sync, args->value,
+                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   atomic_store_explicit(&args->done, true, memory_order_release);
+   return 0;
+}
 
 static void *
 test_alloc(void *user_data, size_t size, size_t alignment,
@@ -144,8 +173,8 @@ fixture_init(struct runtime_fixture *fixture)
                          &fixture->allocation_callbacks) == VK_SUCCESS);
    fixture->device.kmod.dev = &fixture->kdev;
 
-   assert(fixture->device.vk.timeline_mode == VK_DEVICE_TIMELINE_MODE_NONE);
-   assert(fixture->device.vk.submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
+   assert(fixture->device.vk.timeline_mode == VK_DEVICE_TIMELINE_MODE_ASSISTED);
+   assert(fixture->device.vk.submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
    assert(vk_queue_init(&fixture->queue, &fixture->device.vk, &queue_info, 0) ==
           VK_SUCCESS);
    assert(fixture->queue.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
@@ -200,9 +229,11 @@ test_binary_semaphore_lifecycle(struct runtime_fixture *fixture)
       .initialValue = 1,
    };
    create_info.pNext = &timeline_type;
+   setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.0", 1);
    assert(fixture->device.vk.dispatch_table.CreateSemaphore(
              device, &create_info, NULL, &semaphore) ==
           VK_ERROR_FEATURE_NOT_PRESENT);
+   unsetenv("PANVK_KBASE_EXPERIMENT");
 
    VkExportSemaphoreCreateInfo export_info = {
       .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
@@ -219,6 +250,115 @@ test_binary_semaphore_lifecycle(struct runtime_fixture *fixture)
              device, &create_info, &fixture->allocation_callbacks, &semaphore) ==
           VK_ERROR_OUT_OF_HOST_MEMORY);
    fixture->fail_allocation = false;
+}
+
+static void
+test_timeline_cpu_eventfd(struct runtime_fixture *fixture)
+{
+   struct vk_sync *sync = calloc(1, panvk_kbase_timeline_sync_type.size);
+   assert(sync);
+   assert(vk_sync_init(&fixture->device.vk, sync,
+                       &panvk_kbase_timeline_sync_type,
+                       VK_SYNC_IS_TIMELINE, 3) == VK_SUCCESS);
+
+   uint64_t value = 0;
+   assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+   assert(value == 3);
+   assert(vk_sync_wait(&fixture->device.vk, sync, 8,
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   assert(vk_sync_wait(&fixture->device.vk, sync, UINT64_MAX,
+                       VK_SYNC_WAIT_COMPLETE, UINT64_MAX) ==
+          VK_ERROR_FEATURE_NOT_PRESENT);
+
+   struct timeline_wait_args wait_8 = {
+      .device = &fixture->device.vk,
+      .sync = sync,
+      .value = 8,
+      .result = VK_NOT_READY,
+   };
+   struct timeline_wait_args wait_10 = {
+      .device = &fixture->device.vk,
+      .sync = sync,
+      .value = 10,
+      .result = VK_NOT_READY,
+   };
+   atomic_init(&wait_8.started, false);
+   atomic_init(&wait_8.done, false);
+   atomic_init(&wait_10.started, false);
+   atomic_init(&wait_10.done, false);
+   thrd_t thread_8, thread_10;
+   assert(thrd_create(&thread_8, timeline_wait_thread, &wait_8) == thrd_success);
+   assert(thrd_create(&thread_10, timeline_wait_thread, &wait_10) == thrd_success);
+   while (!atomic_load_explicit(&wait_8.started, memory_order_acquire) ||
+          !atomic_load_explicit(&wait_10.started, memory_order_acquire))
+      thrd_yield();
+   const struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000};
+   thrd_sleep(&delay, NULL);
+   assert(panvk_kbase_timeline_test_wake_calls == 0);
+   assert(vk_sync_signal(&fixture->device.vk, sync, 8) == VK_SUCCESS);
+   /* The GPU has to be told as well: a host signal never reaches the command
+    * streams blocked on this payload by itself. */
+   assert(panvk_kbase_timeline_test_wake_calls == 1);
+   assert(thrd_join(thread_8, NULL) == thrd_success);
+   assert(wait_8.result == VK_SUCCESS);
+   assert(!atomic_load_explicit(&wait_10.done, memory_order_acquire));
+   assert(vk_sync_signal(&fixture->device.vk, sync, 10) == VK_SUCCESS);
+   assert(panvk_kbase_timeline_test_wake_calls == 2);
+   assert(thrd_join(thread_10, NULL) == thrd_success);
+   assert(wait_10.result == VK_SUCCESS);
+   assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+   assert(value == 10);
+
+   /* Oracle for the wake path: with the notification skipped the value still
+    * advances, so the call, not the payload write, is what releases streams. */
+   assert(setenv("PANVK_KBASE_TIMELINE_NO_WAKE", "1", 1) == 0);
+   assert(vk_sync_signal(&fixture->device.vk, sync, 12) == VK_SUCCESS);
+   assert(panvk_kbase_timeline_test_wake_calls == 2);
+   assert(unsetenv("PANVK_KBASE_TIMELINE_NO_WAKE") == 0);
+   assert(vk_sync_signal(&fixture->device.vk, sync, 13) == VK_SUCCESS);
+   assert(panvk_kbase_timeline_test_wake_calls == 3);
+
+   /* A doorbell that cannot be rung is a lost device, never a silently dropped
+    * notification. */
+   panvk_kbase_timeline_test_wake_result = -1;
+   assert(vk_sync_signal(&fixture->device.vk, sync, 14) == VK_ERROR_DEVICE_LOST);
+   assert(panvk_kbase_timeline_test_wake_calls == 4);
+   panvk_kbase_timeline_test_wake_result = 0;
+
+   vk_sync_finish(&fixture->device.vk, sync);
+   free(sync);
+}
+
+static void
+test_timeline_payload_limit(struct runtime_fixture *fixture)
+{
+   struct vk_sync *sync = calloc(1, panvk_kbase_timeline_sync_type.size);
+   assert(sync);
+   assert(vk_sync_init(&fixture->device.vk, sync,
+                       &panvk_kbase_timeline_sync_type,
+                       VK_SYNC_IS_TIMELINE, (uint64_t)UINT32_MAX + 1) ==
+          VK_ERROR_FEATURE_NOT_PRESENT);
+   free(sync);
+
+   sync = calloc(1, panvk_kbase_timeline_sync_type.size);
+   assert(sync);
+   assert(vk_sync_init(&fixture->device.vk, sync,
+                       &panvk_kbase_timeline_sync_type,
+                       VK_SYNC_IS_TIMELINE, UINT32_MAX - 1) == VK_SUCCESS);
+   assert(vk_sync_signal(&fixture->device.vk, sync, UINT32_MAX) == VK_SUCCESS);
+   assert(vk_sync_signal(&fixture->device.vk,
+                         sync, (uint64_t)UINT32_MAX + 1) ==
+          VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(vk_sync_wait(&fixture->device.vk, sync,
+                       (uint64_t)UINT32_MAX + 1,
+                       VK_SYNC_WAIT_COMPLETE, UINT64_MAX) ==
+          VK_ERROR_FEATURE_NOT_PRESENT);
+
+   uint64_t value = 0;
+   assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+   assert(value == UINT32_MAX);
+   vk_sync_finish(&fixture->device.vk, sync);
+   free(sync);
 }
 
 static void
@@ -281,7 +421,8 @@ test_device_capability_rejection(struct runtime_fixture *fixture)
    info.enabledExtensionCount = 1;
    info.ppEnabledExtensionNames = &extension;
    assert(vk_device_init(&rejected, &fixture->physical_device.vk, &dispatch,
-                         &info, NULL) == VK_ERROR_EXTENSION_NOT_PRESENT);
+                         &info, NULL) == VK_SUCCESS);
+   vk_device_finish(&rejected);
 }
 
 int
@@ -291,6 +432,8 @@ main(void)
    fixture_init(&fixture);
    test_device_capability_rejection(&fixture);
    test_binary_semaphore_lifecycle(&fixture);
+   test_timeline_cpu_eventfd(&fixture);
+   test_timeline_payload_limit(&fixture);
    test_common_fences_and_queue_idle(&fixture);
    fixture_finish(&fixture);
    return 0;

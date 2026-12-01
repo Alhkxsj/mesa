@@ -538,6 +538,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       image_params = &drm_params.base;
    }
 
+   chain->base.is_headless = true;
    result = wsi_swapchain_init(wsi_device, &chain->base, device,
                                pCreateInfo, image_params, pAllocator);
 
@@ -556,6 +557,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.wait_for_present2 = wsi_headless_swapchain_wait_for_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
    chain->base.image_count = num_images;
+   chain->base.is_headless = true;
 
    uint32_t image = 0;
    for (; image < chain->base.image_count; image++) {

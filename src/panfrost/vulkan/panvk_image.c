@@ -740,7 +740,8 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
    assert(ms_img_info.flags &
           VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT);
    ms_img_info.flags &=
-      ~VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+      ~(VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT |
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
 
    for (uint32_t msaa_idx = 0; msaa_idx < ARRAY_SIZE(img->ms_imgs);
         ++msaa_idx) {

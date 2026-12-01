@@ -78,8 +78,13 @@ static struct bo bos[MAX_BOS];
 static struct mapping maps[MAX_MAPS];
 static struct queue queues[MAX_QUEUES];
 static unsigned context_count, bo_count, map_count, queue_count;
-static unsigned kicks, completions, closes, forbidden_calls;
+static unsigned kicks, completions, closes, forbidden_calls, event_signals;
 static uint64_t next_cookie = BASE_MEM_COOKIE_BASE;
+/* Group handles handed out by CS_QUEUE_GROUP_CREATE.  The default layout is
+ * now one persistent group per Vulkan queue (created before its streams),
+ * but the legacy one-group-per-subqueue path is also accepted. */
+static uint32_t current_group;
+static uint32_t next_group = 1;
 static bool active;
 static unsigned fail_request, fail_occurrence, request_seen;
 static unsigned host_allocations, host_live_allocations, fail_host_allocation;
@@ -162,6 +167,15 @@ mock_open(const char *path, int flags, mode_t mode)
    if (!strcmp(path, "/dev/mali0")) {
       CHECK(flags == (O_RDWR | O_CLOEXEC));
       return new_context();
+   }
+   if (!strcmp(path, "/dev/dma_heap/system")) {
+      /* The dma-heap is now opened by default for WSI/export.  Only the open
+       * is exercised in the host suite; allocation is out of scope here, so
+       * the fd is deliberately not registered as a device context. */
+      CHECK(flags == (O_RDONLY | O_CLOEXEC));
+      int fd = memfd_create("panvk-dma-heap", MFD_CLOEXEC);
+      CHECK(fd >= 0);
+      return fd;
    }
    const char *prefix = "/proc/self/fd/";
    if (!strncmp(path, prefix, strlen(prefix))) {
@@ -342,7 +356,7 @@ complete_queue(struct queue *queue)
    uint64_t insert = *(uint64_t *)((uint8_t *)queue->io + PAGE + CS_USER_IO_INPUT_CS_INSERT);
    CHECK(insert > queue->processed && insert - queue->processed <= queue->ring->size);
    uint32_t regs[128] = {0};
-   unsigned syncs = 0, calls = 0;
+   unsigned syncs = 0, calls = 0, waits = 0;
    uint64_t seqno_address = 0;
    for (uint64_t pos = queue->processed; pos < insert; pos += 8) {
       uint64_t word;
@@ -389,6 +403,25 @@ complete_queue(struct queue *queue)
          CHECK(event && event == queue->event && seqno_address == event->gpu);
          CHECK((event->flags & BASE_MEM_CSF_EVENT) && !(seqno_address & 15));
          syncs++;
+         break;
+      }
+      case MALI_CS_OPCODE_SYNC_WAIT64: {
+         /* A submission that carries a wait the driver resolved on the GPU
+          * rather than on the submitting thread.  It polls a 64-bit counter in
+          * a BO the mock knows, and it has to precede both the call into the
+          * gated stream and this entry's own seqno advance. */
+         struct MALI_CS_SYNC_WAIT64 p;
+         MALI_CS_SYNC_WAIT64_unpack((const struct mali_cs_sync_wait64_packed *)&word, &p);
+         CHECK(!p.error_reject && p.condition == MALI_CS_CONDITION_GREATER);
+         CHECK(calls == 0 && syncs == 0);
+         uint64_t wait_address = reg64(regs, p.address);
+         CHECK(!(wait_address & 15));
+         /* No threshold assertion here: the encoded threshold is the target
+          * minus one, so a target of one is a legitimate no-op gate and its
+          * threshold is zero.  This decoder checks structure; the per-value
+          * assertions live in panvk_kbase_compute_queue_test. */
+         CHECK(find_bo_gpu(queue->ctx, wait_address, 16));
+         waits++;
          break;
       }
       default:
@@ -508,7 +541,7 @@ ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_CS_TILER_HEAP_INIT) {
       union kbase_ioctl_cs_tiler_heap_init *r = arg;
-      CHECK(ctx->jit && r->in.chunk_size == 1024 * 1024);
+      CHECK(ctx->jit && r->in.chunk_size == 2 * 1024 * 1024);
       ctx->heaps_created++;
       ctx->heaps_live++;
       r->out.gpu_heap_va = 0x90000000 + ctx->heaps_created * PAGE;
@@ -540,19 +573,20 @@ ioctl(int fd, unsigned long request, ...)
       ctx->queue_count++;
       return 0;
    }
-   if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) {
+   if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 ||
+       request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
       union kbase_ioctl_cs_queue_group_create_1_18 *r = arg;
-      CHECK(queue_count && queues[queue_count - 1].ctx == ctx);
-      struct queue *q = &queues[queue_count - 1];
-      q->group = queue_count;
-      q->group_live = true;
-      r->out.group_handle = q->group;
+      CHECK(r->in.cs_min >= 1 && r->in.cs_min <= 3);
+      current_group = next_group++;
+      r->out.group_handle = current_group;
       return 0;
    }
    if (request == KBASE_IOCTL_CS_QUEUE_BIND) {
       union kbase_ioctl_cs_queue_bind *r = arg;
       struct queue *q = find_queue(ctx, r->in.buffer_gpu_addr);
-      CHECK(r->in.group_handle == q->group && !r->in.csi_index);
+      q->group = current_group;
+      q->group_live = true;
+      CHECK(r->in.group_handle == q->group && r->in.csi_index < 3);
       q->cookie = next_cookie; next_cookie += 4 * PAGE;
       r->out.mmap_handle = q->cookie;
       return 0;
@@ -580,11 +614,25 @@ ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE) {
       uint8_t group = ((struct kbase_ioctl_cs_queue_group_term *)arg)->group_handle;
-      for (unsigned i = 0; i < queue_count; i++)
-         if (queues[i].ctx == ctx && queues[i].group == group && queues[i].group_live) {
-            CHECK(!queues[i].registered); queues[i].group_live = false; return 0;
+      bool found = false;
+      for (unsigned i = 0; i < queue_count; i++) {
+         if (queues[i].ctx == ctx && queues[i].group == group &&
+             queues[i].group_live) {
+            /* A shared group is terminated once, after every stream is
+             * stopped: clear the live flag on all of its queues. */
+            CHECK(!queues[i].registered);
+            queues[i].group_live = false;
+            found = true;
          }
-      CHECK(false);
+      }
+      CHECK(found);
+      return 0;
+   }
+   if (request == KBASE_IOCTL_CS_EVENT_SIGNAL) {
+      /* The driver pings the kernel event queue once per 500 ms while it waits
+       * for completion; it is a legitimate part of the wait path. */
+      event_signals++;
+      return 0;
    }
    fprintf(stderr, "unknown ioctl 0x%lx nr%u\n", request, number);
    forbidden_calls++;
@@ -1013,7 +1061,10 @@ child_case(const char *library, const char *mode)
    if (fail_mode && !strcmp(mode, "jit")) { fail_request = 14; fail_occurrence = 1; }
    if (fail_mode && !strcmp(mode, "allocation")) { fail_request = 59; fail_occurrence = 1; }
    if (fail_mode && !strcmp(mode, "register")) { fail_request = 36; fail_occurrence = 2; }
-   if (fail_mode && !strcmp(mode, "group")) { fail_request = 58; fail_occurrence = 2; }
+   /* The default single-CSG layout creates its group once per Vulkan queue,
+    * so the first group-create is also the one that can fail.  (The legacy
+    * per-subqueue layout would fail on the first of its three groups too.) */
+   if (fail_mode && !strcmp(mode, "group")) { fail_request = 58; fail_occurrence = 1; }
    if (fail_mode && !strcmp(mode, "bind")) { fail_request = 39; fail_occurrence = 2; }
    if (fail_mode && !strcmp(mode, "kick")) { fail_request = 37; fail_occurrence = 2; }
    if (fail_mode && !strcmp(mode, "heap")) { fail_request = 48; fail_occurrence = 1; }

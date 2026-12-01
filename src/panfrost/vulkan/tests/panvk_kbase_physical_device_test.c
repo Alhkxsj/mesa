@@ -1,6 +1,7 @@
 #include "panvk_physical_device.h"
 #include "panvk_kbase_device.h"
 #include "panvk_kbase_sync.h"
+#include "panvk_kbase_timeline.h"
 #include "panvk_entrypoints.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
@@ -164,17 +165,26 @@ main(void)
    struct panvk_physical_device device = {0};
    assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
    assert(device.vk.instance == &instance.vk && device.model && !device.vk.wsi_device);
-   assert(device.vk.properties.apiVersion == VK_API_VERSION_1_0);
+   assert(device.vk.properties.apiVersion == VK_API_VERSION_1_4);
+   const uint64_t frequency = device.kmod.dev->props.timestamp_frequency;
+   const double period = frequency ? 1e9 / frequency : 0;
+   assert(device.kmod.dev->props.gpu_can_query_timestamp == (frequency != 0));
+   assert(device.kmod.dev->props.timestamp_cycles_to_ns_factor == period);
+   assert(device.vk.properties.timestampComputeAndGraphics == (frequency != 0));
+   assert(device.vk.properties.timestampPeriod == (frequency ? (float)period : 1.0f));
    assert(device.vk.supported_sync_types[0] == &panvk_kbase_sync_type);
-   assert(!device.vk.supported_sync_types[1]);
-   assert(!device.vk.supported_features.timelineSemaphore && !device.vk.supported_features.sparseBinding);
-   assert(!device.vk.supported_extensions.KHR_external_memory_fd && !device.vk.supported_extensions.KHR_swapchain);
-   assert(device.csf.tiler.chunk_size == 1024 * 1024);
+   assert(device.vk.supported_sync_types[1] == &panvk_kbase_timeline_sync_type &&
+          !device.vk.supported_sync_types[2]);
+   assert(device.vk.supported_features.timelineSemaphore && !device.vk.supported_features.sparseBinding);
+   /* dma-buf import is implemented; the swapchain only appears with WSI. */
+   assert(device.vk.supported_extensions.KHR_external_memory_fd &&
+          !device.vk.supported_extensions.KHR_swapchain);
+   assert(device.csf.tiler.chunk_size == 2 * 1024 * 1024);
    uint32_t count = 1;
    VkQueueFamilyProperties2 family = {.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
    panvk_GetPhysicalDeviceQueueFamilyProperties2(panvk_physical_device_to_handle(&device), &count, &family);
-   assert(count == 1 && family.queueFamilyProperties.queueCount == 1);
-   assert(family.queueFamilyProperties.timestampValidBits == 0);
+   assert(count == 1 && family.queueFamilyProperties.queueCount == 2);
+   assert(family.queueFamilyProperties.timestampValidBits == (frequency ? 64 : 0));
    assert(!(family.queueFamilyProperties.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT));
    VkPhysicalDeviceExternalBufferInfo external_info = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
@@ -182,8 +192,12 @@ main(void)
    };
    VkExternalBufferProperties external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
    panvk_GetPhysicalDeviceExternalBufferProperties(panvk_physical_device_to_handle(&device), &external_info, &external);
-   assert(!external.externalMemoryProperties.externalMemoryFeatures);
-   assert(!external.externalMemoryProperties.compatibleHandleTypes);
+   /* Import works through kbase_kmod_bo_import(); export is still ENOTSUP. */
+   assert(external.externalMemoryProperties.externalMemoryFeatures ==
+          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+   assert(external.externalMemoryProperties.compatibleHandleTypes ==
+          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT));
    assert(!external.externalMemoryProperties.exportFromImportedHandleTypes);
    uint8_t cache_uuid[VK_UUID_SIZE];
    assert(cache_calls == 1 && strstr(cache_renderer, "kbase_m4a_v1"));
@@ -200,10 +214,59 @@ main(void)
    assert(!memcmp(cache_uuid, device.cache_uuid, sizeof(cache_uuid)));
    panvk_physical_device_finish(&device);
    assert(destroyed == 3);
+
+   setenv("PANVK_KBASE_EXPERIMENT", "tsAdvert", 1);
+   memset(&device, 0, sizeof(device));
+   assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
+   const uint64_t timestamp_frequency = device.kmod.dev->props.timestamp_frequency;
+   if (timestamp_frequency) {
+      const double expected_factor = 1e9 / timestamp_frequency;
+      assert(device.kmod.dev->props.gpu_can_query_timestamp);
+      assert(device.kmod.dev->props.timestamp_cycles_to_ns_factor == expected_factor);
+      assert(device.vk.properties.timestampComputeAndGraphics);
+      assert(device.vk.properties.timestampPeriod == (float)expected_factor);
+   } else {
+      assert(!device.kmod.dev->props.gpu_can_query_timestamp);
+      assert(device.kmod.dev->props.timestamp_cycles_to_ns_factor == 0);
+      assert(!device.vk.properties.timestampComputeAndGraphics);
+      assert(device.vk.properties.timestampPeriod == 1.0f);
+   }
+   count = 1;
+   family = (VkQueueFamilyProperties2){
+      .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+   };
+   panvk_GetPhysicalDeviceQueueFamilyProperties2(
+      panvk_physical_device_to_handle(&device), &count, &family);
+   assert(family.queueFamilyProperties.timestampValidBits ==
+          (timestamp_frequency ? 64 : 0));
+   panvk_physical_device_finish(&device);
+   assert(destroyed == 4);
+   unsetenv("PANVK_KBASE_EXPERIMENT");
+
+   setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.0", 1);
+   memset(&device, 0, sizeof(device));
+   assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
+   assert(device.vk.supported_sync_types[0] == &panvk_kbase_sync_type &&
+          !device.vk.supported_sync_types[1] &&
+          !device.vk.supported_features.timelineSemaphore);
+   count = 1;
+   family = (VkQueueFamilyProperties2){
+      .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+   };
+   panvk_GetPhysicalDeviceQueueFamilyProperties2(
+      panvk_physical_device_to_handle(&device), &count, &family);
+   assert(count == 1 && family.queueFamilyProperties.queueCount == 1);
+   assert(family.queueFamilyProperties.timestampValidBits == 0);
+   assert(!device.vk.properties.timestampComputeAndGraphics &&
+          device.vk.properties.timestampPeriod == 1.0f);
+   panvk_physical_device_finish(&device);
+   assert(destroyed == 5);
+   unsetenv("PANVK_KBASE_EXPERIMENT");
+
    incompatible = true;
    memset(&device, 0, sizeof(device));
    assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_ERROR_INCOMPATIBLE_DRIVER);
-   assert(!device.vk.instance && destroyed == 3);
+   assert(!device.vk.instance && destroyed == 5);
    vk_instance_finish(&instance.vk);
    return 0;
 }

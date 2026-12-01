@@ -4,10 +4,12 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -36,6 +38,7 @@ struct kbase_csf_context {
    atomic_uint refs;
    atomic_bool cancelled;
    atomic_bool lost;
+   atomic_uint_least64_t last_status_poll_ns;
    mtx_t lock;
    mtx_t reader_lock;
    struct pan_kmod_dev *dev;
@@ -44,10 +47,24 @@ struct kbase_csf_context {
    struct kbase_csf_caps caps;
 };
 
+/* A queue group shared by several command streams (single-CSG layout).
+ * It does not own a context reference: every queue created in the group
+ * holds both a group reference and its own context reference, so the last
+ * group reference is always dropped while the context is still alive. */
+struct kbase_csf_group {
+   struct kbase_csf_context *ctx;
+   atomic_uint refs;
+   uint32_t stream_count;
+   uint8_t handle;
+};
+
 struct kbase_csf_queue {
    atomic_uint refs;
    atomic_bool cancelled;
    struct kbase_csf_context *ctx;
+   /* Shared group this queue is bound to, or NULL when the queue owns its
+    * own group (group_valid/group_handle below). */
+   struct kbase_csf_group *group;
    struct pan_kmod_bo *ring;
    struct pan_kmod_bo *seqno;
    void *user_io;
@@ -65,7 +82,16 @@ struct kbase_csf_queue {
    uint8_t group_valid;
    uint8_t queue_registered;
    uint8_t quarantined;
+   /* Read-only diagnostics (PANVK_KBASE_DIAG_CSF): last CPU write into the
+    * ring and its timestamp, so publish can report the exact range it flushed. */
+   uint64_t diag_write_off;
+   uint64_t diag_write_size;
+   uint64_t diag_write_ns;
+   uint64_t diag_write_seq;
 };
+
+static void diag_ring_alloc(const struct kbase_csf_queue *q);
+static void group_unref_locked(struct kbase_csf_group *group);
 
 static bool
 ctx_is_lost(struct kbase_csf_context *ctx)
@@ -120,6 +146,7 @@ kbase_csf_context_create(struct pan_kmod_dev *dev)
    atomic_init(&ctx->refs, 1);
    atomic_init(&ctx->cancelled, false);
    atomic_init(&ctx->lost, false);
+   atomic_init(&ctx->last_status_poll_ns, 0);
    if (mtx_init(&ctx->lock, mtx_plain) != thrd_success) {
       free(ctx);
       errno = ENOMEM;
@@ -302,6 +329,31 @@ kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
 }
 
 static int check_notifications(struct kbase_csf_context *ctx);
+static uint64_t monotonic_ns(void);
+
+int
+kbase_csf_context_status_fast(struct kbase_csf_context *ctx)
+{
+   if (!ctx) {
+      errno = EINVAL;
+      return -1;
+   }
+   if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire)) {
+      errno = ECANCELED;
+      return -1;
+   }
+   if (atomic_load_explicit(&ctx->lost, memory_order_acquire)) {
+      errno = EIO;
+      return -1;
+   }
+   uint64_t now = monotonic_ns();
+   uint64_t last = atomic_load_explicit(&ctx->last_status_poll_ns,
+                                        memory_order_relaxed);
+   if (now && last && now - last < 5000000ull)
+      return 0;
+   atomic_store_explicit(&ctx->last_status_poll_ns, now, memory_order_relaxed);
+   return kbase_csf_context_status(ctx);
+}
 
 int
 kbase_csf_context_status(struct kbase_csf_context *ctx)
@@ -379,7 +431,8 @@ queue_destroy(struct kbase_csf_queue *queue)
       queue->quarantined = 1;
       return;
    }
-   if (queue->queue_registered || queue->group_valid || queue->user_io) {
+   if (queue->queue_registered || queue->group_valid || queue->user_io ||
+       queue->group) {
       queue->quarantined = 1;
       return;
    }
@@ -418,7 +471,8 @@ kbase_csf_queue_stop(struct kbase_csf_queue *queue)
    }
    struct kbase_csf_context *ctx = queue->ctx;
    mtx_lock(&ctx->lock);
-   if (!queue->queue_registered && !queue->group_valid && !queue->user_io) {
+   if (!queue->queue_registered && !queue->group_valid && !queue->user_io &&
+       !queue->group) {
       mtx_unlock(&ctx->lock);
       return 0;
    }
@@ -450,6 +504,14 @@ kbase_csf_queue_stop(struct kbase_csf_queue *queue)
       }
       queue->group_valid = 0;
    }
+   if (queue->group) {
+      /* Shared group: only terminate it once every stream is gone.  The
+       * reference is dropped while this queue still owns its context
+       * reference, so the group cannot outlive the context. */
+      struct kbase_csf_group *group = queue->group;
+      queue->group = NULL;
+      group_unref_locked(group);
+   }
    if (queue->user_io &&
        munmap(queue->user_io, BASEP_QUEUE_NR_MMAP_USER_PAGES * CSF_PAGE_SIZE)) {
       int error = errno;
@@ -471,12 +533,162 @@ power_of_two(uint32_t n)
    return n && !(n & (n - 1));
 }
 
-struct kbase_csf_queue *
-kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
-                       uint8_t priority)
+struct kbase_csf_group *
+kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
+                       uint8_t priority, bool tiler_oom_handler,
+                       uint64_t dvs_buf)
+{
+   if (!ctx || !stream_count || stream_count > 32 || priority > 3) {
+      errno = EINVAL;
+      return NULL;
+   }
+   if (ctx_is_lost(ctx)) {
+      errno = ECANCELED;
+      return NULL;
+   }
+   /* The 1.6 group-create layout has no csi_handlers or dvs_buf fields, so
+    * neither the OOM exception handler nor a DVS buffer can be requested. */
+   if ((tiler_oom_handler || dvs_buf) &&
+       !pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
+      errno = ENOTSUP;
+      return NULL;
+   }
+
+   struct kbase_csf_group *group = calloc(1, sizeof(*group));
+   if (!group)
+      return NULL;
+   atomic_init(&group->refs, 1);
+   group->ctx = ctx;
+   group->stream_count = stream_count;
+
+   /* uAPI >= 1.25: use the current 112-byte group-create layout, matching the
+    * vendor driver.  Keep csi_handlers (OOM exception) and dvs_buf, and leave
+    * the reserved tail and cs_fault_report_enable zeroed (C1 evidence: the
+    * vendor kernel ignores the tail, and enabling fault reporting would be a
+    * separate behaviour change).  Fall back to _1_18 when the kernel does not
+    * know the new request, so the OOM flag is never silently dropped. */
+   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25)) {
+      union kbase_ioctl_cs_queue_group_create req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = UINT64_MAX,
+            .compute_mask = UINT64_MAX,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = 64,
+            .compute_max = 64,
+            .csi_handlers = tiler_oom_handler
+                               ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
+                               : 0,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req)) {
+         group->handle = req.out.group_handle;
+         if (getenv("PANVK_KBASE_DIAG_CSF"))
+            fprintf(stderr,
+                    "KBASE_CSF_GROUP_CREATE112 cs_min=%u csi_handlers=%u "
+                    "dvs_buf=0x%llx handle=%u\n",
+                    stream_count, req.in.csi_handlers,
+                    (unsigned long long)dvs_buf, group->handle);
+         return group;
+      }
+      if (errno != ENOTTY) {
+         int error = errno;
+         free(group);
+         errno = error;
+         return NULL;
+      }
+   }
+   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
+      union kbase_ioctl_cs_queue_group_create_1_18 req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = UINT64_MAX,
+            .compute_mask = UINT64_MAX,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = 64,
+            .compute_max = 64,
+            .csi_handlers = tiler_oom_handler
+                               ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
+                               : 0,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+         int error = errno;
+         free(group);
+         errno = error;
+         return NULL;
+      }
+      group->handle = req.out.group_handle;
+   } else {
+      union kbase_ioctl_cs_queue_group_create_1_6 req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = UINT64_MAX,
+            .compute_mask = UINT64_MAX,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = 64,
+            .compute_max = 64,
+         },
+      };
+      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req)) {
+         int error = errno;
+         free(group);
+         errno = error;
+         return NULL;
+      }
+      group->handle = req.out.group_handle;
+   }
+   return group;
+}
+
+/* ctx->lock must be held. */
+static void
+group_release_locked(struct kbase_csf_group *group)
+{
+   struct kbase_csf_context *ctx = group->ctx;
+   struct kbase_ioctl_cs_queue_group_term term = {
+      .group_handle = group->handle,
+   };
+   if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &term))
+      ctx_mark_lost(ctx);
+   free(group);
+}
+
+/* ctx->lock must be held. */
+static void
+group_unref_locked(struct kbase_csf_group *group)
+{
+   if (atomic_fetch_sub_explicit(&group->refs, 1, memory_order_acq_rel) == 1)
+      group_release_locked(group);
+}
+
+void
+kbase_csf_group_unref(struct kbase_csf_group *group)
+{
+   if (!group)
+      return;
+   struct kbase_csf_context *ctx = group->ctx;
+   mtx_lock(&ctx->lock);
+   group_unref_locked(group);
+   mtx_unlock(&ctx->lock);
+}
+
+static struct kbase_csf_queue *
+queue_create_common(struct kbase_csf_context *ctx,
+                    struct kbase_csf_group *group, uint32_t csi_index,
+                    uint32_t ring_size, uint8_t priority)
 {
    if (!ctx || ring_size < CSF_PAGE_SIZE || ring_size > CSF_MAX_RING_SIZE ||
-       !power_of_two(ring_size) || priority > 3) {
+       !power_of_two(ring_size) || priority > 3 ||
+       (group && csi_index >= group->stream_count) || (!group && csi_index)) {
       errno = EINVAL;
       return NULL;
    }
@@ -522,6 +734,7 @@ kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
        kbase_kmod_bo_sync(queue->seqno, 0, CSF_SEQNO_SIZE,
                           PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
       goto fail;
+   diag_ring_alloc(queue);
 
    struct kbase_ioctl_cs_queue_register reg = {
       .buffer_gpu_addr = queue->ring_va,
@@ -532,8 +745,12 @@ kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
       goto fail;
    queue->queue_registered = 1;
 
-   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      union kbase_ioctl_cs_queue_group_create_1_18 group = {
+   if (group) {
+      queue->group = group;
+      queue->group_handle = group->handle;
+      atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
+   } else if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
+      union kbase_ioctl_cs_queue_group_create_1_18 req = {
          .in = {
             .tiler_mask = 1,
             .fragment_mask = UINT64_MAX,
@@ -545,11 +762,12 @@ kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
             .compute_max = 64,
          },
       };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &group))
+      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
          goto fail;
-      queue->group_handle = group.out.group_handle;
+      queue->group_handle = req.out.group_handle;
+      queue->group_valid = 1;
    } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 group = {
+      union kbase_ioctl_cs_queue_group_create_1_6 req = {
          .in = {
             .tiler_mask = 1,
             .fragment_mask = UINT64_MAX,
@@ -561,16 +779,16 @@ kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
             .compute_max = 64,
          },
       };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &group))
+      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
          goto fail;
-      queue->group_handle = group.out.group_handle;
+      queue->group_handle = req.out.group_handle;
+      queue->group_valid = 1;
    }
-   queue->group_valid = 1;
 
    union kbase_ioctl_cs_queue_bind bind = {0};
    bind.in.buffer_gpu_addr = queue->ring_va;
    bind.in.group_handle = queue->group_handle;
-   bind.in.csi_index = 0;
+   bind.in.csi_index = csi_index;
    if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_BIND, &bind))
       goto fail;
    uint64_t cookie = bind.out.mmap_handle;
@@ -595,6 +813,26 @@ fail: {
    errno = error;
    return NULL;
 }
+}
+
+struct kbase_csf_queue *
+kbase_csf_queue_create(struct kbase_csf_context *ctx, uint32_t ring_size,
+                       uint8_t priority)
+{
+   return queue_create_common(ctx, NULL, 0, ring_size, priority);
+}
+
+struct kbase_csf_queue *
+kbase_csf_queue_create_in_group(struct kbase_csf_context *ctx,
+                                struct kbase_csf_group *group,
+                                uint32_t csi_index, uint32_t ring_size,
+                                uint8_t priority)
+{
+   if (!group) {
+      errno = EINVAL;
+      return NULL;
+   }
+   return queue_create_common(ctx, group, csi_index, ring_size, priority);
 }
 
 uint64_t
@@ -686,6 +924,170 @@ queue_check_live(struct kbase_csf_queue *queue)
    return 0;
 }
 
+/* ---- Read-only CSF diagnostics -----------------------------------------
+ *
+ * PANVK_KBASE_DIAG_CSF=1 turns on one line per prepare, one per published
+ * queue and one per queue per kbase_csf_wait() return.  The flag is read once
+ * and nothing below feeds a decision, changes an error code or reorders a
+ * store: every helper saves and restores errno around its fprintf.  This is
+ * the instrumentation P0-1 needs to tell "firmware never consumed the ring
+ * entry" apart from "the entry ran and its result is not visible".
+ */
+static atomic_int csf_diag_state = ATOMIC_VAR_INIT(-1);
+
+static uint64_t monotonic_ns(void);
+
+static bool
+csf_diag(void)
+{
+   int state = atomic_load_explicit(&csf_diag_state, memory_order_relaxed);
+   if (state < 0) {
+      const char *value = getenv("PANVK_KBASE_DIAG_CSF");
+      state = value && *value && strcmp(value, "0") != 0;
+      atomic_store_explicit(&csf_diag_state, state, memory_order_relaxed);
+   }
+   return state != 0;
+}
+
+static inline uint64_t
+diag_extract(const struct kbase_csf_queue *queue)
+{
+   return queue->extract ? *queue->extract : 0;
+}
+
+static inline uint32_t
+diag_active(const struct kbase_csf_queue *queue)
+{
+   if (!queue->user_io)
+      return 0;
+   return *(volatile uint32_t *)((uint8_t *)queue->user_io +
+                                 2 * CSF_PAGE_SIZE +
+                                 CS_USER_IO_OUTPUT_CS_ACTIVE);
+}
+
+/* `stage` names the step that produced this line; `ret`/`error` report the
+ * call that just returned (ret = -1 means error is meaningful). */
+static void
+diag_prepare(const struct kbase_csf_queue *queue, uint32_t size, int ret,
+             int error)
+{
+   if (!csf_diag())
+      return;
+   int saved_errno = errno;
+   fprintf(stderr,
+           "KBASE_CSF_PREPARE q=%p ret=%d errno=%d size=%u"
+           " prepared_insert=%" PRIu64 " prepared_target=%" PRIu64
+           " published_insert=%" PRIu64 " published_target=%" PRIu64
+           " extract=%" PRIu64 " active=%u\n",
+           (const void *)queue, ret, ret ? error : 0, size,
+           queue->prepared_insert, queue->prepared_target,
+           queue->published_insert, queue->published_target,
+           diag_extract(queue), diag_active(queue));
+   errno = saved_errno;
+}
+
+static void
+diag_publish(const struct kbase_csf_queue *queue, const char *path, int ret,
+             int error)
+{
+   if (!csf_diag())
+      return;
+   int saved_errno = errno;
+   fprintf(stderr,
+           "KBASE_CSF_PUBLISH q=%p path=%s ret=%d errno=%d"
+           " insert=%" PRIu64 " target=%" PRIu64
+           " extract=%" PRIu64 " active=%u\n",
+           (const void *)queue, path, ret, ret ? error : 0,
+           queue->published_insert, queue->published_target,
+           diag_extract(queue), diag_active(queue));
+   errno = saved_errno;
+}
+
+static void
+diag_wait(struct kbase_csf_queue *const *queues,
+          const uint64_t *targets, const uint64_t *last_seqno,
+          const uint64_t *first_done_ns, uint32_t count,
+          int result, uint64_t start_ns, uint64_t abs_timeout_ns, int error)
+{
+   if (!csf_diag())
+      return;
+   int saved_errno = errno;
+   uint64_t now = monotonic_ns();
+   for (uint32_t i = 0; i < count; i++) {
+      const struct kbase_csf_queue *queue = queues[i];
+      uint64_t seqno = last_seqno[i];
+      uint32_t seqno_error = 0;
+      if (queue->seqno_map) {
+         seqno = *(volatile uint64_t *)queue->seqno_map;
+         seqno_error =
+            *(volatile uint32_t *)((uint8_t *)queue->seqno_map + 8);
+      }
+      fprintf(stderr,
+              "KBASE_CSF_WAIT idx=%u q=%p result=%d errno=%d target=%" PRIu64
+              " seqno=%" PRIu64 " seqno_last_read=%" PRIu64
+              " seqno_error=%u"
+              " published_insert=%" PRIu64 " published_target=%" PRIu64
+              " extract=%" PRIu64 " active=%u elapsed_us=%" PRIu64
+              " first_done_us=%" PRIu64 " first_done_abs=%" PRIu64
+              " budget_us=%" PRId64 "\n",
+              i, (const void *)queue, result, result < 0 ? error : 0,
+              targets[i], seqno, last_seqno[i], seqno_error,
+              queue->published_insert, queue->published_target,
+              diag_extract(queue), diag_active(queue),
+              now > start_ns ? (now - start_ns) / 1000 : 0,
+              first_done_ns[i] > start_ns ?
+                 (first_done_ns[i] - start_ns) / 1000 : 0,
+              first_done_ns[i],
+              abs_timeout_ns > start_ns ?
+                 (int64_t)((abs_timeout_ns - start_ns) / 1000) : 0);
+   }
+   errno = saved_errno;
+}
+
+static void
+diag_ring_alloc(const struct kbase_csf_queue *q)
+{
+   if (!csf_diag())
+      return;
+   int saved_errno = errno;
+   fprintf(stderr,
+           "KBASE_DIAG_RING_ALLOC q=%p va=0x%" PRIx64 " size=%" PRIu64
+           " flags=0x%x wb_mmap=%u gpu_uncached=%u io_coherent=%u"
+           " host=%p ts_ns=%" PRIu64 "\n",
+           (const void *)q, q->ring_va, q->ring->size, q->ring->flags,
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_WB_MMAP),
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED),
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_IO_COHERENT),
+           q->ring_map, monotonic_ns());
+   errno = saved_errno;
+}
+
+static void
+diag_ring_pub(struct kbase_csf_queue *q, int flush_ret, const char *path)
+{
+   if (!csf_diag())
+      return;
+   int saved_errno = errno;
+   fprintf(stderr,
+           "KBASE_DIAG_RING_PUB q=%p path=%s flags=0x%x wb_mmap=%u"
+           " gpu_uncached=%u io_coherent=%u ring_va=0x%" PRIx64
+           " ring_size=%" PRIu64 " flush_off=0 flush_size=%" PRIu64
+           " flush_ret=%d last_write_off=%" PRIu64
+           " last_write_size=%" PRIu64 " last_write_dev=0x%" PRIx64
+           " last_write_ts=%" PRIu64 " entry_va=0x%" PRIx64
+           " insert=%" PRIu64 " target=%" PRIu64 " ts=%" PRIu64 "\n",
+           (const void *)q, path, q->ring->flags,
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_WB_MMAP),
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED),
+           !!(q->ring->flags & PAN_KMOD_BO_FLAG_IO_COHERENT),
+           q->ring_va, q->ring->size, q->ring->size, flush_ret,
+           q->diag_write_off, q->diag_write_size,
+           q->ring_va + q->diag_write_off, q->diag_write_ns,
+           q->ring_va + q->diag_write_off, q->published_insert,
+           q->published_target, monotonic_ns());
+   errno = saved_errno;
+}
+
 static int
 queue_prepare_locked(struct kbase_csf_queue *queue, const void *commands,
                      uint32_t size, uint64_t target)
@@ -733,6 +1135,19 @@ queue_prepare_locked(struct kbase_csf_queue *queue, const void *commands,
    }
    memcpy((uint8_t *)queue->ring_map + offset, commands, size);
    memset((uint8_t *)queue->ring_map + offset + size, 0, padded - size);
+   if (csf_diag()) {
+      queue->diag_write_off = offset;
+      queue->diag_write_size = padded;
+      queue->diag_write_ns = monotonic_ns();
+      queue->diag_write_seq++;
+      fprintf(stderr,
+              "KBASE_DIAG_RING_WRITE q=%p off=%" PRIu64 " size=%u end=%" PRIu64
+              " dev=0x%" PRIx64 " host=%p ts_ns=%" PRIu64 " seq=%" PRIu64 "\n",
+              (const void *)queue, offset, size, offset + size,
+              queue->ring_va + offset,
+              (void *)((uint8_t *)queue->ring_map + offset),
+              queue->diag_write_ns, queue->diag_write_seq);
+   }
    queue->prepared_insert += padded;
    queue->prepared_target = target;
    return 0;
@@ -749,6 +1164,7 @@ kbase_csf_queue_prepare(struct kbase_csf_queue *queue, const void *commands,
    struct kbase_csf_context *ctx = queue->ctx;
    mtx_lock(&ctx->lock);
    int ret = queue_prepare_locked(queue, commands, size, target);
+   diag_prepare(queue, size, ret, errno);
    mtx_unlock(&ctx->lock);
    return ret;
 }
@@ -768,6 +1184,22 @@ gpu_wmb(void)
 }
 
 #define CACHELINE_SIZE 64
+
+static inline void
+cache_clean_range_no_fence(const void *start, size_t size)
+{
+#if defined(__aarch64__)
+   uintptr_t ptr = (uintptr_t)start & ~(uintptr_t)(CACHELINE_SIZE - 1);
+   uintptr_t end = ((uintptr_t)start + size + CACHELINE_SIZE - 1) &
+                   ~(uintptr_t)(CACHELINE_SIZE - 1);
+
+   for (; ptr < end; ptr += CACHELINE_SIZE)
+      __asm__ volatile("dc cvac, %0" : : "r"(ptr) : "memory");
+#else
+   (void)start;
+   (void)size;
+#endif
+}
 
 /* Bring a range written by the GPU into the CPU's view without an ioctl.
  * The wait loop polls this once per slice, so routing it through
@@ -790,6 +1222,32 @@ cache_invalidate_range(const void *start, size_t size)
 }
 
 static int
+flush_ring_range(struct kbase_csf_context *ctx, struct kbase_csf_queue *q)
+{
+   const uint64_t ring_size = q->ring->size;
+   const uint64_t written = q->prepared_insert - q->published_insert;
+   const uint64_t len = MIN2(written, ring_size);
+   const uint64_t start = q->published_insert & (ring_size - 1);
+   const uint64_t first = MIN2(len, ring_size - start);
+   const uint64_t second = len - first;
+
+   if (pan_kmod_can_sync_bo_map_from_userland(ctx->dev)) {
+      cache_clean_range_no_fence((const uint8_t *)q->ring_map + start, first);
+      if (second)
+         cache_clean_range_no_fence(q->ring_map, second);
+      return 0;
+   }
+
+   if (kbase_kmod_bo_sync(q->ring, start, first,
+                          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
+      return -1;
+   if (second && kbase_kmod_bo_sync(q->ring, 0, second,
+                                    PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
+      return -1;
+   return 0;
+}
+
+static int
 publish_locked(struct kbase_csf_context *ctx,
                struct kbase_csf_queue *const *queues, uint32_t count,
                bool *inserted)
@@ -797,19 +1255,25 @@ publish_locked(struct kbase_csf_context *ctx,
    *inserted = false;
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
-      if (queue_check_live(q))
+      if (queue_check_live(q)) {
+         diag_publish(q, "check_live", -1, errno);
          return -1;
+      }
       if (!q->prepared_target || q->prepared_target <= q->published_target ||
           q->prepared_insert <= q->published_insert) {
          errno = EINVAL;
+         diag_publish(q, "target_invalid", -1, errno);
          return -1;
       }
    }
+   int flush_ret[CSF_MAX_PUBLISH] = {0};
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
-      if (kbase_kmod_bo_sync(q->ring, 0, q->ring->size,
-                             PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
+      flush_ret[i] = flush_ring_range(ctx, q);
+      if (flush_ret[i]) {
+         diag_publish(q, "flush", -1, errno);
          return -1;
+      }
    }
 
    atomic_thread_fence(memory_order_seq_cst);
@@ -835,8 +1299,11 @@ publish_locked(struct kbase_csf_context *ctx,
       if (*active) {
          *(volatile uint32_t *)q->user_io = 1;
          gpu_wmb();
-         if (*active)
+         if (*active) {
+            diag_publish(q, "doorbell", 0, 0);
+            diag_ring_pub(q, flush_ret[i], "doorbell");
             continue;
+         }
       }
       struct kbase_ioctl_cs_queue_kick kick = {
          .buffer_gpu_addr = q->ring_va,
@@ -845,8 +1312,11 @@ publish_locked(struct kbase_csf_context *ctx,
          int error = errno;
          ctx_mark_lost(ctx);
          errno = error;
+         diag_publish(q, "kick", -1, error);
          return -1;
       }
+      diag_publish(q, "kick", 0, 0);
+      diag_ring_pub(q, flush_ret[i], "kick");
    }
    return 0;
 }
@@ -932,8 +1402,11 @@ kbase_csf_submit(const struct kbase_csf_submit_entry *entries, uint32_t count)
          goto rollback;
       }
       if (queue_prepare_locked(q, entries[i].commands, entries[i].size,
-                               entries[i].target))
+                               entries[i].target)) {
+         diag_prepare(q, entries[i].size, -1, errno);
          goto rollback;
+      }
+      diag_prepare(q, entries[i].size, 0, 0);
    }
    {
       bool inserted;
@@ -1025,32 +1498,53 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       }
    }
 
-   uint64_t last_kick = monotonic_ns();
+   uint64_t start_ns = monotonic_ns();
+   uint64_t last_kick = start_ns;
    uint64_t last_seen[CSF_MAX_PUBLISH] = {0};
+   uint64_t first_done_ns[CSF_MAX_PUBLISH] = {0};
+#define WAIT_RETURN(value)                                                    \
+   do {                                                                       \
+      int _ret = (value);                                                     \
+      int _error = errno;                                                     \
+      diag_wait(queues, targets, last_seen, first_done_ns, count, _ret,      \
+                start_ns, abs_timeout_ns, _error);                          \
+      return _ret;                                                            \
+   } while (0)
    uint64_t rekick_ns = 500000000ull;
-   const char *rk = getenv("PANVK_KBASE_TEST_REKICK_MS");
-   if (rk && *rk) {
-      long long ms = strtoll(rk, NULL, 0);
-      rekick_ns = ms <= 0 ? UINT64_MAX : (uint64_t)ms * 1000000ull;
+   bool rekick_loaded = false;
+   static atomic_int wait_spin_us_state = ATOMIC_VAR_INIT(-1);
+   int wait_spin_us = atomic_load_explicit(&wait_spin_us_state, memory_order_relaxed);
+   if (wait_spin_us < 0) {
+      const char *env = getenv("PANVK_KBASE_WAIT_SPIN_US");
+      long v = (env && *env) ? strtol(env, NULL, 0) : 250;
+      wait_spin_us = (v >= 0 && v <= 5000) ? (int)v : 250;
+      atomic_store_explicit(&wait_spin_us_state, wait_spin_us, memory_order_relaxed);
    }
+   uint64_t spin_until = start_ns;
+   if (wait_spin_us > 0 && abs_timeout_ns > start_ns) {
+      uint64_t max_spin = (uint64_t)wait_spin_us * 1000ull;
+      uint64_t half_budget = (abs_timeout_ns - start_ns) / 2;
+      spin_until = start_ns + MIN2(max_spin, half_budget);
+   }
+
    for (;;) {
       if (ctx_is_lost(ctx)) {
          errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                     ECANCELED : EIO;
-         return -1;
+         WAIT_RETURN(-1);
       }
       bool complete = true;
       while (mtx_trylock(&ctx->lock) != thrd_success) {
          if (ctx_is_lost(ctx)) {
             errno = ECANCELED;
-            return -1;
+            WAIT_RETURN(-1);
          }
          uint64_t now = monotonic_ns();
          if (!now || now >= abs_timeout_ns)
-            return 0;
+            WAIT_RETURN(0);
          struct timespec delay = {
             .tv_sec = 0,
-            .tv_nsec = MIN2(abs_timeout_ns - now, 1000000ull),
+            .tv_nsec = MIN2(abs_timeout_ns - now, 50000ull),
          };
          thrd_sleep(&delay, NULL);
       }
@@ -1058,52 +1552,104 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          struct kbase_csf_queue *q = queues[i];
          if (queue_check_live(q)) {
             mtx_unlock(&ctx->lock);
-            return -1;
+            WAIT_RETURN(-1);
          }
          if (!targets[i])
             continue;
          if (targets[i] > q->published_target) {
             errno = EINVAL;
             mtx_unlock(&ctx->lock);
-            return -1;
+            WAIT_RETURN(-1);
          }
-         cache_invalidate_range(q->seqno_map, CSF_SEQNO_SIZE);
+         cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
          uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
          uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
          if (error) {
             ctx_mark_lost(ctx);
             errno = EIO;
             mtx_unlock(&ctx->lock);
-            return -1;
+            WAIT_RETURN(-1);
          }
          if (seqno < targets[i])
             complete = false;
          last_seen[i] = seqno;
+         if (seqno >= targets[i] && !first_done_ns[i])
+            first_done_ns[i] = monotonic_ns();
       }
       mtx_unlock(&ctx->lock);
       if (ctx_is_lost(ctx)) {
          errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                     ECANCELED : EIO;
-         return -1;
+         WAIT_RETURN(-1);
       }
       if (complete)
-         return 1;
+         WAIT_RETURN(1);
+
+      /* Brief lock-free userspace spin before entering ppoll: Mali-G925 frames
+       * commonly retire in 20-200 us, whereas ppoll/reader_lock contention adds
+       * 300-1000 us of scheduler wakeup latency.  seqno_map remains valid for
+       * the lifetime of the caller's queue reference. */
       uint64_t now = monotonic_ns();
+      while (now && now < spin_until && now < abs_timeout_ns) {
+         if (ctx_is_lost(ctx)) {
+            errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                       ECANCELED : EIO;
+            WAIT_RETURN(-1);
+         }
+         bool spin_complete = true;
+         for (uint32_t i = 0; i < count; i++) {
+            struct kbase_csf_queue *q = queues[i];
+            if (atomic_load_explicit(&q->cancelled, memory_order_acquire)) {
+               errno = ECANCELED;
+               WAIT_RETURN(-1);
+            }
+            if (!targets[i] || last_seen[i] >= targets[i])
+               continue;
+            cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+            uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
+            uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+            if (error) {
+               ctx_mark_lost(ctx);
+               errno = EIO;
+               WAIT_RETURN(-1);
+            }
+            last_seen[i] = seqno;
+            if (seqno < targets[i])
+               spin_complete = false;
+            else if (!first_done_ns[i])
+               first_done_ns[i] = monotonic_ns();
+         }
+         if (spin_complete)
+            WAIT_RETURN(1);
+#if defined(__aarch64__)
+         __asm__ volatile("yield" ::: "memory");
+#endif
+         now = monotonic_ns();
+      }
+
       if (!now) {
          errno = EIO;
-         return -1;
+         WAIT_RETURN(-1);
       }
       /* Re-kick periodically.  A kick can race with an in-flight group
        * suspend and get dropped, and the queue then sits with published work
        * the firmware never resumes.  Only the queues still short of their
        * target are re-kicked; re-kicking a queue that already retired would
        * inject an unrelated scheduler event into its stream. */
+      if (!rekick_loaded) {
+         const char *rk = getenv("PANVK_KBASE_TEST_REKICK_MS");
+         if (rk && *rk) {
+            long long ms = strtoll(rk, NULL, 0);
+            rekick_ns = ms <= 0 ? UINT64_MAX : (uint64_t)ms * 1000000ull;
+         }
+         rekick_loaded = true;
+      }
       if (now - last_kick >= rekick_ns) {
          if (kbase_csf_event_signal(ctx)) {
             int error = errno;
             ctx_mark_lost(ctx);
             errno = error;
-            return -1;
+            WAIT_RETURN(-1);
          }
          for (uint32_t i = 0; i < count; i++) {
             if (!targets[i] || targets[i] <= last_seen[i])
@@ -1115,30 +1661,30 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                int error = errno;
                ctx_mark_lost(ctx);
                errno = error;
-               return -1;
+               WAIT_RETURN(-1);
             }
          }
          last_kick = now;
       }
       if (now >= abs_timeout_ns)
-         return 0;
+         WAIT_RETURN(0);
 
       uint64_t remaining = abs_timeout_ns - now;
       uint64_t slice = MIN2(remaining, 1000000ull);
       if (mtx_trylock(&ctx->reader_lock) != thrd_success) {
-         struct timespec delay = {.tv_sec = 0, .tv_nsec = slice};
+         struct timespec delay = {.tv_sec = 0, .tv_nsec = MIN2(remaining, 50000ull)};
          thrd_sleep(&delay, NULL);
          continue;
       }
       if (ctx_is_lost(ctx)) {
          mtx_unlock(&ctx->reader_lock);
          errno = ECANCELED;
-         return -1;
+         WAIT_RETURN(-1);
       }
       now = monotonic_ns();
       if (!now || now >= abs_timeout_ns) {
          mtx_unlock(&ctx->reader_lock);
-         return 0;
+         WAIT_RETURN(0);
       }
       slice = MIN2(abs_timeout_ns - now, 1000000ull);
       struct timespec timeout = {.tv_sec = 0, .tv_nsec = slice};
@@ -1151,26 +1697,27 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             continue;
          ctx_mark_lost(ctx);
          errno = error;
-         return -1;
+         WAIT_RETURN(-1);
       }
       if (polled > 0) {
          if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
             mtx_unlock(&ctx->reader_lock);
             ctx_mark_lost(ctx);
             errno = EIO;
-            return -1;
+            WAIT_RETURN(-1);
          }
          if (pfd.revents & POLLIN) {
             if (check_notifications(ctx)) {
                int error = errno;
                mtx_unlock(&ctx->reader_lock);
                errno = error;
-               return -1;
+               WAIT_RETURN(-1);
             }
          }
       }
       mtx_unlock(&ctx->reader_lock);
    }
+#undef WAIT_RETURN
 }
 
 /* KCPU command queue.

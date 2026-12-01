@@ -229,6 +229,10 @@ mmap_plane(struct panvk_image *img, uint8_t p, int prot,
    if (plane_ptrs[p])
       return VK_SUCCESS;
 
+   struct panvk_device *dev = to_panvk_device(img->vk.base.device);
+   if (panvk_device_uses_kbase(dev))
+      prot = PROT_READ | PROT_WRITE;
+
    plane_ptrs[p] =
       pan_kmod_bo_mmap(img->planes[p].mem->bo, prot, MAP_SHARED, NULL);
 
@@ -303,6 +307,7 @@ image_sync_subres(struct panvk_image *img, void *plane_cpu_ptr,
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_CopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageInfo *info)
 {
+   VK_FROM_HANDLE(panvk_device, dev, device);
    VK_FROM_HANDLE(panvk_image, dst, info->dstImage);
    void *dst_cpu[PANVK_MAX_PLANES] = {NULL};
    VkResult result = VK_SUCCESS;
@@ -320,6 +325,8 @@ panvk_CopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageInfo *info)
       image_sync_subres(dst, dst_cpu[p], &info->pRegions[i].imageSubresource,
                         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
    }
+
+   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
 out_unmap:
    munmap_planes(dst, dst_cpu);
@@ -409,8 +416,8 @@ panvk_copy_image_to_image(struct panvk_image *dst,
    assert(dst_plane_idx < PANVK_MAX_PLANES);
    struct panvk_image_plane *src_plane = &src->planes[src_plane_idx];
    struct panvk_image_plane *dst_plane = &dst->planes[dst_plane_idx];
-   const struct pan_image_layout *src_plane_layout = &dst_plane->plane.layout;
-   const struct pan_image_layout *dst_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *src_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *dst_plane_layout = &dst_plane->plane.layout;
    const struct pan_image_slice_layout *src_slice_layout =
       &src_plane_layout->slices[src_subres.mipLevel];
    const struct pan_image_slice_layout *dst_slice_layout =
@@ -623,6 +630,8 @@ panvk_CopyImageToImage(VkDevice device, const VkCopyImageToImageInfo *info)
                            PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
       }
    }
+
+   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
 out_unmap:
    munmap_planes(src, src_cpu);

@@ -161,6 +161,10 @@ struct panvk_cs_subqueue_context {
       uint64_t tiler_heap;
       uint64_t geom_buf;
       struct cs_single_link_list oq_chain;
+      /* Scratch 64-bit counter target used when executing a secondary command
+       * buffer with inherited occlusion queries while no primary query is
+       * active. */
+      uint64_t dummy_oq;
       /* Timestamp queries that need to happen after the current rp. */
       struct cs_single_link_list ts_chain;
       struct cs_single_link_list ts_done_chain;
@@ -540,6 +544,20 @@ struct panvk_tls_state {
    unsigned max_wg_count;
 };
 
+enum panvk_event_update {
+   PANVK_EVENT_UPDATE_NONE,
+   PANVK_EVENT_UPDATE_SET,
+   PANVK_EVENT_UPDATE_RESET,
+};
+
+struct panvk_event_ref {
+   struct panvk_event *event;
+   enum panvk_event_update update;
+   bool wait;
+   bool has_uncovered_wait;
+   bool set_after_wait;
+};
+
 struct panvk_cond_render_state {
    bool enabled;
    bool inherited;
@@ -568,6 +586,10 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool contains_event_waits;
+      uint64_t draw_count;
+      struct panvk_event_ref *events;
+      uint32_t event_count;
+      uint32_t event_capacity;
 
       struct panvk_cond_render_state cond_render;
    } state;
@@ -575,6 +597,12 @@ struct panvk_cmd_buffer {
 
 VK_DEFINE_HANDLE_CASTS(panvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+VkResult panvk_per_arch(cmd_buffer_track_event)(
+   struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event, bool wait,
+   enum panvk_event_update update);
+VkResult panvk_per_arch(cmd_buffer_merge_event)(
+   struct panvk_cmd_buffer *cmdbuf, const struct panvk_event_ref *secondary);
 
 struct panvk_cond_render_ctx {
    bool active;

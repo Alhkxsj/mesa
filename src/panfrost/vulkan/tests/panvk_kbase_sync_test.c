@@ -1,9 +1,13 @@
 #include "panvk_kbase_sync.h"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include "c11/threads.h"
 #include "util/os_time.h"
@@ -30,6 +34,8 @@ struct test_context {
    struct vk_sync *signal_on_wait;
    uint32_t expected_count;
    uint64_t expected_targets[64];
+   uint64_t describe_address;
+   uint32_t describe_calls;
    bool gate;
    bool entered;
    bool proceed;
@@ -109,8 +115,34 @@ context_wait(void *data, uint32_t count, const uint64_t *targets,
    return result;
 }
 
+static bool
+context_describe(void *data, uint32_t count, const uint64_t *targets,
+                 struct panvk_kbase_timeline_wait *out, uint32_t cap,
+                 uint32_t *described)
+{
+   struct test_context *ctx = data;
+   ctx->describe_calls++;
+   if (!ctx->describe_address || count > cap)
+      return false;
+   for (uint32_t i = 0; i < count; i++) {
+      out[i] = (struct panvk_kbase_timeline_wait) {
+         .address = ctx->describe_address + i * 16,
+         .value = targets[i],
+      };
+   }
+   *described = count;
+   return true;
+}
+
 static const struct panvk_kbase_completion_ops completion_ops = {
    .wait = context_wait,
+   .retain = context_retain,
+   .release = context_release,
+};
+
+static const struct panvk_kbase_completion_ops described_completion_ops = {
+   .wait = context_wait,
+   .describe = context_describe,
    .retain = context_retain,
    .release = context_release,
 };
@@ -121,6 +153,63 @@ static const struct vk_sync_type *test_sync_types[] = {
    &panvk_kbase_sync_type,
    NULL,
 };
+
+static struct {
+   VkResult result;
+   uint32_t calls;
+   uint32_t wait_count;
+   struct panvk_kbase_timeline_wait waits[64];
+   int fd;
+} fake_export = {
+   .fd = -1,
+};
+
+static void
+fake_export_reset(void)
+{
+   if (fake_export.fd >= 0)
+      close(fake_export.fd);
+   memset(&fake_export, 0, sizeof(fake_export));
+   fake_export.fd = -1;
+}
+
+static void
+fake_export_close(void)
+{
+   CHECK(fake_export.fd >= 0);
+   close(fake_export.fd);
+   fake_export.fd = -1;
+}
+
+static void
+fake_export_signal(void)
+{
+   uint64_t value = 1;
+   CHECK(write(fake_export.fd, &value, sizeof(value)) == sizeof(value));
+}
+
+VkResult
+panvk_kbase_sync_export_sync_file_kcpu(
+   UNUSED struct vk_device *device,
+   const struct panvk_kbase_timeline_wait *waits, uint32_t wait_count,
+   int *sync_file)
+{
+   *sync_file = -1;
+   fake_export.calls++;
+   fake_export.wait_count = wait_count;
+   CHECK(wait_count <= ARRAY_SIZE(fake_export.waits));
+   if (wait_count)
+      memcpy(fake_export.waits, waits, wait_count * sizeof(*waits));
+   if (fake_export.result != VK_SUCCESS)
+      return fake_export.result;
+
+   fake_export.fd = eventfd(0, EFD_CLOEXEC);
+   CHECK(fake_export.fd >= 0);
+   if (!wait_count)
+      fake_export_signal();
+   *sync_file = fake_export.fd;
+   return VK_SUCCESS;
+}
 
 static void
 fixture_init(void)
@@ -480,12 +569,14 @@ static void
 test_capabilities_and_validation(void)
 {
    const struct vk_sync_type *type = &panvk_kbase_sync_type;
-   CHECK(type->features == (VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_WAIT |
+   CHECK(type->features == (VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT |
+                            VK_SYNC_FEATURE_CPU_WAIT |
                             VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL |
                             VK_SYNC_FEATURE_WAIT_PENDING | VK_SYNC_FEATURE_WAIT_ANY));
    CHECK(type->wait && type->wait_many && type->move);
+   CHECK(type->import_sync_file && type->export_sync_file);
    CHECK(!type->import_opaque_fd && !type->export_opaque_fd &&
-         !type->import_sync_file && !type->export_sync_file && !type->get_value);
+         !type->get_value);
    struct vk_sync *sync = sync_create(0);
    struct test_context ctx;
    context_init(&ctx, VK_SUCCESS);
@@ -627,6 +718,143 @@ test_prepared_commit_many(void)
    context_finish(&ctx);
 }
 
+static void
+test_sync_file_export_unavailable(void)
+{
+   fake_export_reset();
+   struct vk_sync *sync = sync_create(0);
+   int fd = 77;
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) ==
+         VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(fd == -1 && fake_export.calls == 0);
+
+   struct test_context ctx;
+   context_init(&ctx, VK_SUCCESS);
+   uint64_t target = 9;
+   set_pending(sync, &ctx, 1, &target);
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) ==
+         VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(fd == -1 && fake_export.calls == 0);
+   sync_destroy(sync);
+   context_finish(&ctx);
+
+   sync = sync_create(1);
+   fake_export.result = VK_ERROR_FEATURE_NOT_PRESENT;
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) ==
+         VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(fd == -1 && fake_export.calls == 1);
+   sync_destroy(sync);
+   fake_export_reset();
+}
+
+static void
+test_sync_file_export_signaled(void)
+{
+   fake_export_reset();
+   struct vk_sync *sync = sync_create(1);
+   int fd = -1;
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) == VK_SUCCESS);
+   CHECK(fd >= 0 && fd == fake_export.fd);
+   CHECK(fake_export.calls == 1 && fake_export.wait_count == 0);
+
+   struct pollfd pfd = {.fd = fd, .events = POLLIN};
+   CHECK(poll(&pfd, 1, 0) == 1);
+   CHECK(pfd.revents & POLLIN);
+   fake_export_close();
+   sync_destroy(sync);
+   fake_export_reset();
+}
+
+static void
+test_sync_file_export_pending(void)
+{
+   fake_export_reset();
+   struct vk_sync *sync = sync_create(0);
+   struct test_context ctx;
+   context_init(&ctx, VK_SUCCESS);
+   ctx.describe_address = 0x12345000;
+   uint64_t targets[] = {41, (1ull << 32) + 9, 0};
+   CHECK(panvk_kbase_sync_set_pending(
+            sync, &described_completion_ops, &ctx,
+            ARRAY_SIZE(targets), targets) == VK_SUCCESS);
+
+   int fd = -1;
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) == VK_SUCCESS);
+   CHECK(fd >= 0 && fake_export.calls == 1);
+   CHECK(ctx.describe_calls == 1 && fake_export.wait_count == 2);
+   CHECK(fake_export.waits[0].address == 0x12345000);
+   CHECK(fake_export.waits[0].value == 41);
+   CHECK(fake_export.waits[1].address == 0x12345010);
+   CHECK(fake_export.waits[1].value == (1ull << 32) + 9);
+
+   struct pollfd pfd = {.fd = fd, .events = POLLIN};
+   CHECK(poll(&pfd, 1, 0) == 0);
+   fake_export_signal();
+   CHECK(poll(&pfd, 1, 0) == 1);
+   CHECK(pfd.revents & POLLIN);
+   fake_export_close();
+   sync_destroy(sync);
+   context_finish(&ctx);
+
+   context_init(&ctx, VK_SUCCESS);
+   ctx.describe_address = 0x12345004;
+   sync = sync_create(0);
+   CHECK(panvk_kbase_sync_set_pending(sync, &described_completion_ops, &ctx,
+                                      1, targets) == VK_SUCCESS);
+   CHECK(vk_sync_export_sync_file(&test_device, sync, &fd) ==
+         VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(fd == -1 && fake_export.calls == 1);
+   sync_destroy(sync);
+   context_finish(&ctx);
+   fake_export_reset();
+}
+
+static void
+test_sync_file_import_host_wait(void)
+{
+   int fds[2];
+   CHECK(pipe2(fds, O_CLOEXEC) == 0);
+   struct vk_sync *sync = sync_create(0);
+   CHECK(vk_sync_import_sync_file(&test_device, sync, fds[0]) == VK_SUCCESS);
+   close(fds[0]);
+
+   CHECK(vk_sync_wait(&test_device, sync, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+         VK_TIMEOUT);
+   CHECK(vk_sync_wait(&test_device, sync, 0, VK_SYNC_WAIT_PENDING, 0) ==
+         VK_SUCCESS);
+   struct panvk_kbase_timeline_wait described;
+   uint32_t described_count = 1;
+   CHECK(panvk_kbase_sync_describe_wait(sync, &described, 1,
+                                        &described_count) ==
+         VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(described_count == 0);
+
+   struct wait_thread_args args = {
+      .device = &test_device,
+      .sync = sync,
+      .flags = VK_SYNC_WAIT_COMPLETE,
+      .deadline = TEST_DEADLINE,
+   };
+   thrd_t thread;
+   CHECK(thrd_create(&thread, wait_thread, &args) == thrd_success);
+   struct timespec delay = {.tv_nsec = 10000000};
+   thrd_sleep(&delay, NULL);
+   CHECK(write(fds[1], "x", 1) == 1);
+   CHECK(thrd_join(thread, NULL) == thrd_success);
+   CHECK(args.result == VK_SUCCESS);
+   CHECK(vk_sync_wait(&test_device, sync, 0, VK_SYNC_WAIT_COMPLETE,
+                      TEST_DEADLINE) == VK_SUCCESS);
+   CHECK(vk_sync_reset(&test_device, sync) == VK_SUCCESS);
+   CHECK(vk_sync_wait(&test_device, sync, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+         VK_TIMEOUT);
+   CHECK(vk_sync_import_sync_file(&test_device, sync, -1) == VK_SUCCESS);
+   CHECK(vk_sync_wait(&test_device, sync, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+         VK_SUCCESS);
+
+   close(fds[1]);
+   sync_destroy(sync);
+}
+
 int
 main(void)
 {
@@ -645,6 +873,10 @@ main(void)
    test_reset_releases_detached_callback();
    test_wait_many_any_and_all();
    test_wait_pending_during_resolve_and_host_signal();
+   test_sync_file_export_unavailable();
+   test_sync_file_export_signaled();
+   test_sync_file_export_pending();
+   test_sync_file_import_host_wait();
    puts("panvk kbase sync tests passed");
    return 0;
 }

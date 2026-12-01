@@ -444,6 +444,8 @@ struct panvk_draw_info {
 
    enum mesa_prim prim;
 
+   uint32_t draw_id;
+
 #if PAN_ARCH < 9
    uint32_t layer_id;
 #endif

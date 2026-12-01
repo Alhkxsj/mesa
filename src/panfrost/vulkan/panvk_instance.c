@@ -94,28 +94,28 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 #ifdef HAVE_PAN_KMOD_KBASE
    if (os_get_option("PANVK_KBASE_DEVICE")) {
       const char *experiment = getenv("PANVK_KBASE_EXPERIMENT");
-      bool rollback_1_0 = false;
+      const bool rollback_1_0 = strstr(experiment ? experiment : "", "apiVersion1.0") != NULL;
       bool rollback_1_1 = false;
-      bool api_1_2 = false;
+      bool rollback_1_2 = false;
+      bool rollback_1_3 = false;
 
-      /* Minimum 1.1 is the default for the kbase ICD; the loader must see the
-       * same instance version or it treats the ICD as 1.0.  apiVersion1.0 in
-       * the experiment switch is the explicit rollback path; apiVersion1.2
-       * is verification-only. */
+      /* Batch 4 default surface: Vulkan 1.4 (with explicit rollback tokens
+       * for apiVersion1.3 / 1.2 / 1.1 / 1.0). */
       for (const char *p = experiment; p && *p;) {
          const char *end = strchr(p, ',');
          const size_t len = end ? (size_t)(end - p) : strlen(p);
          if (len == strlen("apiVersion1.0") &&
-             !strncmp(p, "apiVersion1.0", len)) {
-            rollback_1_0 = true;
+             !strncmp(p, "apiVersion1.0", len))
             break;
-         }
          if (len == strlen("apiVersion1.1") &&
              !strncmp(p, "apiVersion1.1", len))
             rollback_1_1 = true;
          if (len == strlen("apiVersion1.2") &&
              !strncmp(p, "apiVersion1.2", len))
-            api_1_2 = true;
+            rollback_1_2 = true;
+         if (len == strlen("apiVersion1.3") &&
+             !strncmp(p, "apiVersion1.3", len))
+            rollback_1_3 = true;
          if (!end)
             break;
          p = end + 1;
@@ -123,7 +123,9 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 
       *pApiVersion = rollback_1_0 ? VK_API_VERSION_1_0 :
                      (rollback_1_1 ? VK_API_VERSION_1_1 :
-                      (api_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1));
+                      (rollback_1_2 ? VK_API_VERSION_1_2 :
+                       (rollback_1_3 ? VK_API_VERSION_1_3 :
+                        VK_API_VERSION_1_4)));
       return VK_SUCCESS;
    }
 #endif
@@ -177,12 +179,18 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
 
 #ifdef HAVE_PAN_KMOD_KBASE
 static const struct vk_instance_extension_table panvk_kbase_instance_extensions = {
+   .KHR_device_group_creation = true,
    .KHR_get_physical_device_properties2 = true,
    .KHR_external_memory_capabilities = true,
+   .KHR_external_semaphore_capabilities = true,
+   .KHR_external_fence_capabilities = true,
+   .EXT_debug_report = true,
+   .EXT_debug_utils = true,
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+   .EXT_headless_surface = true,
+#endif
 #ifdef PANVK_USE_WSI_PLATFORM
-   /* WSI needs these at the instance level. kbase cannot export dma-buf, so
-    * presentation only works through the software path; the extensions are
-    * still required for the surface object to exist at all. */
+   /* WSI needs these at the instance level. */
    .KHR_surface = true,
    .KHR_surface_maintenance1 = true,
    .EXT_surface_maintenance1 = true,

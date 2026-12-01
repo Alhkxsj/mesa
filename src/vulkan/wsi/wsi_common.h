@@ -93,6 +93,7 @@ struct wsi_device {
    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
    bool supports_modifiers;
+   bool export_present_fence;
    uint32_t maxImageDimension2D;
    uint32_t optimalBufferCopyRowPitchAlignment;
    VkPresentModeKHR override_present_mode;
@@ -141,6 +142,7 @@ struct wsi_device {
       /* Termux:X11/Winlator present raw dma-buf FDs through the DRI3
        * PixmapFromBuffers request with a private modifier value. */
       bool use_raw_fd_modifier;
+       bool no_present_idle_fence;
 
       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
        * games that cannot handle SUBOPTIMAL correctly. */
@@ -278,6 +280,7 @@ struct wsi_device_options {
    bool emulate_24as32;
    bool wait_present_before_queue;
    bool x11_use_raw_fd_modifier;
+   bool x11_no_present_idle_fence;
 };
 
 VkResult

@@ -11,12 +11,114 @@
 
 #include "util/bitscan.h"
 
+#include <stdlib.h>
+
+static VkResult
+cmd_buffer_event_reserve(struct panvk_cmd_buffer *cmdbuf,
+                         struct panvk_event *event,
+                         struct panvk_event_ref **out, bool *created)
+{
+   for (uint32_t i = 0; i < cmdbuf->state.event_count; i++) {
+      struct panvk_event_ref *ref = &cmdbuf->state.events[i];
+      if (ref->event != event)
+         continue;
+      *out = ref;
+      *created = false;
+      return VK_SUCCESS;
+   }
+
+   if (cmdbuf->state.event_count == cmdbuf->state.event_capacity) {
+      if (cmdbuf->state.event_capacity > UINT32_MAX / 2)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      uint32_t capacity = cmdbuf->state.event_capacity ?
+                             cmdbuf->state.event_capacity * 2 : 4;
+      if (capacity > SIZE_MAX / sizeof(*cmdbuf->state.events))
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      struct panvk_event_ref *events =
+         realloc(cmdbuf->state.events, capacity * sizeof(*events));
+      if (!events)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      cmdbuf->state.events = events;
+      cmdbuf->state.event_capacity = capacity;
+   }
+
+   struct panvk_event_ref *ref =
+      &cmdbuf->state.events[cmdbuf->state.event_count++];
+   *ref = (struct panvk_event_ref){
+      .event = event,
+   };
+   *out = ref;
+   *created = true;
+   return VK_SUCCESS;
+}
+
+VkResult
+panvk_per_arch(cmd_buffer_track_event)(struct panvk_cmd_buffer *cmdbuf,
+                                       struct panvk_event *event, bool wait,
+                                       enum panvk_event_update update)
+{
+   struct panvk_event_ref *ref;
+   bool created;
+   VkResult result = cmd_buffer_event_reserve(cmdbuf, event, &ref, &created);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (wait) {
+      if (ref->update != PANVK_EVENT_UPDATE_SET)
+         ref->has_uncovered_wait = true;
+      ref->wait = true;
+   }
+   if (update != PANVK_EVENT_UPDATE_NONE) {
+      if (update == PANVK_EVENT_UPDATE_SET && ref->has_uncovered_wait)
+         ref->set_after_wait = true;
+      ref->update = update;
+   }
+   return VK_SUCCESS;
+}
+
+VkResult
+panvk_per_arch(cmd_buffer_merge_event)(
+   struct panvk_cmd_buffer *cmdbuf, const struct panvk_event_ref *secondary)
+{
+   struct panvk_event_ref *primary;
+   bool created;
+   VkResult result =
+      cmd_buffer_event_reserve(cmdbuf, secondary->event, &primary, &created);
+   if (result != VK_SUCCESS)
+      return result;
+   if (created) {
+      *primary = *secondary;
+      return VK_SUCCESS;
+   }
+
+   const bool primary_uncovered = primary->has_uncovered_wait;
+   const enum panvk_event_update primary_update = primary->update;
+   primary->has_uncovered_wait =
+      primary_uncovered ||
+      (secondary->has_uncovered_wait &&
+       primary_update != PANVK_EVENT_UPDATE_SET);
+   primary->set_after_wait =
+      primary->set_after_wait || secondary->set_after_wait ||
+      (primary_uncovered && secondary->update == PANVK_EVENT_UPDATE_SET);
+   primary->wait |= secondary->wait;
+   if (secondary->update != PANVK_EVENT_UPDATE_NONE)
+      primary->update = secondary->update;
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
                                VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_event, event, _event);
+
+   VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
+      cmdbuf, event, false, PANVK_EVENT_UPDATE_RESET);
+   if (track_result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmdbuf->vk, track_result);
+      return;
+   }
 
    /* Wrap stageMask with a VkDependencyInfo object so we can re-use
     * add_cs_deps(). */
@@ -93,6 +195,14 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_event, event, _event);
+
+   VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
+      cmdbuf, event, false, PANVK_EVENT_UPDATE_SET);
+   if (track_result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmdbuf->vk, track_result);
+      return;
+   }
+
    struct panvk_cs_deps deps = {0};
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, true);
@@ -197,13 +307,17 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
    uint32_t exec_mask = dst_mask;
    enum panvk_subqueue_id exec = panvk_crc_exec_subqueue(exec_mask);
 
-   if (has_wait_ops) {
-      uint32_t event_src_mask = 0;
+   uint32_t event_src_mask = 0;
 
-      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
-         event_src_mask |= deps.dst[i].wait_subqueue_mask;
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      event_src_mask |= deps.dst[i].wait_subqueue_mask;
 
+   if (has_wait_ops)
       deps.dst[exec].wait_subqueue_mask |= event_src_mask;
+
+   if (dst_mask && !event_src_mask) {
+      u_foreach_bit(i, dst_mask)
+         deps.dst[i].wait_subqueue_mask |= BITFIELD_BIT(i);
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -267,6 +381,12 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < eventCount; i++) {
       VK_FROM_HANDLE(panvk_event, event, pEvents[i]);
       const VkDependencyInfo *info = &pDependencyInfos[i];
+      VkResult result = panvk_per_arch(cmd_buffer_track_event)(
+         cmdbuf, event, true, PANVK_EVENT_UPDATE_NONE);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         return;
+      }
 
       cmd_wait_event(cmdbuf, event, info);
    }

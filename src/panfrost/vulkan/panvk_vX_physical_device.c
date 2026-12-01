@@ -379,7 +379,7 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
       .variableMultisampleRate = false,
-      .inheritedQueries = false,
+      .inheritedQueries = PAN_ARCH >= 10,
 
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = true,
@@ -1318,6 +1318,9 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_nested_command_buffer */
       .maxCommandBufferNestingLevel = 5,
+
+      /* VK_EXT_multi_draw */
+      .maxMultiDrawCount = 2048,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = os_page_size,

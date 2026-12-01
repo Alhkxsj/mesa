@@ -238,6 +238,8 @@ struct wsi_swapchain {
     */
    VkSemaphore present_id_timeline;
    bool present_wait_enabled;
+   bool is_headless;
+   bool async_present_fence_wait;
 
    int signal_dma_buf_from_semaphore;
    /**
@@ -475,6 +477,9 @@ wsi_prepare_signal_dma_buf_from_semaphore(struct wsi_swapchain *chain,
 VkResult
 wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
                                   const struct wsi_image *image);
+VkResult
+wsi_signal_dma_buf_from_fence(const struct wsi_swapchain *chain,
+                              const struct wsi_image *image, VkFence fence);
 VkResult
 wsi_create_sync_for_dma_buf_wait(const struct wsi_swapchain *chain,
                                  const struct wsi_image *image,

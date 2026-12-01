@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "panvk_kbase_timeline.h"
+
 struct panvk_kbase_csf_encode_info {
    uint32_t register_count;
    uint32_t unpreserved_count;
@@ -21,6 +23,16 @@ struct panvk_kbase_csf_encode_info {
    uint32_t stream_size;
    uint32_t flush_id;
    uint64_t seqno_address;
+   /* Waits that gate this stream's work: emitted before the call into the
+    * gated stream so the CS blocks on them (the captured vendor ring wait). */
+   const struct panvk_kbase_timeline_wait *timeline_waits;
+   uint32_t timeline_wait_count;
+   /* Waits that only gate the completion signal (per-subqueue seqno targets):
+    * emitted after the gated stream has run. */
+   const struct panvk_kbase_timeline_wait *completion_waits;
+   uint32_t completion_wait_count;
+   const struct panvk_kbase_timeline_signal *timeline_signals;
+   uint32_t timeline_signal_count;
    /* Optional GPU writeback probe.  When probe_address is non-zero the stream
     * also performs a SYNC_ADD64 of probe_value at that address.  Used to make
     * the GPU prove it can reach a given address, in particular the aliased

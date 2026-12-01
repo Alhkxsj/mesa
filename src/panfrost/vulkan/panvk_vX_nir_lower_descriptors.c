@@ -973,6 +973,8 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   const bool non_uniform =
+      nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM;
 
 #if PAN_ARCH < 9
    if (intr->intrinsic == nir_intrinsic_image_deref_size ||
@@ -1000,6 +1002,11 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_rewrite_image_intrinsic(intr, get_img_index(b, deref, ctx),
                                nir_image_intrinsic_type_default);
+
+   /* Keep non-uniform storage-image loads pinned to their waterfall group. */
+   if (non_uniform && intr->intrinsic == nir_intrinsic_image_load)
+      nir_intrinsic_set_access(
+         intr, nir_intrinsic_access(intr) & ~ACCESS_CAN_REORDER);
 
    return true;
 }

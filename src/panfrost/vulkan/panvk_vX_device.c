@@ -12,9 +12,13 @@
 
 #include "drm-uapi/panthor_drm.h"
 #if defined(HAVE_PAN_KMOD_KBASE)
+#include "drm-uapi/mali_kbase_ioctl.h"
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "panvk_kbase_device.h"
 #include "panvk_kbase_sync.h"
+#include "panvk_kbase_timeline.h"
+#include <sys/ioctl.h>
 #endif
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
@@ -307,8 +311,16 @@ check_global_priority(const struct panvk_physical_device *phys_dev,
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
 
    if (panvk_physical_device_uses_kbase(phys_dev)) {
+      const bool queue_count_valid = create_info->queueCount == 1 ||
+         (create_info->queueCount == 2 &&
+          panvk_kbase_timeline_experiment_enabled());
+      enum pan_kmod_group_allow_priority_flags requested_prio =
+         global_priority_to_group_allow_priority_flag(priority);
+      enum pan_kmod_group_allow_priority_flags allowed_prio_mask =
+         phys_dev->kmod.dev->props.allowed_group_priorities_mask;
       return create_info->queueFamilyIndex == PANVK_QUEUE_FAMILY_GPU &&
-                   create_info->queueCount == 1 && priority == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR
+                   queue_count_valid &&
+                   (requested_prio & allowed_prio_mask) != 0
                 ? VK_SUCCESS : VK_ERROR_NOT_PERMITTED_KHR;
    }
 
@@ -370,7 +382,7 @@ panvk_device_check_status(struct vk_device *vk_dev)
 
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panvk_device_uses_kbase(dev) &&
-       kbase_csf_context_status(dev->kbase.ctx) != 0) {
+       kbase_csf_context_status_fast(dev->kbase.ctx) != 0) {
       vk_device_set_lost(&dev->vk, "kbase context is not usable");
       result = VK_ERROR_DEVICE_LOST;
    }
@@ -388,9 +400,18 @@ panvk_device_check_status(struct vk_device *vk_dev)
 static VkResult
 panvk_device_get_timestamp(struct vk_device *vk_dev, uint64_t *timestamp)
 {
+#ifdef HAVE_PAN_KMOD_KBASE
    struct panvk_device *dev = to_panvk_device(vk_dev);
-   if (panvk_device_uses_kbase(dev))
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (panvk_device_uses_kbase(dev)) {
+      union kbase_ioctl_get_cpu_gpu_timeinfo ti = {
+         .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
+      };
+      if (ioctl(dev->kmod.dev->fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &ti) != 0)
+         return VK_ERROR_DEVICE_LOST;
+      *timestamp = ti.out.timestamp;
+      return VK_SUCCESS;
+   }
+#endif
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(vk_dev->physical);
 
@@ -531,6 +552,48 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    if (result != VK_SUCCESS)
       goto err_free_dev;
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panvk_physical_device_uses_kbase(physical_device)) {
+      simple_mtx_init(&device->kbase.event_lock, mtx_plain);
+      list_inithead(&device->kbase.event_queues);
+      device->kbase.event_scheduler_initialized = true;
+   }
+   if (panvk_physical_device_uses_kbase(physical_device) &&
+       device->vk.enabled_features.timelineSemaphore) {
+      device->vk.dispatch_table.GetSemaphoreCounterValue =
+         vk_common_GetSemaphoreCounterValue;
+      device->vk.dispatch_table.GetSemaphoreCounterValueKHR =
+         (PFN_vkGetSemaphoreCounterValueKHR)vk_common_GetSemaphoreCounterValue;
+      device->vk.dispatch_table.WaitSemaphores = vk_common_WaitSemaphores;
+      device->vk.dispatch_table.WaitSemaphoresKHR =
+         (PFN_vkWaitSemaphoresKHR)vk_common_WaitSemaphores;
+      device->vk.dispatch_table.SignalSemaphore = vk_common_SignalSemaphore;
+      device->vk.dispatch_table.SignalSemaphoreKHR =
+         (PFN_vkSignalSemaphoreKHR)vk_common_SignalSemaphore;
+   }
+   /* QueueSubmit2 is translated by the Vulkan runtime to the same submit
+    * hook used by QueueSubmit.  The generated PanVK entrypoint remains a
+    * weak stub; install the common implementation only after vk_device_init
+    * has validated that the sync2 feature was explicitly enabled. */
+   if (panvk_physical_device_uses_kbase(physical_device) &&
+       device->vk.enabled_features.synchronization2) {
+      device->vk.dispatch_table.QueueSubmit2 = vk_common_QueueSubmit2;
+      device->vk.dispatch_table.QueueSubmit2KHR =
+         (PFN_vkQueueSubmit2KHR)vk_common_QueueSubmit2;
+      device->cmd_dispatch.CmdPipelineBarrier2KHR =
+         (PFN_vkCmdPipelineBarrier2KHR)device->cmd_dispatch.CmdPipelineBarrier2;
+   }
+   if (panvk_physical_device_uses_kbase(physical_device) &&
+       device->vk.enabled_features.dynamicRendering) {
+      device->cmd_dispatch.CmdBeginRenderingKHR =
+         (PFN_vkCmdBeginRenderingKHR)device->cmd_dispatch.CmdBeginRendering;
+      device->cmd_dispatch.CmdEndRenderingKHR =
+         (PFN_vkCmdEndRenderingKHR)device->cmd_dispatch.CmdEndRendering;
+      device->cmd_dispatch.CmdEndRendering2EXT =
+         (PFN_vkCmdEndRendering2EXT)device->cmd_dispatch.CmdEndRendering2KHR;
+   }
+#endif
+
    /* Must be done after vk_device_init() because this function memset(0) the
     * whole struct.
     */
@@ -592,6 +655,15 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
          result = panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
          goto err_destroy_kdev;
       }
+      device->kbase.tiler_heap_ops = panvk_kbase_tiler_heap_ops_enabled();
+      device->kbase.tiler_heap_ops_no_frag =
+         panvk_kbase_tiler_heap_ops_no_frag_enabled();
+      device->kbase.tiler_heap_ops_no_vt_end =
+         panvk_kbase_tiler_heap_ops_no_vt_end_enabled();
+      device->kbase.heap_vt_start_lead =
+         panvk_kbase_heap_vt_start_lead_enabled();
+      device->kbase.heap_vt_end_sync = panvk_kbase_heap_vt_end_sync_enabled();
+      device->kbase.heap_vt_start_prepaid = 0;
    } else
 #endif
    {
@@ -842,6 +914,12 @@ err_destroy_kdev:
       pandecode_destroy_context(device->debug.decode_ctx);
 
 err_finish_dev:
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (device->kbase.event_scheduler_initialized) {
+      simple_mtx_destroy(&device->kbase.event_lock);
+      device->kbase.event_scheduler_initialized = false;
+   }
+#endif
    vk_device_finish(&device->vk);
 
 err_free_dev:
@@ -865,6 +943,10 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
 #ifdef HAVE_PAN_KMOD_KBASE
    if (device->kbase.quarantined)
       return;
+
+   /* Queues are destroyed above, so no command stream can still be polling a
+    * recycled timeline payload. */
+   panvk_kbase_timeline_device_finish(device);
 #endif
 
    panvk_precomp_cleanup(device);
@@ -904,6 +986,12 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    }
 #else
    pan_kmod_dev_destroy(device->kmod.dev);
+#endif
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (device->kbase.event_scheduler_initialized) {
+      simple_mtx_destroy(&device->kbase.event_lock);
+      device->kbase.event_scheduler_initialized = false;
+   }
 #endif
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);

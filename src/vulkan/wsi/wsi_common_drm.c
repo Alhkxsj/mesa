@@ -30,6 +30,7 @@
 #include "util/u_atomic.h"
 #include "util/xmlconfig.h"
 #include "vk_device.h"
+#include "vk_fence.h"
 #include "vk_physical_device.h"
 #include "vk_log.h"
 #include "vk_util.h"
@@ -206,6 +207,26 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
 
    result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
    close(sync_file_fd);
+   return result;
+}
+
+VkResult
+wsi_signal_dma_buf_from_fence(const struct wsi_swapchain *chain,
+                              const struct wsi_image *image, VkFence fence_handle)
+{
+   VK_FROM_HANDLE(vk_device, device, chain->device);
+   VK_FROM_HANDLE(vk_fence, fence, fence_handle);
+   struct vk_sync *sync = vk_fence_get_active_sync(fence);
+   if (image->dma_buf_fd < 0 || !sync->type->export_sync_file)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   int fd = -1;
+   VkResult result = vk_sync_export_sync_file(device, sync, &fd);
+   if (result == VK_SUCCESS)
+      result = fd < 0 ? VK_ERROR_INVALID_EXTERNAL_HANDLE :
+                        wsi_dma_buf_import_sync_file(image->dma_buf_fd, fd);
+   if (fd >= 0)
+      close(fd);
    return result;
 }
 
@@ -593,8 +614,11 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
    info->explicit_sync = params->explicit_sync;
 
    if (params->num_modifier_lists == 0) {
-      /* If we don't have modifiers, fall back to the legacy "scanout" flag */
-      info->wsi.scanout = true;
+      /* If we don't have modifiers, fall back to the legacy "scanout" flag,
+       * except on headless swapchains which are never scanned out and can
+       * keep optimal/AFBC tiling. */
+      if (!chain->is_headless)
+         info->wsi.scanout = true;
    } else {
       /* The winsys can't request modifiers if we don't support them. */
       assert(wsi->supports_modifiers);

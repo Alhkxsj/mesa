@@ -111,6 +111,8 @@ VkResult panvk_physical_device_init_kbase(struct panvk_physical_device *device,
                                           struct panvk_instance *instance,
                                           const char *path);
 
+extern alignas(8) uint64_t panvk_process_heap_used;
+
 void panvk_physical_device_finish(struct panvk_physical_device *device);
 
 

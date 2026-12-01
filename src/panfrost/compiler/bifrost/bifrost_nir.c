@@ -1269,7 +1269,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
    b->cursor = nir_before_impl(impl);
    nir_def *shader_output = nir_load_shader_output_pan(b);
 
-   nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
+   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
 
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
       nir_def *cond =
@@ -1279,21 +1279,21 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
                                      NULL);
       nir_pop_if(b, NULL);
 
-      out_blocks[out] = nir_if_first_then_block(nif);
+      out_ifs[out] = nif;
    }
 
    /* After messing around with the CFG, reindex blocks. */
    nir_index_blocks(impl);
 
    /* This is more or less what nir_inline_sysval does, except that it uses a
-    * different constant depending on which of the out_blocks the intrinsic
+    * different constant depending on which of the out_ifs the intrinsic
     * instruction is in.
     */
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
-      nir_block *out_block = out_blocks[out];
-      assert(out_block);
+      nir_if *out_if = out_ifs[out];
+      assert(out_if);
 
-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
+      nir_foreach_block_in_cf_node_safe(block, &out_if->cf_node) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -1471,9 +1471,11 @@ bifrost_compile_shader_nir(nir_shader *nir,
    unsigned arch = inputs->arch;
 
    /* Apply special transformation to IDVS_ALL shaders before late
-    * optimization loop. */
+    * optimization loop. Skip splitting shaders that write memory so side
+    * effects and memory barriers are never duplicated across POSITION/ATTRIB
+    * branches within the same vertex invocation. */
    if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs &&
-       (arch >= 12)) {
+       (arch >= 12) && !nir->info.writes_memory) {
       bifrost_handle_unified_idvs_shader(nir);
    }
 

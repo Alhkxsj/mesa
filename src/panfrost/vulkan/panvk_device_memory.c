@@ -123,6 +123,22 @@ panvk_AllocateMemory(VkDevice _device,
          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
       }
+
+      if (panvk_device_uses_kbase(device) &&
+          (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)) {
+         size_t bo_size = pan_kmod_bo_size(mem->bo);
+         void *cpu = pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED, NULL);
+         if (cpu != MAP_FAILED) {
+            memset(cpu, 0, bo_size);
+            if (mem->bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) {
+               pan_kmod_queue_bo_map_sync(mem->bo, 0, cpu, bo_size,
+                                          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+               pan_kmod_flush_bo_map_syncs(device->kmod.dev);
+            }
+            pan_kmod_bo_munmap(mem->bo, cpu, bo_size);
+         }
+      }
    }
 
    /* Always GPU-map at creation time. */
@@ -217,6 +233,8 @@ panvk_AllocateMemory(VkDevice _device,
 
    p_atomic_add(&physical_device->memory.heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
+   p_atomic_add(&panvk_process_heap_used,
+                (uint64_t)pan_kmod_bo_size(mem->bo));
 
    *pMem = panvk_device_memory_to_handle(mem);
 
@@ -251,6 +269,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
       to_panvk_physical_device(device->vk.physical);
 
    p_atomic_add(&physical_device->memory.heap_used,
+                -((int64_t)pan_kmod_bo_size(mem->bo)));
+   p_atomic_add(&panvk_process_heap_used,
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
 
    if (device->debug.decode_ctx) {

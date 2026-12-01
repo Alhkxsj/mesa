@@ -105,7 +105,7 @@ reset_queries_batch(struct cs_builder *b, struct cs_index addr,
          MIN2(remaining_queries - i, queries_per_batch) * regs_per_query);
 
       cs_store(b, new_zero_regs, addr, BITFIELD_MASK(new_zero_regs.size),
-               i * sizeof(uint32_t));
+                i * regs_per_query * sizeof(uint32_t));
    }
 }
 
@@ -164,20 +164,25 @@ copy_result_batch(struct cs_builder *b,
 {
    uint32_t res_size = (flags & VK_QUERY_RESULT_64_BIT) ? 2 : 1;
    uint32_t regs_per_copy =
-      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0);
+      res_size * ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
 
    assert(query_count <= scratch_regs.size / regs_per_copy);
 
    for (uint32_t i = 0; i < query_count; i++) {
       struct cs_index res =
          cs_reg_tuple(b, scratch_regs.reg + (i * regs_per_copy), res_size);
-      struct cs_index avail = cs_reg32(b, res.reg + res_size);
+      struct cs_index avail =
+         cs_reg_tuple(b, res.reg + res_size, res_size);
 
       cs_load_to(b, res, res_addr, BITFIELD_MASK(res.size),
                  i * sizeof(uint64_t));
 
-      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         cs_load32_to(b, avail, avail_addr, i * sizeof(struct panvk_cs_sync32));
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         cs_load32_to(b, cs_extract32(b, avail, 0), avail_addr,
+                      i * sizeof(struct panvk_cs_sync32));
+         if (res_size == 2)
+            cs_move32_to(b, cs_extract32(b, avail, 1), 0);
+      }
    }
 
    for (uint32_t i = 0; i < query_count; i++) {
@@ -210,7 +215,7 @@ panvk_copy_query_results(struct panvk_cmd_buffer *cmd,
 
    uint32_t res_size = (flags & VK_QUERY_RESULT_64_BIT) ? 2 : 1;
    uint32_t regs_per_copy =
-      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0);
+      res_size * ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
 
    struct cs_index dst_addr = cs_scratch_reg64(b, 16);
    struct cs_index res_addr = cs_scratch_reg64(b, 14);
@@ -275,6 +280,7 @@ panvk_cmd_begin_occlusion_query(struct panvk_cmd_buffer *cmd,
    cmd->state.gfx.occlusion_query.ptr = report_addr;
    cmd->state.gfx.occlusion_query.syncobj =
       panvk_query_available_dev_addr(pool, query);
+   cmd->state.gfx.occlusion_query.inherited = false;
    cmd->state.gfx.occlusion_query.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
                                             ? MALI_OCCLUSION_MODE_COUNTER
                                             : MALI_OCCLUSION_MODE_PREDICATE;
@@ -386,6 +392,9 @@ panvk_cmd_reset_timestamp_queries(struct panvk_cmd_buffer *cmd,
       panvk_get_cs_builder(cmd, PANVK_QUERY_TS_INFO_SUBQUEUE);
    struct cs_index addr = cs_scratch_reg64(b, 16);
    struct cs_index zero_regs = cs_scratch_reg_tuple(b, 0, 16);
+   for (uint32_t i = 0; i < zero_regs.size; i += 2)
+      cs_move64_to(b, cs_scratch_reg64(b, i), 0);
+
    cs_move64_to(b, addr, panvk_query_available_dev_addr(pool, first_query));
    reset_queries_batch(b, addr, zero_regs, query_count);
    cs_flush_stores(b);

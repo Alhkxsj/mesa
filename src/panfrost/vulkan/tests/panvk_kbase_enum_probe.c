@@ -275,6 +275,36 @@ synthetic_properties(uint8_t *data)
    return offset;
 }
 
+/* Mirror panvk_kbase_physical_device_properties(): the default is 1.4 and
+ * PANVK_KBASE_EXPERIMENT can roll back to 1.0/1.1/1.2/1.3. */
+static uint32_t
+expected_api_version(void)
+{
+   const char *env = getenv("PANVK_KBASE_EXPERIMENT");
+   if (!env || !*env)
+      return VK_API_VERSION_1_4;
+
+   const char *names[] = {"apiVersion1.0", "apiVersion1.1",
+                          "apiVersion1.2", "apiVersion1.3",
+                          "apiVersion1.4"};
+   const uint32_t vers[] = {VK_API_VERSION_1_0, VK_API_VERSION_1_1,
+                            VK_API_VERSION_1_2, VK_API_VERSION_1_3,
+                            VK_API_VERSION_1_4};
+   for (unsigned k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+      const size_t len = strlen(names[k]);
+      for (const char *p = env; *p;) {
+         const char *end = strchr(p, ',');
+         const size_t tok = end ? (size_t)(end - p) : strlen(p);
+         if (tok == len && !memcmp(p, names[k], len))
+            return vers[k];
+         if (!end)
+            break;
+         p = end + 1;
+      }
+   }
+   return VK_API_VERSION_1_4;
+}
+
 static bool
 cpu_case(const char *name)
 {
@@ -1421,6 +1451,14 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
       char reopen_path[64];
       snprintf(reopen_path, sizeof(reopen_path), "/proc/self/fd/%d", probe.fd);
       probe.reopen_fd = host_open(reopen_path, O_RDWR | O_CLOEXEC);
+      if (probe.reopen_fd < 0 && !live && errno == ENOENT) {
+         /* Some host test containers omit procfs. The CPU-only fixture
+          * intercepts the driver's /proc/self/fd open itself, so a distinct
+          * descriptor is enough to exercise the logical-device handoff. */
+         probe.reopen_fd = fcntl(probe.fd, F_DUPFD_CLOEXEC, 0);
+         if (probe.reopen_fd >= 0)
+            printf("CPU_DEVICE_PREOPEN fallback=dup procfs=unavailable\n");
+      }
       if (probe.reopen_fd < 0) {
          fprintf(stderr, "Logical-device descriptor pre-open failed: %s\n", strerror(errno));
          host_close(probe.fd);
@@ -1514,9 +1552,35 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
          printf("CAPABILITIES optional_core_features=%u memory_heaps=%u memory_types=%u\n", optional, memory.memoryHeapCount, memory.memoryTypeCount);
          /* Each of these is declared only because a hardware probe showed the
           * behaviour; nothing else is declared. */
-         CHECK(features.samplerAnisotropy && features.depthClamp &&
+         const uint32_t api = expected_api_version();
+         CHECK(features.robustBufferAccess && features.samplerAnisotropy &&
+               features.depthClamp &&
                features.depthBiasClamp && features.independentBlend);
-         optional -= 4;
+         optional -= 5;
+         if (api >= VK_API_VERSION_1_2) {
+            CHECK(features.fragmentStoresAndAtomics &&
+                  features.shaderInt16 && features.shaderInt64 &&
+                  features.shaderUniformBufferArrayDynamicIndexing &&
+                  features.shaderSampledImageArrayDynamicIndexing &&
+                  features.shaderStorageBufferArrayDynamicIndexing &&
+                  features.shaderStorageImageArrayDynamicIndexing &&
+                  features.fullDrawIndexUint32 && features.imageCubeArray &&
+                  features.sampleRateShading && features.dualSrcBlend &&
+                  features.logicOp && features.multiDrawIndirect &&
+                  features.drawIndirectFirstInstance && features.wideLines &&
+                  features.largePoints && features.textureCompressionETC2 &&
+                  features.textureCompressionASTC_LDR &&
+                  features.occlusionQueryPrecise &&
+                  features.shaderImageGatherExtended &&
+                  features.shaderStorageImageExtendedFormats &&
+                  features.shaderStorageImageReadWithoutFormat &&
+                  features.shaderStorageImageWriteWithoutFormat);
+            optional -= 23;
+         }
+         if (api >= VK_API_VERSION_1_4) {
+            CHECK(features.alphaToOne && features.inheritedQueries);
+            optional -= 2;
+         }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);
          CHECK(family_count <= 4);
@@ -1524,8 +1588,12 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, families);
          for (unsigned i = 0; i < family_count; i++)
             printf("QUEUE_FAMILY index=%u queues=%u flags=0x%x timestamp_bits=%u\n", i, families[i].queueCount, families[i].queueFlags, families[i].timestampValidBits);
-         success &= properties.apiVersion == VK_API_VERSION_1_0 && optional == 0 && family_count == 1 &&
-                    families[0].queueCount == 1 && families[0].timestampValidBits == 0;
+          const bool rollback = api == VK_API_VERSION_1_0;
+          const bool timestamps = properties.limits.timestampComputeAndGraphics;
+          success &= properties.apiVersion == api && optional == 0 && family_count == 1 &&
+                     families[0].queueCount == (rollback ? 1 : 2) &&
+                     (!rollback || !timestamps) &&
+                     families[0].timestampValidBits == (timestamps ? 64 : 0);
       }
    }
    bool csf_accepted = false;

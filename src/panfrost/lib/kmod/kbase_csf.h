@@ -36,11 +36,41 @@ struct pan_kmod_vm *kbase_csf_context_vm(struct kbase_csf_context *ctx);
 int kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
                                struct drm_panthor_csif_info *out);
 int kbase_csf_context_status(struct kbase_csf_context *ctx);
+int kbase_csf_context_status_fast(struct kbase_csf_context *ctx);
 int kbase_csf_event_signal(struct kbase_csf_context *ctx);
 
 struct kbase_csf_queue *kbase_csf_queue_create(struct kbase_csf_context *ctx,
                                                uint32_t ring_size,
                                                uint8_t priority);
+
+/* Shared queue group (single-CSG submission layout).
+ *
+ * The default kbase_csf_queue_create() gives every subqueue its own queue
+ * group with csi_index 0.  The alternative layout mirrors panthor: one
+ * persistent group per Vulkan queue with one command stream per subqueue, so
+ * cross-subqueue waits, tiler heap statistics and firmware scheduling stay
+ * inside a single group.  A group is created with one reference for the
+ * caller; each queue created in it takes another reference, and the group is
+ * terminated when the last reference goes away (i.e. after every stream has
+ * been terminated).
+ *
+ * tiler_oom_handler registers the tiler-OOM exception handler on the whole
+ * group (BASE_CSF_TILER_OOM_EXCEPTION_FLAG): when the firmware runs out of
+ * tiler heap chunks it raises the exception instead of killing the group.
+ * It requires uAPI >= 1.18 and the incremental-rendering scratch FBD to be
+ * wired into the fragment subqueue context by the caller. */
+struct kbase_csf_group;
+struct kbase_csf_group *kbase_csf_group_create(struct kbase_csf_context *ctx,
+                                               uint32_t stream_count,
+                                               uint8_t priority,
+                                               bool tiler_oom_handler,
+                                               uint64_t dvs_buf);
+void kbase_csf_group_unref(struct kbase_csf_group *group);
+struct kbase_csf_queue *kbase_csf_queue_create_in_group(struct kbase_csf_context *ctx,
+                                                        struct kbase_csf_group *group,
+                                                        uint32_t csi_index,
+                                                        uint32_t ring_size,
+                                                        uint8_t priority);
 void kbase_csf_queue_ref(struct kbase_csf_queue *queue);
 void kbase_csf_queue_unref(struct kbase_csf_queue *queue);
 void kbase_csf_queue_cancel(struct kbase_csf_queue *queue);

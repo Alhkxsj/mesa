@@ -230,7 +230,8 @@ check_sync_add(const uint64_t *commands, size_t index, unsigned offset,
 
 static void
 check_fragment_operands(const uint64_t *commands, size_t count, bool kbase,
-                        unsigned layers, size_t wait, size_t run, size_t release)
+                        bool heap_ops, unsigned layers, size_t wait, size_t run,
+                        size_t release)
 {
    struct MALI_CS_SYNC_WAIT64 sync_wait;
    MALI_CS_SYNC_WAIT64_unpack((const struct mali_cs_sync_wait64_packed *)&commands[wait], &sync_wait);
@@ -306,7 +307,8 @@ check_fragment_operands(const uint64_t *commands, size_t count, bool kbase,
       case MALI_CS_OPCODE_FINISH_FRAGMENT: {
          struct MALI_CS_FINISH_FRAGMENT p;
          MALI_CS_FINISH_FRAGMENT_unpack((const struct mali_cs_finish_fragment_packed *)&commands[i], &p);
-         assert(!kbase && p.increment_fragment_completed == (layers <= MAX_LAYERS_PER_TILER_DESC));
+         assert((!kbase || heap_ops) &&
+                p.increment_fragment_completed == (layers <= MAX_LAYERS_PER_TILER_DESC));
          assert(p.defer_mode == MALI_CS_DEFER_MODE_DEFER_INDIRECT);
          assert(i > run && i < release);
          break;
@@ -323,7 +325,7 @@ check_fragment_operands(const uint64_t *commands, size_t count, bool kbase,
 static void
 check_command_streams(const uint64_t *vt, size_t vt_count,
                       const uint64_t *frag, size_t frag_count, bool kbase,
-                      unsigned layers)
+                      bool heap_ops, unsigned layers)
 {
    size_t finish_tiling = find_opcode(vt, vt_count, MALI_CS_OPCODE_FINISH_TILING, 0);
    size_t sync_add = find_opcode(vt, vt_count, MALI_CS_OPCODE_SYNC_ADD64, 0);
@@ -344,7 +346,7 @@ check_command_streams(const uint64_t *vt, size_t vt_count,
    assert(finish_tiling < sync_add);
    assert(sync_wait < run_fragment && run_fragment < release_sync);
 
-   if (kbase) {
+   if (kbase && !heap_ops) {
       assert(vt_end == SIZE_MAX && finish_fragment == SIZE_MAX);
       assert(frag_end == SIZE_MAX);
       assert(exception_count == 0);
@@ -355,12 +357,12 @@ check_command_streams(const uint64_t *vt, size_t vt_count,
       assert((frag_end != SIZE_MAX) == (layers > MAX_LAYERS_PER_TILER_DESC));
       if (layers > MAX_LAYERS_PER_TILER_DESC)
          assert(finish_fragment < frag_end && frag_end < release_sync);
-      assert(exception_count == 2);
+      assert(exception_count == (kbase ? 0 : 2));
    }
    assert(count_heap_operation(vt, vt_count,
       MALI_CS_HEAP_OPERATION_VERTEX_TILER_STARTED) == 1);
    check_sync_add(vt, sync_add, 0, kbase);
-   check_fragment_operands(frag, frag_count, kbase, layers,
+   check_fragment_operands(frag, frag_count, kbase, heap_ops, layers,
                            sync_wait, run_fragment, release_sync);
    assert(count_opcode(vt, vt_count, MALI_CS_OPCODE_FINISH_TILING) == 1);
    assert(count_opcode(vt, vt_count, MALI_CS_OPCODE_SYNC_ADD64) == 1);
@@ -378,7 +380,8 @@ struct recorded_streams {
 };
 
 static void
-run_case(bool kbase, unsigned layers, struct recorded_streams *recorded)
+run_case(bool kbase, bool heap_ops, unsigned layers, bool vt_lead,
+         bool vt_end_sync, struct recorded_streams *recorded)
 {
    struct panvk_cmd_buffer cmdbuf;
    struct panvk_device device;
@@ -396,6 +399,15 @@ run_case(bool kbase, unsigned layers, struct recorded_streams *recorded)
       device.tiler_oom.handler_stride = 256;
    }
    assert(panvk_device_uses_kbase(&device) == kbase);
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (kbase) {
+      device.kbase.tiler_heap_ops = heap_ops;
+      device.kbase.heap_vt_start_lead = vt_lead;
+      device.kbase.heap_vt_end_sync = vt_end_sync;
+      device.kbase.heap_vt_start_prepaid = 0;
+   }
+#endif
+   assert(panvk_device_kbase_heap_ops(&device) == (kbase && heap_ops));
    cmdbuf.state.gfx.render.layer_count = layers;
 
    assert(get_tiler_desc(&cmdbuf) == VK_SUCCESS);
@@ -416,7 +428,9 @@ run_case(bool kbase, unsigned layers, struct recorded_streams *recorded)
    size_t frag_count = cs_root_chunk_size(panvk_get_cs_builder(&cmdbuf, PANVK_SUBQUEUE_FRAGMENT)) / 8;
    assert(vt_count && vt_count < ARRAY_SIZE(vt_cs));
    assert(frag_count && frag_count < ARRAY_SIZE(frag_cs));
-   check_command_streams(vt_cs, vt_count, frag_cs, frag_count, kbase, layers);
+   if (!vt_lead)
+      check_command_streams(vt_cs, vt_count, frag_cs, frag_count, kbase,
+                            heap_ops, layers);
    assert(cmdbuf.state.cs[PANVK_SUBQUEUE_VERTEX_TILER].relative_sync_point == 1);
    assert(cmdbuf.state.cs[PANVK_SUBQUEUE_FRAGMENT].relative_sync_point == 1);
    memset(recorded, 0, sizeof(*recorded));
@@ -472,16 +486,53 @@ main(void)
    test_without_tiling();
    const unsigned layer_counts[] = {1, MAX_LAYERS_PER_TILER_DESC + 1};
    for (unsigned kbase = 0; kbase < 2; kbase++) {
-      for (unsigned i = 0; i < ARRAY_SIZE(layer_counts); i++) {
-         struct recorded_streams first, second;
-         run_case(kbase, layer_counts[i], &first);
-         run_case(kbase, layer_counts[i], &second);
-         assert(first.vt_words == second.vt_words);
-         assert(first.fragment_words == second.fragment_words);
-         assert(memcmp(first.vt, second.vt, first.vt_words * sizeof(*first.vt)) == 0);
-         assert(memcmp(first.fragment, second.fragment,
-                       first.fragment_words * sizeof(*first.fragment)) == 0);
+      for (unsigned heap_ops = 0; heap_ops < (kbase ? 2u : 1u); heap_ops++) {
+         for (unsigned i = 0; i < ARRAY_SIZE(layer_counts); i++) {
+            struct recorded_streams first, second;
+            run_case(kbase, heap_ops, layer_counts[i], false, false, &first);
+            run_case(kbase, heap_ops, layer_counts[i], false, false, &second);
+            assert(first.vt_words == second.vt_words);
+            assert(first.fragment_words == second.fragment_words);
+            assert(memcmp(first.vt, second.vt, first.vt_words * sizeof(*first.vt)) == 0);
+            assert(memcmp(first.fragment, second.fragment,
+                          first.fragment_words * sizeof(*first.fragment)) == 0);
+         }
       }
    }
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct recorded_streams off, on;
+   run_case(true, false, layer_counts[0], false, false, &off);
+   run_case(true, true, layer_counts[0], false, false, &on);
+   assert(off.vt_words != on.vt_words || off.fragment_words != on.fragment_words ||
+          memcmp(off.vt, on.vt, off.vt_words * sizeof(*off.vt)) != 0 ||
+          memcmp(off.fragment, on.fragment,
+                 off.fragment_words * sizeof(*off.fragment)) != 0);
+
+   /* heap-op-timing-20261102（N2 口径）：两个时序 token 必须真的改变 CS 流——
+    * lead：VT_STARTED 多出一份且出现在 VT_COMPLETED 之后；sync：VT_COMPLETED
+    * 由 defer-indirect 变为原位同步。 */
+   struct recorded_streams lead, lead_sync;
+   run_case(true, true, layer_counts[0], true, false, &lead);
+   size_t lead_s1 = find_heap_operation(lead.vt, lead.vt_words,
+      MALI_CS_HEAP_OPERATION_VERTEX_TILER_STARTED, 0);
+   size_t lead_vt_end = find_heap_operation(lead.vt, lead.vt_words,
+      MALI_CS_HEAP_OPERATION_VERTEX_TILER_COMPLETED, 0);
+   assert(lead_s1 != SIZE_MAX && lead_vt_end != SIZE_MAX);
+   assert(lead_s1 < lead_vt_end);
+   size_t lead_s2 = find_heap_operation(lead.vt, lead.vt_words,
+      MALI_CS_HEAP_OPERATION_VERTEX_TILER_STARTED, lead_s1 + 1);
+   assert(lead_s2 != SIZE_MAX && lead_s2 > lead_vt_end);
+   assert(count_heap_operation(lead.vt, lead.vt_words,
+      MALI_CS_HEAP_OPERATION_VERTEX_TILER_STARTED) == 2);
+   run_case(true, true, layer_counts[0], true, true, &lead_sync);
+   size_t sync_vt_end = find_heap_operation(lead_sync.vt, lead_sync.vt_words,
+      MALI_CS_HEAP_OPERATION_VERTEX_TILER_COMPLETED, 0);
+   assert(sync_vt_end != SIZE_MAX);
+   struct MALI_CS_HEAP_OPERATION heap_op;
+   MALI_CS_HEAP_OPERATION_unpack(
+      (const struct mali_cs_heap_operation_packed *)&lead_sync.vt[sync_vt_end],
+      &heap_op);
+   assert(heap_op.defer_mode == MALI_CS_DEFER_MODE_DEFER_IMMEDIATE);
+#endif
    return 0;
 }

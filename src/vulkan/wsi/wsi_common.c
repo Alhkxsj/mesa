@@ -77,6 +77,7 @@ wsi_device_init(struct wsi_device *wsi,
    const char *present_mode;
    UNUSED VkResult result;
 
+   wsi->export_present_fence = false;
    WSI_DEBUG = parse_debug_string(os_get_option("MESA_VK_WSI_DEBUG"), debug_control);
 
    util_cpu_trace_init();
@@ -90,6 +91,7 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
    wsi->x11.use_raw_fd_modifier = device_options->x11_use_raw_fd_modifier;
+   wsi->x11.no_present_idle_fence = device_options->x11_no_present_idle_fence;
    wsi->wait_present_before_queue = device_options->wait_present_before_queue;
    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
    wsi->emulate_24as32 = device_options->emulate_24as32;
@@ -2888,10 +2890,25 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw || wsi->wait_present_before_queue) {
-         wsi->WaitForFences(vk_device_to_handle(dev),
-                            1, &swapchain->fences[image_index], true, ~0ull);
-      }
+       bool wait_before_queue = !swapchain->is_headless &&
+                                !swapchain->async_present_fence_wait &&
+                                (wsi->sw || wsi->wait_present_before_queue);
+#ifdef HAVE_LIBDRM
+       if (!swapchain->is_headless && !swapchain->async_present_fence_wait &&
+           wsi->export_present_fence &&
+           !swapchain->image_info.explicit_sync &&
+           swapchain->dma_buf_semaphore == VK_NULL_HANDLE) {
+          VkResult attach_result = wsi_signal_dma_buf_from_fence(swapchain, image,
+                                                               swapchain->fences[image_index]);
+          wait_before_queue = attach_result != VK_SUCCESS;
+       }
+#endif
+       if (wait_before_queue) {
+          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                          1, &swapchain->fences[image_index], true, ~0ull);
+          if (results[i] != VK_SUCCESS)
+             continue;
+       }
 
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)

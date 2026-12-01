@@ -69,6 +69,11 @@ static uint8_t group_handle;
 static uint16_t uapi_minor = 30;
 static uint64_t last_bind_cookie;
 static uint64_t group_request;
+static unsigned group_create_calls;
+static uint32_t last_group_cs_min;
+static uint32_t last_group_csi_handlers;
+static uint64_t last_group_dvs_buf;
+static uint8_t bind_csi_log[16];
 static bool changed_counts;
 static bool fail_mmap_io, fail_mmap_reg, fail_bind, fail_register, fail_sync;
 static bool fail_group_create, fail_group_term, fail_queue_term, fail_kick;
@@ -131,6 +136,9 @@ reset_fake(void)
    glb_version = 0x00010019; group_count = 2; stream_count = 4;
    raw_gpu_id = 0xd8300000; raw_variant = 4; group_handle = 0;
    uapi_minor = 30; last_bind_cookie = 0; group_request = 0;
+   group_create_calls = 0; last_group_cs_min = 0; last_group_csi_handlers = 0;
+   last_group_dvs_buf = 0;
+   memset(bind_csi_log, 0xff, sizeof(bind_csi_log));
    changed_counts = false;
    fail_mmap_io = fail_mmap_reg = fail_bind = fail_register = fail_sync = false;
    fail_group_create = fail_group_term = fail_queue_term = fail_kick = false;
@@ -236,11 +244,26 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 || request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 || request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
       group_request = request;
-      check(request != KBASE_IOCTL_CS_QUEUE_GROUP_CREATE);
       if (fail_group_create) { errno = ENOMEM; return -1; }
       if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6) ((union kbase_ioctl_cs_queue_group_create_1_6 *)arg)->out.group_handle = group_handle;
       else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->out.group_handle = group_handle;
       else ((union kbase_ioctl_cs_queue_group_create *)arg)->out.group_handle = group_handle;
+      group_create_calls++;
+      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6)
+         last_group_cs_min = ((union kbase_ioctl_cs_queue_group_create_1_6 *)arg)->in.cs_min;
+      else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18)
+         last_group_cs_min = ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->in.cs_min;
+      else
+         last_group_cs_min = ((union kbase_ioctl_cs_queue_group_create *)arg)->in.cs_min;
+      last_group_csi_handlers = 0;
+      last_group_dvs_buf = 0;
+      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) {
+         last_group_csi_handlers = ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->in.csi_handlers;
+         last_group_dvs_buf = ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->in.dvs_buf;
+      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
+         last_group_csi_handlers = ((union kbase_ioctl_cs_queue_group_create *)arg)->in.csi_handlers;
+         last_group_dvs_buf = ((union kbase_ioctl_cs_queue_group_create *)arg)->in.dvs_buf;
+      }
       return 0;
    }
    if (request == KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE) {
@@ -250,7 +273,9 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_CS_QUEUE_BIND) {
       union kbase_ioctl_cs_queue_bind *r = arg;
-      check(r->in.buffer_gpu_addr && r->in.group_handle == group_handle && r->in.csi_index < 2);
+      check(r->in.buffer_gpu_addr && r->in.group_handle == group_handle && r->in.csi_index < 32);
+      check(bind_calls < sizeof(bind_csi_log));
+      bind_csi_log[bind_calls] = r->in.csi_index;
       bind_calls++; if (fail_bind) { errno = EIO; return -1; }
       last_bind_cookie = next_cookie;
       r->out.mmap_handle = next_cookie; next_cookie += 3 * PAGE_SIZE; return 0;
@@ -460,6 +485,102 @@ test_legacy_group_zero_handle(void)
    check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6);
 }
 static void
+test_shared_group(void)
+{
+   /* Legacy layout: every queue creates and terminates its own group. */
+   reset_fake();
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_queue *legacy[2];
+   for (unsigned i = 0; i < 2; i++) {
+      legacy[i] = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
+      check(legacy[i]);
+   }
+   check(group_create_calls == 2 && last_group_cs_min == 1);
+   check(last_group_csi_handlers == 0);
+   for (unsigned i = 0; i < 2; i++)
+      kbase_csf_queue_unref(legacy[i]);
+   check(queue_term_calls == 2 && group_term_calls == 2);
+   finish_context(ctx, dev);
+
+   /* Shared group: one group, one command stream per subqueue. */
+   reset_fake();
+   ctx = create_context(&dev);
+   check(ctx);
+   check(!kbase_csf_queue_create_in_group(ctx, NULL, 0, PAGE_SIZE, 1) &&
+         errno == EINVAL);
+   struct kbase_csf_group *group = kbase_csf_group_create(ctx, 3, 1, false, 0);
+   check(group && group_create_calls == 1 && last_group_cs_min == 3);
+   check(last_group_csi_handlers == 0 && last_group_dvs_buf == 0);
+   struct kbase_csf_queue *q[3];
+   for (unsigned i = 0; i < 3; i++) {
+      q[i] = kbase_csf_queue_create_in_group(ctx, group, i, PAGE_SIZE, 1);
+      check(q[i]);
+   }
+   check(!kbase_csf_queue_create_in_group(ctx, group, 3, PAGE_SIZE, 1) &&
+         errno == EINVAL);
+   check(group_create_calls == 1 && bind_calls == 3);
+   check(bind_csi_log[0] == 0 && bind_csi_log[1] == 1 && bind_csi_log[2] == 2);
+   check(kbase_csf_queue_seqno_va(q[0]) != kbase_csf_queue_seqno_va(q[1]));
+   check(kbase_csf_queue_ring_va(q[0]) != kbase_csf_queue_ring_va(q[2]));
+   /* Dropping the caller's reference must not terminate anything: the three
+    * queues still hold the group. */
+   kbase_csf_group_unref(group);
+   check(queue_term_calls == 0 && group_term_calls == 0);
+   kbase_csf_queue_stop(q[0]);
+   kbase_csf_queue_unref(q[0]);
+   check(queue_term_calls == 1 && group_term_calls == 0);
+   kbase_csf_queue_stop(q[1]);
+   kbase_csf_queue_unref(q[1]);
+   check(queue_term_calls == 2 && group_term_calls == 0);
+   kbase_csf_queue_stop(q[2]);
+   kbase_csf_queue_unref(q[2]);
+   check(queue_term_calls == 3 && group_term_calls == 1);
+   finish_context(ctx, dev);
+
+   /* The OOM exception handler is opt-in, and only on uAPI >= 1.18. */
+   reset_fake();
+   ctx = create_context(&dev);
+   check(ctx);
+   group = kbase_csf_group_create(ctx, 3, 1, true, 0);
+   check(group && last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0);
+   /* A group that never got any stream is terminated by the caller's own
+    * reference, without touching any queue. */
+   kbase_csf_group_unref(group);
+   check(group_term_calls == 1 && queue_term_calls == 0);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 17;
+   ctx = create_context(&dev);
+   check(ctx);
+   check(!kbase_csf_group_create(ctx, 3, 1, true, 0) && errno == ENOTSUP);
+   check(group_create_calls == 0);
+   finish_context(ctx, dev);
+
+   /* DVS buffer is forwarded to the group create, and rejected on 1.6. */
+   reset_fake();
+   ctx = create_context(&dev);
+   check(ctx);
+   group = kbase_csf_group_create(ctx, 3, 1, false, 0x5ffff03006);
+   check(group && last_group_dvs_buf == 0x5ffff03006);
+   check(last_group_csi_handlers == 0);
+   kbase_csf_group_unref(group);
+   check(group_term_calls == 1 && queue_term_calls == 0);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 17;
+   ctx = create_context(&dev);
+   check(ctx);
+   check(!kbase_csf_group_create(ctx, 3, 1, false, 0x5ffff03006) &&
+         errno == ENOTSUP);
+   check(group_create_calls == 0);
+   finish_context(ctx, dev);
+}
+static void
 test_prepare_publish_wait(void)
 {
    reset_fake(); struct pan_kmod_dev *dev = NULL; struct kbase_csf_context *ctx = create_context(&dev); check(ctx);
@@ -539,6 +660,7 @@ test_ring_backpressure_wrap_and_batch(void)
    finish_context(ctx, dev);
 
    reset_fake(); ctx = create_context(&dev); check(ctx);
+   dev->flags |= PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
    struct kbase_csf_queue *a = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
    struct kbase_csf_queue *b = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
    check(a && b);
@@ -594,6 +716,7 @@ test_atomic_submit_cache_and_kick_failures(void)
    struct pan_kmod_dev *dev = NULL;
    struct kbase_csf_context *ctx = create_context(&dev);
    check(ctx);
+   dev->flags |= PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
    struct kbase_csf_queue *q = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
    check(q);
    uint64_t command = 0;
@@ -672,6 +795,7 @@ test_sync_failure_and_wrap_padding(void)
    struct pan_kmod_dev *dev = NULL;
    struct kbase_csf_context *ctx = create_context(&dev);
    check(ctx);
+   dev->flags |= PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
    struct kbase_csf_queue *q = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
    check(q);
    uint8_t commands[128] = {0};
@@ -801,6 +925,7 @@ int main(void)
 {
    test_sync_failure_and_wrap_padding();
    test_context_caps(); test_queue_failures(); test_legacy_group_zero_handle();
+   test_shared_group();
    test_prepare_publish_wait(); test_publish_failure_cancel_event();
    test_ring_backpressure_wrap_and_batch();
    test_atomic_submit_rollback();

@@ -32,12 +32,57 @@ kbase_move64_to(struct cs_builder *b, struct cs_index dest, uint64_t value)
    cs_move32_to(b, high, value >> 32);
 }
 
+/* Emit "block until *address > value - 1", i.e. until the 64-bit counter at
+ * address is at least value.  The captured vendor ring wait for the same
+ * condition is MOVE48 addr; MOVE32 lo; MOVE32 hi; SYNC_WAIT64, with the
+ * threshold in the low 48 bits and Condition=GREATER, so the threshold is
+ * written as two explicit MOVE32s: that also zeroes the high half of the
+ * register pair instead of leaving it undefined.  The two halves are addressed
+ * as plain single-register indices rather than through cs_extract32(), because
+ * the scratch pair sits at the top of the register file reserved for the
+ * kernel, which the builder's tuple helper refuses to hand out. */
+static void
+kbase_sync64_wait(struct cs_builder *b, struct cs_index addr64,
+                  struct cs_index value64, uint64_t address, uint64_t value)
+{
+   if (!value)
+      return;
+
+   struct cs_index value_lo = {
+      .type = CS_INDEX_REGISTER,
+      .size = 1,
+      .reg = value64.reg,
+   };
+   struct cs_index value_hi = {
+      .type = CS_INDEX_REGISTER,
+      .size = 1,
+      .reg = value64.reg + 1,
+   };
+
+   cs_move48_to(b, addr64, address);
+   cs_move32_to(b, value_lo, value - 1);
+   cs_move32_to(b, value_hi, (value - 1) >> 32);
+   cs_sync64_wait(b, false, MALI_CS_CONDITION_GREATER, value64, addr64);
+}
+
+static void
+kbase_flush_caches(struct cs_builder *b, const struct panvk_kbase_csf_encode_info *info,
+                   struct cs_index flush_id)
+{
+   cs_move32_to(b, flush_id, info->flush_id);
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+                   cs_defer(0, info->flush_slot));
+   cs_wait_slot(b, info->flush_slot);
+}
+
 static bool
 panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
                        uint64_t *commands, uint32_t capacity_bytes,
                        uint32_t *size_bytes)
 {
-   uint64_t temporary[128];
+   uint64_t temporary[512];
 
    if (size_bytes)
       *size_bytes = 0;
@@ -74,8 +119,31 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
        (info->heap_address && (info->heap_address & 0xf)) ||
        !info->stream_address || (info->stream_address & 7) ||
        !info->stream_size || (info->stream_size & 7) ||
-       !info->seqno_address || (info->seqno_address & 0xf))
+       !info->seqno_address || (info->seqno_address & 0xf) ||
+       (info->timeline_wait_count && !info->timeline_waits) ||
+       (info->completion_wait_count && !info->completion_waits) ||
+       (info->timeline_signal_count && !info->timeline_signals))
       return false;
+
+   for (uint32_t i = 0; i < info->completion_wait_count; i++) {
+      if (!info->completion_waits[i].address ||
+          (info->completion_waits[i].address & 0xf))
+         return false;
+   }
+   for (uint32_t i = 0; i < info->timeline_wait_count; i++) {
+      const struct panvk_kbase_timeline_wait *wait = &info->timeline_waits[i];
+      if (!wait->address || (wait->address & 3))
+         return false;
+   }
+   for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
+      const struct panvk_kbase_timeline_signal *signal =
+         &info->timeline_signals[i];
+      if (!signal->address || (signal->address & 3) ||
+          !signal->add_value || signal->add_value > UINT32_MAX ||
+          signal->value <= signal->previous_value ||
+          signal->add_value != signal->value - signal->previous_value)
+         return false;
+   }
 
    struct cs_buffer buffer = {
       .cpu = temporary,
@@ -91,6 +159,9 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
    cs_builder_init(&b, &conf, buffer);
 
 #if PAN_ARCH >= 11
+   /* These endpoints are local to the CS group.  A cross-group timeline wait
+    * is emitted in the stream itself (see the timeline_waits loop below), and
+    * the signal payload is emitted by a system-scope SYNC_ADD32. */
    cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT,
                       info->iterator_slot);
    cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT,
@@ -137,12 +208,43 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
                    cs_defer(0, info->flush_slot));
    cs_wait_slot(&b, info->flush_slot);
 
+   /* The caller's CALL-time waits gate this stream's work, so they are emitted
+    * before the call into it: the CS blocks here until every counter passes its
+    * value.  Timeline payloads and queue seqnos are the same kind of monotone
+    * 64-bit counter, and the signal entry uses this slot for its own
+    * previous-value gate.  They follow the flush so the wait's load observes
+    * invalidated L2 state, and precede the call so no gated work can run early. */
+   for (uint32_t i = 0; i < info->timeline_wait_count; i++) {
+      const struct panvk_kbase_timeline_wait *wait = &info->timeline_waits[i];
+      kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
+   }
+
    kbase_move64_to(&b, addr64, info->stream_address);
    cs_move32_to(&b, val32, info->stream_size);
    cs_call(&b, addr64, val32);
 
-   kbase_move64_to(&b, addr64, info->seqno_address);
+   /* Drain PanVK's Endpoint/Index scoreboard before signalling the payload.
+    * The vendor 0xfffc mask batches endpoint dependencies within a group. */
    cs_wait_slots(&b, (1u << info->scoreboard_count) - 1);
+
+   for (uint32_t i = 0; i < info->completion_wait_count; i++) {
+      const struct panvk_kbase_timeline_wait *wait =
+         &info->completion_waits[i];
+      kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
+   }
+
+   for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
+      const struct panvk_kbase_timeline_signal *signal =
+         &info->timeline_signals[i];
+      kbase_flush_caches(&b, info, val32);
+      kbase_move64_to(&b, addr64, signal->address);
+      cs_move32_to(&b, val32, signal->add_value);
+      cs_sync32_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val32, addr64,
+                    cs_defer(0, info->deferred_slot));
+      cs_wait_slot(&b, info->deferred_slot);
+   }
+
+   kbase_move64_to(&b, addr64, info->seqno_address);
    kbase_move64_to(&b, val64, 1);
    cs_sync64_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val64, addr64,
                  cs_defer(0, info->deferred_slot));

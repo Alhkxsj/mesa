@@ -71,6 +71,8 @@ libpanvk_files += [sha1_h]
 if panfrost_kmds.contains('kbase')
   libpanvk_files += files('panvk_kbase_sync.c', 'panvk_kbase_csf_sync.c',
                          'panvk_kbase_csf_submit.c', 'panvk_kbase_device.c',
+                         'panvk_kbase_dvfs.c',
+                         'panvk_kbase_timeline.c',
                          'panvk_kbase_semaphore.c')
 endif
 
@@ -365,6 +367,24 @@ if with_tests and panfrost_kmds.contains('kbase')
   )
   test('panvk_kbase_compute_queue', kbase_compute_queue_test,
        suite: ['pan-kmod-host'], timeout: 30)
+  kbase_event_test = executable(
+    'panvk_kbase_event_test',
+    [files('tests/panvk_kbase_event_test.c', 'csf/panvk_vX_cmd_buffer.c'),
+     panvk_entrypoints[0], panvk_tracepoints[0]],
+    include_directories: [inc_include, inc_src, inc_panfrost,
+                          include_directories('csf', 'fifthgen')],
+    dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+                   idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
+    link_with: [libpanfrost_lib, libpanfrost_shared],
+    c_args: [no_override_init_args, '-UNDEBUG', '-DPAN_ARCH=13',
+             '-ffunction-sections', '-fdata-sections'],
+    link_args: [ld_args_gc_sections,
+                '-Wl,--wrap=pan_kmod_queue_bo_map_sync',
+                '-Wl,--wrap=pan_kmod_flush_bo_map_syncs',
+                '-Wl,--wrap=__vk_errorf'],
+  )
+  test('panvk_kbase_event', kbase_event_test,
+       suite: ['pan-kmod-host'], timeout: 30)
   kbase_queue_init_test = executable(
     'panvk_kbase_queue_init_test',
     [files('tests/panvk_kbase_queue_init_test.c', 'panvk_vX_kbase_csf_encode.c'),
@@ -396,7 +416,9 @@ if with_tests and panfrost_kmds.contains('kbase')
   kbase_device_test = executable(
     'panvk_kbase_device_test',
     [files('tests/panvk_kbase_device_test.c', 'panvk_kbase_device.c',
-           'panvk_kbase_sync.c'), panvk_entrypoints[0], panvk_tracepoints[0]],
+           'panvk_kbase_sync.c', 'panvk_kbase_timeline.c',
+           'tests/panvk_kbase_timeline_test_stubs.c'),
+     panvk_entrypoints[0], panvk_tracepoints[0]],
     include_directories: [inc_include, inc_src, inc_panfrost, include_directories('csf')],
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
                    idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
@@ -410,7 +432,10 @@ if with_tests and panfrost_kmds.contains('kbase')
   kbase_runtime_test = executable(
     'panvk_kbase_runtime_test',
     [files('tests/panvk_kbase_runtime_test.c', 'panvk_kbase_device.c',
-           'panvk_kbase_sync.c', 'panvk_kbase_semaphore.c'), panvk_entrypoints[0], panvk_tracepoints[0]],
+           'panvk_kbase_sync.c', 'panvk_kbase_semaphore.c',
+           'panvk_kbase_timeline.c',
+           'tests/panvk_kbase_timeline_test_stubs.c'),
+     panvk_entrypoints[0], panvk_tracepoints[0]],
     include_directories: [inc_include, inc_src, inc_panfrost, include_directories('csf')],
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
                    idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
@@ -423,7 +448,10 @@ if with_tests and panfrost_kmds.contains('kbase')
   kbase_physical_test = executable(
     'panvk_kbase_physical_device_test',
     [files('tests/panvk_kbase_physical_device_test.c', 'panvk_vX_physical_device.c',
-           'panvk_kbase_device.c', 'panvk_kbase_sync.c'),
+           'panvk_kbase_device.c', 'panvk_kbase_sync.c',
+           'panvk_kbase_dvfs.c',
+           'panvk_kbase_timeline.c',
+           'tests/panvk_kbase_timeline_test_stubs.c'),
      panvk_entrypoints[0], panvk_tracepoints[0], panvk_drirc[1]],
     include_directories: [inc_include, inc_src, inc_panfrost,
                           include_directories('csf', 'fifthgen')],
@@ -431,6 +459,7 @@ if with_tests and panfrost_kmds.contains('kbase')
                    idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
     link_with: [libpanfrost_lib, libpanfrost_shared],
     c_args: [no_override_init_args, '-UNDEBUG', '-DPAN_ARCH=13',
+             '-DPANVK_KBASE_TIMELINE_TEST_USE_REAL_KMOD_FLUSH',
              '-ffunction-sections', '-fdata-sections'],
     link_args: [ld_args_gc_sections, '-Wl,--wrap=panvk_kbase_open_device',
                 '-Wl,--wrap=pan_kmod_dev_create', '-Wl,--wrap=pan_kmod_dev_destroy',
@@ -445,7 +474,8 @@ if with_tests and panfrost_kmds.contains('kbase')
   kbase_instance_test = executable(
     'panvk_kbase_instance_test',
     [files('tests/panvk_kbase_instance_test.c', 'panvk_kbase_device.c',
-           'panvk_kbase_sync.c', '../lib/pan_trace.c'),
+           'panvk_kbase_sync.c', 'panvk_kbase_timeline.c',
+           'tests/panvk_kbase_timeline_test_stubs.c', '../lib/pan_trace.c'),
      panvk_entrypoints[0], panvk_tracepoints[0], panvk_drirc[1]],
     include_directories: [inc_include, inc_src, inc_panfrost, include_directories('csf')],
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,

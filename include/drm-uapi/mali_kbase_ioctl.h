@@ -618,6 +618,28 @@ union kbase_ioctl_cs_tiler_heap_init {
 #define KBASE_IOCTL_CS_TILER_HEAP_INIT \
    _IOWR(KBASE_IOCTL_TYPE, 48, union kbase_ioctl_cs_tiler_heap_init)
 
+/* 24 字节版本（厂商内核里就叫 `union kbase_ioctl_cs_tiler_heap_init`）：多了 `buf_desc_va`
+ * ——分块堆的“缓冲描述符区域”GPU VA（固件往里写囤积分块、内核回收时读它）。
+ * 上面的 16 字节旧定义保持不动：默认路径继续发旧请求（请求编号相同、size 位不同，
+ * 内核据 size 分派到 _1_13 处理函数）。 */
+union kbase_ioctl_cs_tiler_heap_init_v2 {
+   struct {
+      __u32 chunk_size;
+      __u32 initial_chunks;
+      __u32 max_chunks;
+      __u16 target_in_flight;
+      __u8 group_id;
+      __u8 padding;
+      __u64 buf_desc_va;
+   } in;
+   struct {
+      __u64 gpu_heap_va;
+      __u64 first_chunk_va;
+   } out;
+};
+#define KBASE_IOCTL_CS_TILER_HEAP_INIT_V2 \
+   _IOWR(KBASE_IOCTL_TYPE, 48, union kbase_ioctl_cs_tiler_heap_init_v2)
+
 struct kbase_ioctl_cs_tiler_heap_term {
    __u64 gpu_heap_va;
 };

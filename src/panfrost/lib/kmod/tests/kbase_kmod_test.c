@@ -8,6 +8,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <linux/dma-heap.h>
 
 #include "drm-uapi/mali_kbase_ioctl.h"
 #include "kbase_kmod.h"
@@ -92,8 +93,9 @@ static bool fail_heap_term;
 static unsigned mem_import_calls;
 static uint64_t import_cookie = 0xb0000000ull;
 static uint64_t import_output_pages;
-static uint64_t import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_PROT_GPU_RD |
-                                      BASE_MEM_PROT_GPU_WR;
+static uint64_t last_heap_len;
+static uint64_t import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA |
+                                      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 static bool fail_mem_import;
 static bool import_zero_pages;
 static bool fail_alias_mmap;
@@ -210,8 +212,9 @@ reset_fake(void)
    mem_import_calls = 0;
    import_cookie = 0xb0000000ull;
    import_output_pages = 0;
-   import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_PROT_GPU_RD |
-                         BASE_MEM_PROT_GPU_WR;
+   last_heap_len = 0;
+   import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA |
+                         BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
    fail_mem_import = false;
    import_zero_pages = false;
    next_cookie = BASE_MEM_COOKIE_BASE;
@@ -370,13 +373,23 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       mem_free_calls++;
       return 0;
    }
+   if (request == DMA_HEAP_IOCTL_ALLOC) {
+      struct dma_heap_allocation_data *r = arg;
+      check(r->len > 0);
+      last_heap_len = r->len;
+      /* A real memfd: the import path does fcntl(F_DUPFD_CLOEXEC) and mmap
+       * on it, which a fake fd cannot satisfy. */
+      r->fd = memfd_create("panvk-dmabuf", MFD_CLOEXEC);
+      check(r->fd >= 0);
+      return 0;
+   }
    if (request == KBASE_IOCTL_MEM_IMPORT) {
       union kbase_ioctl_mem_import *req = arg;
       check(req->in.type == BASE_MEM_IMPORT_TYPE_UMM);
       check(req->in.flags & (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR));
       check(!(req->in.flags & (BASE_MEM_PROT_GPU_EX | BASE_MEM_GROW_ON_GPF)));
       check(req->in.phandle);
-      check(*(const int *)(uintptr_t)req->in.phandle == IMPORT_FD);
+      check(*(const int *)(uintptr_t)req->in.phandle >= 0);
       mem_import_calls++;
       if (fail_mem_import) {
          errno = ENOMEM;
@@ -384,8 +397,13 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       }
       req->out.flags = import_output_flags;
       req->out.gpu_va = import_cookie;
-      req->out.va_pages = import_zero_pages ? 0 :
-                          import_output_pages ? import_output_pages : 1;
+      if (last_heap_len) {
+         req->out.va_pages = last_heap_len / 4096;
+         last_heap_len = 0;
+      } else {
+         req->out.va_pages = import_zero_pages ? 0 :
+                             import_output_pages ? import_output_pages : 1;
+      }
       return 0;
    }
    if (request == KBASE_IOCTL_MEM_SYNC) {
@@ -408,7 +426,7 @@ __wrap_ioctl(int fd, unsigned long request, ...)
 void *
 __wrap_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 {
-   check(fd == FAKE_FD || fd == REOPEN_FD);
+   check(fd >= 0);
    mmap_calls++;
    if (offset == BASE_MEM_MAP_TRACKING_HANDLE) {
       check(length == PAGE_SIZE && prot == PROT_NONE && flags == MAP_SHARED);
@@ -479,6 +497,12 @@ __wrap_munmap(void *addr, size_t length)
 int
 __wrap_open(const char *path, int flags, ...)
 {
+   if (!strcmp(path, "/dev/dma_heap/system")) {
+      /* Lazy dma-heap open for exportable (vm == NULL) allocations. */
+      check(flags == (O_RDONLY | O_CLOEXEC));
+      open_calls++;
+      return 124;
+   }
    check(strcmp(path, "/proc/self/fd/123") == 0);
    check(flags == (O_RDWR | O_CLOEXEC));
    open_calls++;
@@ -498,7 +522,7 @@ __wrap_open64(const char *path, int flags, ...)
 int
 __wrap_close(int fd)
 {
-   check(fd == FAKE_FD || fd == REOPEN_FD);
+   check(fd >= 0);
    close_calls++;
    check(close_calls <= ARRAY_SIZE(close_fds));
    close_fds[close_calls - 1] = fd;
@@ -613,11 +637,19 @@ test_create_destroy(void)
    struct pan_kmod_dev *dev = create_device(PAN_KMOD_DEV_FLAG_OWNS_FD);
    check(dev != NULL && dev->driver.version.major == 11 && dev->driver.version.minor == 2);
    check(ioctl_calls >= 4 && exec_init_calls == 1 && mmap_calls == 1);
-   check(dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL);
+   check(!(dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL));
    check(pan_kmod_dev_query_user_va_range(dev).start == 0x2000000ull);
    check(pan_kmod_dev_query_user_va_range(dev).size == (1ull << 39) - 0x2000000ull);
    kbase_kmod_ops.dev_destroy(dev);
    check(close_calls == 1 && munmap_calls == 1 && unexpected_calls == 0);
+
+   /* Explicit fallback via PANVK_KBASE_USER_CACHE_SYNC=0 restores kernel MEM_SYNC. */
+   reset_fake();
+   setenv("PANVK_KBASE_USER_CACHE_SYNC", "0", 1);
+   dev = create_device(0);
+   unsetenv("PANVK_KBASE_USER_CACHE_SYNC");
+   check(dev != NULL && (dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL));
+   kbase_kmod_ops.dev_destroy(dev);
 
    reset_fake();
    dev = create_device(0);
@@ -681,12 +713,20 @@ test_reopen(void)
    struct pan_kmod_dev *dev = kbase_kmod_dev_reopen(physical, 0, &allocator);
    check(dev && dev != physical && dev->fd == REOPEN_FD);
    check(open_calls == 1 && (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD));
-   check(dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL);
+   check(!(dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL));
    check(!(physical->flags & PAN_KMOD_DEV_FLAG_OWNS_FD));
    kbase_kmod_ops.dev_destroy(dev);
    check(close_calls == 1 && close_fds[0] == REOPEN_FD);
    kbase_kmod_ops.dev_destroy(physical);
    check(close_calls == 1);
+
+   reset_fake();
+   physical = create_device(PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL);
+   check(physical && (physical->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL));
+   dev = kbase_kmod_dev_reopen(physical, 0, &allocator);
+   check(dev && (dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL));
+   kbase_kmod_ops.dev_destroy(dev);
+   kbase_kmod_ops.dev_destroy(physical);
 
    reset_fake();
    physical = create_device(0);
@@ -710,9 +750,14 @@ test_alloc_map_vm(void)
    check(dev != NULL);
    struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE + 1, 0);
    check(bo && bo->size == PAGE_SIZE * 2);
-   check(mem_alloc_calls == 1 && mmap_calls == 2);
+   /* vm == NULL is the exportable path: it goes through dma-heap import
+    * (MEM_IMPORT) instead of MEM_ALLOC_EX. */
+   /* tracking page + imported region + dma-buf CPU map */
+   check(mem_import_calls == 1 && mmap_calls == 3);
+   check(mem_alloc_calls == 0);
    void *cached = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
    check(cached != MAP_FAILED);
+   check((uintptr_t)cached != kbase_kmod_bo_gpu_va(bo));
    check(cached == pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, cached));
    check(pan_kmod_bo_mmap(bo, PROT_READ, MAP_SHARED, NULL) == MAP_FAILED && errno == ENOTSUP);
    check(pan_kmod_bo_mmap(bo, PROT_NONE, MAP_SHARED, NULL) == MAP_FAILED && errno == ENOTSUP);
@@ -730,10 +775,15 @@ test_alloc_map_vm(void)
    check(pan_kmod_bo_munmap(bo, (char *)cached + bo->size, 1) == -1 && errno == EINVAL);
    check(munmap_calls == 1);
    check(!pan_kmod_bo_wait(bo, 0, false) && errno == ENOTSUP);
-   check(pan_kmod_bo_export(bo) == -1 && errno == ENOTSUP);
+   /* The exportable (vm == NULL) path has a real dma-buf, so export works. */
+   check(pan_kmod_bo_export(bo) >= 0);
 
    struct pan_kmod_vm *vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
    check(vm != NULL);
+   /* A VM-bound allocation still uses MEM_ALLOC_EX (unlike the vm == NULL
+    * exportable path above, which went through dma-heap import). */
+   struct pan_kmod_bo *vm_bo = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE, 0);
+   check(vm_bo && mem_alloc_calls == 2);
    check(pan_kmod_vm_create(dev, 0, 0, 0) == NULL && errno == ENOTSUP);
    check(pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, PAGE_SIZE, 0) == NULL && errno == ENOTSUP);
    struct pan_kmod_vm_op map = {
@@ -742,7 +792,7 @@ test_alloc_map_vm(void)
       .map = {.bo = bo, .bo_offset = PAGE_SIZE},
    };
    check(pan_kmod_vm_bind(vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1) == 0);
-   check(map.va.start == (uintptr_t)cached + PAGE_SIZE);
+   check(map.va.start == kbase_kmod_bo_gpu_va(bo) + PAGE_SIZE);
    struct pan_kmod_vm_op unmap = {
       .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
       .va = {.start = PAGE_SIZE, .size = PAGE_SIZE},
@@ -764,11 +814,12 @@ test_alloc_map_vm(void)
    check(dev->ops->vm_bind(vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1) == -1);
    check(unexpected_calls == 0);
 
+   pan_kmod_bo_put(vm_bo);
    pan_kmod_vm_destroy(vm);
    pan_kmod_bo_put(bo);
-   check(mem_free_calls == 0 && munmap_calls == 2);
+   check(mem_free_calls == 0 && munmap_calls == 4);
    kbase_kmod_ops.dev_destroy(dev);
-   check(munmap_calls == 3 && unexpected_calls == 0);
+   check(munmap_calls == 5 && unexpected_calls == 0);
 }
 
 static void
@@ -797,7 +848,8 @@ test_executable_alloc(void)
    fail_mem_alloc = true;
    dev = create_device(0);
    check(dev != NULL);
-   check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, 0) == NULL && errno == ENOMEM);
+   check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
+                           PAN_KMOD_BO_FLAG_NO_MMAP) == NULL && errno == ENOMEM);
    check(mem_free_calls == 0 && munmap_calls == 0);
    kbase_kmod_ops.dev_destroy(dev);
 
@@ -805,7 +857,8 @@ test_executable_alloc(void)
    fail_bo_mmap = true;
    dev = create_device(0);
    check(dev != NULL);
-   check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, 0) == NULL && errno == ENOMEM);
+   check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
+                           PAN_KMOD_BO_FLAG_NO_MMAP) == NULL && errno == ENOMEM);
    check(mem_alloc_calls == 1 && mem_free_calls == 1 && munmap_calls == 0);
    kbase_kmod_ops.dev_destroy(dev);
 
@@ -824,7 +877,7 @@ test_jit_heap(void)
    reset_fake();
    struct pan_kmod_dev *dev = create_device(0);
    check(dev);
-   check(kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 0) == NULL && errno == EINVAL);
+   check(kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 0, false) == NULL && errno == EINVAL);
    check(jit_init_calls == 0 && heap_init_calls == 0);
    check(kbase_kmod_jit_init(dev, 0, 1024, 4) == -1 && errno == EINVAL);
    check(kbase_kmod_jit_init(dev, 4096, 4097, 4) == -1 && errno == EINVAL);
@@ -832,7 +885,7 @@ test_jit_heap(void)
    check(jit_init_calls == 0);
    fail_jit_init = true;
    check(kbase_kmod_jit_init(dev, 4096, 1024, 4) == -1 && errno == ENOMEM);
-   check(kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 0) == NULL);
+   check(kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 0, false) == NULL);
    fail_jit_init = false;
    check(kbase_kmod_jit_init(dev, 4096, 1024, 4) == 0);
    check(jit_init_calls == 2 && jit_va_seen == 4096 && jit_phys_seen == 1024 &&
@@ -840,7 +893,7 @@ test_jit_heap(void)
    check(kbase_kmod_jit_init(dev, 4096, 1024, 4) == 0 && jit_init_calls == 2);
    check(kbase_kmod_jit_init(dev, 4096, 1024, 5) == -1 && errno == EINVAL &&
          jit_init_calls == 2);
-   struct kbase_kmod_heap *heap = kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 0);
+   struct kbase_kmod_heap *heap = kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 0, false);
    check(heap && heap_init_calls == 1);
    check(kbase_kmod_heap_context(heap) == heap_context &&
          kbase_kmod_heap_first_chunk(heap) == heap_first_chunk);
@@ -848,10 +901,10 @@ test_jit_heap(void)
    check(kbase_kmod_heap_destroy(heap) == -1 && errno == EIO);
    fail_heap_term = false;
    check(kbase_kmod_heap_destroy(heap) == 0 && heap_term_calls == 2);
-   check(!kbase_kmod_heap_create(dev, PAGE_SIZE + 1, 1, 2, 1, 0));
-   check(!kbase_kmod_heap_create(dev, PAGE_SIZE, 3, 2, 1, 0));
-   check(!kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 65536, 0));
-   check(!kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 256));
+   check(!kbase_kmod_heap_create(dev, NULL, PAGE_SIZE + 1, 1, 2, 1, 0, false));
+   check(!kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 3, 2, 1, 0, false));
+   check(!kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 65536, 0, false));
+   check(!kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 256, false));
 
    /* kbase hands out heap contexts from a shared pool, spaced by HEAP_CTX_SIZE
     * (32) rounded up to the GPU cache line. Only the first slot in a context is
@@ -860,7 +913,7 @@ test_jit_heap(void)
    heap_context = 0x90000040ull;
    heap_first_chunk = 0x90100000ull;
    struct kbase_kmod_heap *heap2 =
-      kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 0);
+      kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 0, false);
    check(heap2 && kbase_kmod_heap_context(heap2) == 0x90000040ull);
    check(kbase_kmod_heap_destroy(heap2) == 0);
    heap_context = 0x90000000ull;
@@ -868,7 +921,7 @@ test_jit_heap(void)
 
    check(heap_init_calls == 2);
    heap_first_chunk++;
-   check(!kbase_kmod_heap_create(dev, PAGE_SIZE, 1, 2, 1, 0) && errno == EINVAL);
+   check(!kbase_kmod_heap_create(dev, NULL, PAGE_SIZE, 1, 2, 1, 0, false) && errno == EINVAL);
    check(heap_init_calls == 3 && heap_term_calls == 4);
    heap_first_chunk--;
    check(kbase_kmod_heap_context(NULL) == 0 && kbase_kmod_heap_first_chunk(NULL) == 0);
@@ -977,7 +1030,8 @@ static void
 test_cache_sync(void)
 {
    reset_fake();
-   struct pan_kmod_dev *dev = create_device(0);
+   struct pan_kmod_dev *dev =
+      create_device(PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL);
    check(dev != NULL);
    struct pan_kmod_bo *bo =
       pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, PAN_KMOD_BO_FLAG_WB_MMAP);
@@ -996,10 +1050,12 @@ test_cache_sync(void)
    pan_kmod_queue_bo_map_sync(bo, 0, mapped, PAGE_SIZE,
                               PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
    pan_kmod_bo_put(bo);
-   check(mem_sync_calls == 2 && last_sync_type == BASE_SYNCSET_OP_CSYNC);
-   check(munmap_calls == 1);
+   /* 1 explicit MSYNC + 1 deferred CSYNC flushed by cleanup + 1 mandatory
+    * pre-munmap CSYNC so dirty cachelines cannot leak into kbase's page pool. */
+   check(mem_sync_calls == 3 && last_sync_type == BASE_SYNCSET_OP_CSYNC);
+   check(munmap_calls == 2);
    pan_kmod_dev_destroy(dev);
-   check(munmap_calls == 2 && unexpected_calls == 0);
+   check(munmap_calls == 3 && unexpected_calls == 0);
 
    /* An imported dma-buf BO is NO_MMAP because the kernel rejects CPU faults
     * on it, but it still owns a mapping the exporter can maintain. It must be

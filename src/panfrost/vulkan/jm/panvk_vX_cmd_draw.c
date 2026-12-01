@@ -1829,6 +1829,44 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
+                                uint32_t drawCount,
+                                const VkMultiDrawInfoEXT *pVertexInfo,
+                                uint32_t instanceCount,
+                                uint32_t firstInstance,
+                                uint32_t stride)
+{
+   if (drawCount == 0 || instanceCount == 0)
+      return;
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw(info, i, pVertexInfo, drawCount, stride) {
+      panvk_per_arch(CmdDraw)(commandBuffer, info->vertexCount, instanceCount,
+                              info->firstVertex, firstInstance);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer,
+                                       uint32_t drawCount,
+                                       const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                                       uint32_t instanceCount,
+                                       uint32_t firstInstance,
+                                       uint32_t stride,
+                                       const int32_t *pVertexOffset)
+{
+   if (drawCount == 0 || instanceCount == 0)
+      return;
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw_indexed(info, i, pIndexInfo, drawCount, stride) {
+      panvk_per_arch(CmdDrawIndexed)(
+         commandBuffer, info->indexCount, instanceCount, info->firstIndex,
+         pVertexOffset ? *pVertexOffset : info->vertexOffset, firstInstance);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                 VkDeviceSize offset, uint32_t drawCount,
                                 uint32_t stride)
