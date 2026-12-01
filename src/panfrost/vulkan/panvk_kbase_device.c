@@ -420,6 +420,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       /* Stage C: G925 HW-native & verified sync/debug/WSI/draw extensions */
       extensions->EXT_debug_marker = api14 || kbase_experiment("VK_EXT_debug_marker");
       extensions->EXT_multi_draw = api14;
+      extensions->EXT_transform_feedback = api14;
       extensions->KHR_external_fence = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_fence_fd = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_semaphore = !rollback_1_0 || kbase_experiment("externalFence");
@@ -625,6 +626,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->borderColorSwizzleFromImage = api14;
       features->customBorderColorWithoutFormat = api14;
       features->provokingVertexLast = api14;
+      features->transformFeedback = api14;
+      features->transformFeedbackPreservesProvokingVertex = api14;
       features->primitiveTopologyListRestart = api14;
       features->image2DViewOf3D = api14;
       features->sampler2DViewOf3D = api14;

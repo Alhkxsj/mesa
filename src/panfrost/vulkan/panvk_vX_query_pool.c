@@ -70,6 +70,11 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       reports_per_query = 1;
       break;
    }
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      /* Two 64-bit values: primitives_written and primitives_needed. */
+      reports_per_query = 2;
+      break;
+   }
 #endif
    default:
       UNREACHABLE("Unsupported query type");
@@ -261,6 +266,7 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
 
       assert(i * stride < dataSize);
       void *dst = (char *)pData + i * stride;
+      uint32_t avail_idx = 1;
 
       panvk_priv_mem_readback(pool->mem, panvk_query_offset(pool, query),
                               struct panvk_query_report, src) {
@@ -283,6 +289,14 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
                cpu_write_query_result(dst, 0, flags, src[0].value);
             break;
          }
+         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+            avail_idx = 2;
+            if (write_results) {
+               cpu_write_query_result(dst, 0, flags, src[0].value);
+               cpu_write_query_result(dst, 1, flags, src[1].value);
+            }
+            break;
+         }
 #endif
          default:
             UNREACHABLE("Unsupported query type");
@@ -293,7 +307,7 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
          status = VK_NOT_READY;
 
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         cpu_write_query_result(dst, 1, flags, available);
+         cpu_write_query_result(dst, avail_idx, flags, available);
    }
 
    return status;

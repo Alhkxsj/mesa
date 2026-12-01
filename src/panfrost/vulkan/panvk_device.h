@@ -162,6 +162,12 @@ struct panvk_device {
    } poly_heap;
 
    struct {
+      simple_mtx_t lock;
+      struct vk_shader *prep_shader;
+      struct vk_shader *byte_count_shader;
+   } xfb;
+
+   struct {
       struct pandecode_context *decode_ctx;
    } debug;
 

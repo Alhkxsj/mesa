@@ -775,6 +775,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 
 #if PAN_ARCH >= 10
    simple_mtx_init(&device->poly_heap.init_lock, mtx_plain);
+   simple_mtx_init(&device->xfb.lock, mtx_plain);
 #else
    result = panvk_per_arch(device_init_poly_heap)(device);
    if (result != VK_SUCCESS)
@@ -887,6 +888,11 @@ err_free_priv_bos:
    panvk_pool_free_mem(&device->poly_heap.state);
    panvk_priv_bo_unref(device->poly_heap.buffer);
 #if PAN_ARCH >= 10
+   if (device->xfb.prep_shader)
+      vk_shader_destroy(&device->vk, device->xfb.prep_shader, NULL);
+   if (device->xfb.byte_count_shader)
+      vk_shader_destroy(&device->vk, device->xfb.byte_count_shader, NULL);
+   simple_mtx_destroy(&device->xfb.lock);
    simple_mtx_destroy(&device->poly_heap.init_lock);
 #endif
    panvk_priv_bo_unref(device->tiler_heap);
@@ -962,6 +968,11 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    panvk_pool_free_mem(&device->poly_heap.state);
    panvk_priv_bo_unref(device->poly_heap.buffer);
 #if PAN_ARCH >= 10
+   if (device->xfb.prep_shader)
+      vk_shader_destroy(&device->vk, device->xfb.prep_shader, NULL);
+   if (device->xfb.byte_count_shader)
+      vk_shader_destroy(&device->vk, device->xfb.byte_count_shader, NULL);
+   simple_mtx_destroy(&device->xfb.lock);
    simple_mtx_destroy(&device->poly_heap.init_lock);
 #endif
    panvk_priv_bo_unref(device->tiler_heap);

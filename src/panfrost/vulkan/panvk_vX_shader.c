@@ -31,6 +31,7 @@
 #include "nir_builder.h"
 #include "nir_conversion_builder.h"
 #include "nir_deref.h"
+#include "nir_xfb_info.h"
 
 #include "shader_enums.h"
 #include "vk_graphics_state.h"
@@ -1460,6 +1461,368 @@ panvk_nir_lower_clip_fs(nir_shader *nir, uint8_t clip_dist_mask)
 }
 #endif
 
+#if PAN_ARCH >= 10
+struct xfb_cs_rewrite_ctx {
+   const nir_xfb_info *xfb_info;
+   nir_def *params_addr;
+   nir_def *global_id;
+   nir_def *vtx_id;
+   nir_def *inst_idx;
+   nir_def *draw_id;
+};
+
+static bool
+xfb_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct xfb_cs_rewrite_ctx *ctx = data;
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_raw_vertex_id:
+   case nir_intrinsic_load_vertex_id:
+      nir_def_replace(&intr->def, ctx->vtx_id);
+      return true;
+   case nir_intrinsic_load_first_vertex: {
+      nir_def *first_vtx = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_xfb_draw_params, first_vertex)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, first_vtx);
+      return true;
+   }
+   case nir_intrinsic_load_base_instance: {
+      nir_def *base_inst = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_xfb_draw_params, base_instance)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, base_inst);
+      return true;
+   }
+   case nir_intrinsic_load_vertex_id_zero_base: {
+      nir_def *first_vtx = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, ctx->params_addr,
+                      offsetof(struct panvk_xfb_draw_params, first_vertex)),
+         .align_mul = 4);
+      nir_def_replace(&intr->def, nir_isub(b, ctx->vtx_id, first_vtx));
+      return true;
+   }
+   case nir_intrinsic_load_instance_id:
+      nir_def_replace(&intr->def, ctx->inst_idx);
+      return true;
+   case nir_intrinsic_load_draw_id:
+      nir_def_replace(&intr->def, ctx->draw_id);
+      return true;
+   case nir_intrinsic_load_view_index:
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_view_output: {
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      unsigned off_slots = nir_src_as_uint(*nir_get_io_offset_src(intr));
+      unsigned loc = sem.location + off_slots;
+      unsigned comp = nir_intrinsic_component(intr);
+      unsigned write_mask = nir_intrinsic_write_mask(intr);
+      nir_def *src = intr->src[0].ssa;
+      unsigned bit_size = src->bit_size;
+
+      for (unsigned i = 0; i < ctx->xfb_info->output_count; i++) {
+         const nir_xfb_output_info *out = &ctx->xfb_info->outputs[i];
+         if (out->location != loc)
+            continue;
+         if (out->buffer >= PANVK_MAX_XFB_BUFFERS)
+            continue;
+
+         uint32_t stride = ctx->xfb_info->buffers[out->buffer].stride;
+         if (!stride)
+            continue;
+
+         nir_def *buf_addr = nir_load_global(
+            b, 1, 64,
+            nir_iadd_imm(b, ctx->params_addr,
+                         offsetof(struct panvk_xfb_draw_params, buf_addrs) +
+                            out->buffer * sizeof(uint64_t)),
+            .align_mul = 8);
+         nir_def *base_off = nir_iadd_imm(
+            b, nir_imul_imm(b, ctx->global_id, stride), out->offset);
+
+         if (bit_size == 32) {
+            uint8_t match_mask = 0;
+            for (unsigned c = 0; c < src->num_components; c++) {
+               if (!(write_mask & BITFIELD_BIT(c)))
+                  continue;
+               unsigned slot_c = comp + c;
+               if (out->component_mask & BITFIELD_BIT(slot_c))
+                  match_mask |= BITFIELD_BIT(c);
+            }
+            if (!match_mask)
+               continue;
+
+            nir_if *nif = nir_push_if(b, nir_ine_imm(b, buf_addr, 0));
+            u_foreach_bit(c, match_mask) {
+               unsigned slot_c = comp + c;
+               unsigned comp_off_bytes =
+                  (slot_c - out->component_offset) * sizeof(uint32_t);
+               nir_def *addr = nir_iadd(
+                  b, buf_addr,
+                  nir_u2u64(b, nir_iadd_imm(b, base_off, comp_off_bytes)));
+               nir_store_global(b, nir_channel(b, src, c), addr,
+                                .align_mul = 4);
+            }
+            nir_pop_if(b, nif);
+         } else if (bit_size == 64) {
+            uint8_t match_mask = 0;
+            for (unsigned c = 0; c < src->num_components; c++) {
+               if (!(write_mask & BITFIELD_BIT(c)))
+                  continue;
+               unsigned slot_c = comp + c * 2;
+               if (slot_c + 1 < 4 &&
+                   (out->component_mask & (3u << slot_c)) == (3u << slot_c))
+                  match_mask |= BITFIELD_BIT(c);
+            }
+            if (!match_mask)
+               continue;
+
+            nir_if *nif = nir_push_if(b, nir_ine_imm(b, buf_addr, 0));
+            u_foreach_bit(c, match_mask) {
+               unsigned slot_c = comp + c * 2;
+               unsigned comp_off_bytes =
+                  (slot_c - out->component_offset) * sizeof(uint32_t);
+               nir_def *addr = nir_iadd(
+                  b, buf_addr,
+                  nir_u2u64(b, nir_iadd_imm(b, base_off, comp_off_bytes)));
+               nir_store_global(b, nir_channel(b, src, c), addr,
+                                .align_mul = 4);
+            }
+            nir_pop_if(b, nif);
+         } else if (bit_size == 16) {
+            uint8_t match_mask = 0;
+            for (unsigned c = 0; c < src->num_components; c++) {
+               if (!(write_mask & BITFIELD_BIT(c)))
+                  continue;
+               unsigned slot_c = comp + c;
+               if (out->component_mask & BITFIELD_BIT(slot_c))
+                  match_mask |= BITFIELD_BIT(c);
+            }
+            if (!match_mask)
+               continue;
+
+            nir_if *nif = nir_push_if(b, nir_ine_imm(b, buf_addr, 0));
+            u_foreach_bit(c, match_mask) {
+               unsigned slot_c = comp + c;
+               unsigned comp_off_bytes =
+                  (slot_c - out->component_offset) * sizeof(uint16_t);
+               nir_def *addr = nir_iadd(
+                  b, buf_addr,
+                  nir_u2u64(b, nir_iadd_imm(b, base_off, comp_off_bytes)));
+               nir_store_global(b, nir_channel(b, src, c), addr,
+                                .align_mul = 2);
+            }
+            nir_pop_if(b, nif);
+         }
+      }
+
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+panvk_nir_lower_vs_to_xfb_cs(nir_shader *nir, const nir_xfb_info *xfb_info)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   /* Extract the entire VS body so we can guard it by global_id < total_verts
+    * and provide dominating vtx_id / inst_idx / draw_id values. */
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *params_addr = load_sysval(&b, graphics, 64, vs.xfb_params);
+   nir_def *global_id =
+      nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *prims_per_inst = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, prims_per_instance)),
+      .align_mul = 4);
+   nir_def *total_prims = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, total_prims_to_write)),
+      .align_mul = 4);
+   nir_def *verts_per_prim = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, verts_per_prim)),
+      .align_mul = 4);
+   nir_def *total_verts = nir_imul(&b, total_prims, verts_per_prim);
+
+   nir_if *outer_if = nir_push_if(&b, nir_ult(&b, global_id, total_verts));
+
+   nir_def *topo_mode = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, topo_mode)),
+      .align_mul = 4);
+   nir_def *index_size = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, index_size)),
+      .align_mul = 4);
+   nir_def *first_index = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, first_index)),
+      .align_mul = 4);
+   nir_def *vertex_offset = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, vertex_offset)),
+      .align_mul = 4);
+   nir_def *draw_id = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params_addr,
+                   offsetof(struct panvk_xfb_draw_params, draw_id)),
+      .align_mul = 4);
+
+   nir_def *prim_idx = nir_udiv(&b, global_id, verts_per_prim);
+   nir_def *corner = nir_umod(&b, global_id, verts_per_prim);
+   nir_def *safe_ppi = nir_umax(&b, prims_per_inst, nir_imm_int(&b, 1));
+   nir_def *inst_idx = nir_udiv(&b, prim_idx, safe_ppi);
+   nir_def *local_prim = nir_umod(&b, prim_idx, safe_ppi);
+
+   /* Map (topo_mode, local_prim, corner) -> input vertex index in_v:
+    *   0 = LIST (POINT_LIST / LINE_LIST / TRIANGLE_LIST / expanded restart)
+    *   1 = LINE_STRIP
+    *   2 = TRIANGLE_STRIP (flatshade_first)
+    *   3 = TRIANGLE_STRIP (flatshade_last)
+    *   4 = TRIANGLE_FAN (flatshade_first)
+    *   5 = TRIANGLE_FAN (flatshade_last)
+    */
+   nir_def *in_v_list =
+      nir_iadd(&b, nir_imul(&b, local_prim, verts_per_prim), corner);
+   nir_def *in_v_lstrip = nir_iadd(&b, local_prim, corner);
+
+   nir_def *odd_prim = nir_ine_imm(&b, nir_iand_imm(&b, local_prim, 1), 0);
+   nir_def *c_ts_first = nir_bcsel(
+      &b, nir_iand(&b, odd_prim, nir_ine_imm(&b, corner, 0)),
+      nir_isub(&b, nir_imm_int(&b, 3), corner), corner);
+   nir_def *in_v_ts_first = nir_iadd(&b, local_prim, c_ts_first);
+
+   nir_def *c_ts_last = nir_bcsel(
+      &b, nir_iand(&b, odd_prim, nir_ine_imm(&b, corner, 2)),
+      nir_isub(&b, nir_imm_int(&b, 1), corner), corner);
+   nir_def *in_v_ts_last = nir_iadd(&b, local_prim, c_ts_last);
+
+   nir_def *in_v_tf_first = nir_bcsel(
+      &b, nir_ieq_imm(&b, corner, 2), nir_imm_int(&b, 0),
+      nir_iadd(&b, local_prim, nir_iadd_imm(&b, corner, 1)));
+   nir_def *in_v_tf_last = nir_bcsel(
+      &b, nir_ieq_imm(&b, corner, 0), nir_imm_int(&b, 0),
+      nir_iadd(&b, local_prim, corner));
+
+   nir_def *in_v = in_v_list;
+   in_v = nir_bcsel(&b, nir_ieq_imm(&b, topo_mode, 1), in_v_lstrip, in_v);
+   in_v = nir_bcsel(&b, nir_ieq_imm(&b, topo_mode, 2), in_v_ts_first, in_v);
+   in_v = nir_bcsel(&b, nir_ieq_imm(&b, topo_mode, 3), in_v_ts_last, in_v);
+   in_v = nir_bcsel(&b, nir_ieq_imm(&b, topo_mode, 4), in_v_tf_first, in_v);
+   in_v = nir_bcsel(&b, nir_ieq_imm(&b, topo_mode, 5), in_v_tf_last, in_v);
+
+   /* Fetch raw vertex index (non-indexed vs uint8/uint16/uint32 index buf) */
+   nir_def *raw_idx_indexed = NULL;
+   nir_def *raw_idx_direct = NULL;
+   nir_push_if(&b, nir_ine_imm(&b, index_size, 0));
+   {
+      nir_def *ib_addr = nir_load_global(
+         &b, 1, 64,
+         nir_iadd_imm(&b, params_addr,
+                      offsetof(struct panvk_xfb_draw_params, index_buf_addr)),
+         .align_mul = 8);
+      nir_def *ib_size = nir_load_global(
+         &b, 1, 32,
+         nir_iadd_imm(&b, params_addr,
+                      offsetof(struct panvk_xfb_draw_params, index_buf_size)),
+         .align_mul = 4);
+      nir_def *idx_byte_off =
+         nir_imul(&b, nir_iadd(&b, first_index, in_v), index_size);
+      nir_def *in_bounds = nir_ult(&b, idx_byte_off, ib_size);
+
+      nir_def *loaded_in_bounds = NULL;
+      nir_def *loaded_oob = NULL;
+      nir_push_if(&b, in_bounds);
+      {
+         nir_def *ptr = nir_iadd(&b, ib_addr, nir_u2u64(&b, idx_byte_off));
+         nir_def *idx32 = NULL;
+         nir_def *idx_small = NULL;
+         nir_push_if(&b, nir_ieq_imm(&b, index_size, 4));
+         {
+            idx32 = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *idx16 = NULL;
+            nir_def *idx8 = NULL;
+            nir_push_if(&b, nir_ieq_imm(&b, index_size, 2));
+            {
+               idx16 =
+                  nir_u2u32(&b, nir_load_global(&b, 1, 16, ptr, .align_mul = 2));
+            }
+            nir_push_else(&b, NULL);
+            {
+               idx8 =
+                  nir_u2u32(&b, nir_load_global(&b, 1, 8, ptr, .align_mul = 1));
+            }
+            nir_pop_if(&b, NULL);
+            idx_small = nir_if_phi(&b, idx16, idx8);
+         }
+         nir_pop_if(&b, NULL);
+         loaded_in_bounds = nir_if_phi(&b, idx32, idx_small);
+      }
+      nir_push_else(&b, NULL);
+      {
+         loaded_oob = nir_imm_int(&b, 0);
+      }
+      nir_pop_if(&b, NULL);
+      raw_idx_indexed = nir_if_phi(&b, loaded_in_bounds, loaded_oob);
+   }
+   nir_push_else(&b, NULL);
+   {
+      raw_idx_direct = in_v;
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *raw_idx = nir_if_phi(&b, raw_idx_indexed, raw_idx_direct);
+
+   nir_def *vtx_id = nir_iadd(&b, raw_idx, vertex_offset);
+
+   /* Reinsert original VS body inside the active-thread guard */
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, outer_if);
+
+   nir_progress(true, impl, nir_metadata_none);
+
+   struct xfb_cs_rewrite_ctx ctx = {
+      .xfb_info = xfb_info,
+      .params_addr = params_addr,
+      .global_id = global_id,
+      .vtx_id = vtx_id,
+      .inst_idx = inst_idx,
+      .draw_id = draw_id,
+   };
+   nir_shader_intrinsics_pass(nir, xfb_cs_rewrite_intr, nir_metadata_none,
+                              &ctx);
+
+   return true;
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -1499,6 +1862,19 @@ panvk_compile_shader(struct panvk_device *dev,
 
    switch (info->stage) {
    case MESA_SHADER_VERTEX: {
+#if PAN_ARCH >= 10
+      const bool has_xfb =
+         info->nir->xfb_info != NULL && info->nir->xfb_info->output_count > 0;
+      const nir_xfb_info *xfb_info = has_xfb ? info->nir->xfb_info : NULL;
+      nir_shader *xfb_nir = has_xfb ? nir_shader_clone(NULL, info->nir) : NULL;
+
+      if (has_xfb) {
+         shader->xfb.buffers_written = xfb_info->buffers_written;
+         for (unsigned b = 0; b < PANVK_MAX_XFB_BUFFERS; b++)
+            shader->xfb.strides[b] = xfb_info->buffers[b].stride;
+      }
+#endif
+
       const enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
       for (enum panvk_vs_variant v = 0; v <= last_variant; v++) {
          struct panvk_shader_variant *variant = &shader->variants[v];
@@ -1571,10 +1947,81 @@ panvk_compile_shader(struct panvk_device *dev,
             ralloc_free(nir);
 
          if (result != VK_SUCCESS) {
+#if PAN_ARCH >= 10
+            ralloc_free(xfb_nir);
+#endif
             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
             return result;
          }
       }
+
+#if PAN_ARCH >= 10
+      if (has_xfb) {
+         struct panvk_shader_variant *xfb_variant =
+            &shader->variants[PANVK_VS_VARIANT_XFB];
+         struct panvk_shader_desc_info xfb_desc_info = {0};
+
+         panvk_lower_nir(dev, xfb_nir, info->set_layout_count,
+                         info->set_layouts, info->robustness,
+                         state, &xfb_desc_info, false);
+
+         nir_foreach_shader_in_variable(var, xfb_nir) {
+            assert(var->data.location >= VERT_ATTRIB_GENERIC0 &&
+                   var->data.location <= VERT_ATTRIB_GENERIC15);
+            var->data.driver_location =
+               var->data.location - VERT_ATTRIB_GENERIC0;
+         }
+         nir_assign_io_var_locations(xfb_nir, nir_var_shader_out);
+         NIR_PASS(_, xfb_nir, nir_lower_var_copies);
+         NIR_PASS(_, xfb_nir, nir_lower_indirect_derefs_to_if_else_trees,
+                  nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
+         NIR_PASS(_, xfb_nir, nir_lower_io,
+                  nir_var_shader_in | nir_var_shader_out, glsl_type_size,
+                  nir_lower_io_use_interpolated_input_intrinsics);
+         NIR_PASS(_, xfb_nir, nir_opt_constant_folding);
+         NIR_PASS(_, xfb_nir, pan_nir_lower_vs_inputs);
+
+         xfb_nir->info.stage = MESA_SHADER_COMPUTE;
+         xfb_nir->info.workgroup_size[0] = 64;
+         xfb_nir->info.workgroup_size[1] = 1;
+         xfb_nir->info.workgroup_size[2] = 1;
+         xfb_nir->info.workgroup_size_variable = false;
+         xfb_nir->info.has_transform_feedback_varyings = false;
+         xfb_nir->info.inputs_read = 0;
+         xfb_nir->info.outputs_written = 0;
+         ralloc_free(xfb_nir->xfb_info);
+         xfb_nir->xfb_info = NULL;
+         xfb_nir->options = pan_get_nir_shader_compiler_options(
+            PAN_ARCH, MESA_SHADER_COMPUTE, false);
+
+         NIR_PASS(_, xfb_nir, panvk_nir_lower_vs_to_xfb_cs, xfb_info);
+
+         nir_lower_compute_system_values_options cs_opts = {
+            .has_base_workgroup_id = false,
+         };
+         NIR_PASS(_, xfb_nir, nir_lower_compute_system_values, &cs_opts);
+         NIR_PASS(_, xfb_nir, nir_opt_dce);
+         NIR_PASS(_, xfb_nir, nir_remove_dead_variables,
+                  nir_var_shader_in | nir_var_shader_out, NULL);
+         NIR_PASS(_, xfb_nir, nir_opt_constant_folding);
+         xfb_nir->info.writes_memory = true;
+
+         struct pan_compile_inputs xfb_inputs = inputs;
+         xfb_inputs.varying_layout = NULL;
+         xfb_inputs.view_mask = 0;
+
+         xfb_variant->own_bin = true;
+         result = panvk_compile_nir(dev, xfb_nir, info->flags, &xfb_inputs,
+                                    state, NULL, &shader->desc_info,
+                                    xfb_variant);
+         ralloc_free(xfb_nir);
+
+         if (result != VK_SUCCESS) {
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return result;
+         }
+      }
+#endif
       break;
    }
 
@@ -1970,12 +2417,14 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
    if (blob->overrun)
       return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
-   shader->bin_ptr = malloc(shader->bin_size);
-   if (shader->bin_ptr == NULL)
-      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (shader->bin_size) {
+      shader->bin_ptr = malloc(shader->bin_size);
+      if (shader->bin_ptr == NULL)
+         return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   shader->own_bin = true;
-   blob_copy_bytes(blob, (void *)shader->bin_ptr, shader->bin_size);
+      shader->own_bin = true;
+      blob_copy_bytes(blob, (void *)shader->bin_ptr, shader->bin_size);
+   }
 
 #if PAN_ARCH < 9
    shader->data_size = blob_read_uint32(blob);
@@ -2045,6 +2494,14 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
       return result;
    }
+
+#if PAN_ARCH >= 10
+   blob_copy_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+   if (blob->overrun) {
+      panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+      return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   }
+#endif
 
    panvk_shader_foreach_variant(shader, variant) {
       result = panvk_deserialize_shader_variant(vk_dev, blob, pAllocator,
@@ -2155,6 +2612,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, vk_shader->stage);
 
    shader_desc_info_serialize(blob, shader);
+
+#if PAN_ARCH >= 10
+   blob_write_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+#endif
 
    panvk_shader_foreach_variant(shader, variant) {
       panvk_shader_serialize_variant(vk_dev, variant, blob);

@@ -159,6 +159,17 @@ struct panvk_cmd_graphics_state {
    struct panvk_occlusion_query_state occlusion_query;
 #if PAN_ARCH >= 10
    struct panvk_prims_generated_query_state prims_generated_query;
+   struct {
+      uint64_t ptr;
+   } xfb_query;
+   struct {
+      struct {
+         uint64_t addr;
+         uint32_t size;
+      } bufs[PANVK_MAX_XFB_BUFFERS];
+      uint64_t counters_gpu;
+      bool active;
+   } xfb;
 #endif
    struct panvk_graphics_sysvals sysvals;
 

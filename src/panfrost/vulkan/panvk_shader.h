@@ -28,6 +28,28 @@ extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
 
 #define MAX_RTS 8
 #define MAX_VS_ATTRIBS 16
+#define PANVK_MAX_XFB_BUFFERS 4
+
+#if PAN_ARCH >= 10
+struct panvk_xfb_draw_params {
+   uint64_t buf_addrs[PANVK_MAX_XFB_BUFFERS]; /* offset 0 */
+   uint64_t index_buf_addr;                   /* offset 32 */
+   uint32_t prims_per_instance;               /* offset 40 */
+   uint32_t total_prims_to_write;             /* offset 44 */
+   uint32_t verts_per_prim;                   /* offset 48 */
+   uint32_t topo_mode;                        /* offset 52 */
+   uint32_t index_size;                       /* offset 56 */
+   uint32_t first_index;                      /* offset 60 */
+   int32_t vertex_offset;                     /* offset 64 */
+   uint32_t draw_id;                          /* offset 68 */
+   uint32_t index_buf_size;                   /* offset 72 */
+   int32_t first_vertex;                      /* offset 76 */
+   int32_t base_instance;                     /* offset 80 */
+   uint32_t _pad;                             /* offset 84 */
+};
+static_assert(sizeof(struct panvk_xfb_draw_params) == 88,
+              "struct panvk_xfb_draw_params layout mismatch");
+#endif
 
 #if PAN_ARCH < 9
 
@@ -157,6 +179,10 @@ struct panvk_graphics_sysvals {
       int32_t first_vertex;
       int32_t base_instance;
       uint32_t noperspective_varyings;
+#if PAN_ARCH >= 10
+      uint32_t _pad_xfb;
+      aligned_u64 xfb_params;
+#endif
    } vs;
 
    struct {
@@ -440,6 +466,10 @@ struct panvk_shader_variant {
 enum panvk_vs_variant {
    /* Hardware vertex shader, when next stage is fragment */
    PANVK_VS_VARIANT_HW,
+#if PAN_ARCH >= 10
+   /* Compute shader variant for VK_EXT_transform_feedback capture */
+   PANVK_VS_VARIANT_XFB,
+#endif
 
    PANVK_VS_VARIANTS,
 };
@@ -448,6 +478,13 @@ struct panvk_shader {
    struct vk_shader vk;
 
    struct panvk_shader_desc_info desc_info;
+
+#if PAN_ARCH >= 10
+   struct {
+      uint8_t buffers_written;
+      uint16_t strides[PANVK_MAX_XFB_BUFFERS];
+   } xfb;
+#endif
 
    struct panvk_shader_variant variants[];
 };
@@ -463,6 +500,9 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 
 static const char *panvk_vs_shader_variant_name[] = {
    [PANVK_VS_VARIANT_HW] = NULL,
+#if PAN_ARCH >= 10
+   [PANVK_VS_VARIANT_XFB] = "xfb",
+#endif
 };
 
 static const char *
@@ -500,6 +540,19 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
 
    return &shader->variants[0];
 }
+
+#if PAN_ARCH >= 10
+static inline const struct panvk_shader_variant *
+panvk_shader_xfb_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_VERTEX)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_VS_VARIANT_XFB];
+   return var->bin_size ? var : NULL;
+}
+#endif
 
 static inline uint64_t
 panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)

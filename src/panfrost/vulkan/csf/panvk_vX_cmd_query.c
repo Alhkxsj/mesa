@@ -37,6 +37,7 @@ panvk_subqueue_for_query_type(VkQueryType type)
    case VK_QUERY_TYPE_OCCLUSION:
       return PANVK_SUBQUEUE_FRAGMENT;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return PANVK_SUBQUEUE_COMPUTE;
    default:
       UNREACHABLE("Unsupported query type");
@@ -137,7 +138,8 @@ panvk_cmd_reset_queries(struct panvk_cmd_buffer *cmd,
    reset_queries_batch(b, addr, zero_regs, query_count);
 
    cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, first_query));
-   reset_queries_batch(b, addr, zero_regs, query_count);
+   reset_queries_batch(b, addr, zero_regs,
+                       query_count * pool->reports_per_query);
 
    /* reset_queries_batch() only does the stores, we need to flush those explicitly
     * here. */
@@ -728,6 +730,101 @@ panvk_cmd_end_prims_generated_query(
                  cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
 }
 
+static void
+panvk_copy_xfb_query_results(struct panvk_cmd_buffer *cmd,
+                             struct panvk_query_pool *pool,
+                             uint32_t first_query, uint32_t query_count,
+                             uint64_t dst_buffer_addr, VkDeviceSize stride,
+                             VkQueryResultFlags flags)
+{
+   struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+
+   if (flags & VK_QUERY_RESULT_WAIT_BIT)
+      cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
+
+   struct cs_index dst_addr = cs_scratch_reg64(b, 0);
+   struct cs_index res_addr = cs_scratch_reg64(b, 2);
+   struct cs_index avail_addr = cs_scratch_reg64(b, 4);
+   struct cs_index val0 = cs_scratch_reg64(b, 6);
+   struct cs_index val1 = cs_scratch_reg64(b, 8);
+   struct cs_index avail = cs_scratch_reg64(b, 10);
+   struct cs_index counter = cs_scratch_reg32(b, 12);
+
+   cs_move64_to(b, dst_addr, dst_buffer_addr);
+   cs_move64_to(b, res_addr, panvk_query_report_dev_addr(pool, first_query));
+   cs_move64_to(b, avail_addr, panvk_query_available_dev_addr(pool, first_query));
+   cs_move32_to(b, counter, query_count);
+
+   cs_while(b, MALI_CS_CONDITION_GREATER, counter) {
+      cs_load64_to(b, val0, res_addr, 0);
+      cs_load64_to(b, val1, res_addr, 8);
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         cs_load32_to(b, cs_extract32(b, avail, 0), avail_addr, 0);
+         cs_move32_to(b, cs_extract32(b, avail, 1), 0);
+      }
+      cs_flush_loads(b);
+
+      if (flags & VK_QUERY_RESULT_64_BIT) {
+         cs_store64(b, val0, dst_addr, 0);
+         cs_store64(b, val1, dst_addr, 8);
+         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+            cs_store64(b, avail, dst_addr, 16);
+      } else {
+         cs_store32(b, cs_extract32(b, val0, 0), dst_addr, 0);
+         cs_store32(b, cs_extract32(b, val1, 0), dst_addr, 4);
+         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+            cs_store32(b, cs_extract32(b, avail, 0), dst_addr, 8);
+      }
+      cs_flush_stores(b);
+
+      cs_add_imm32(b, counter, counter, -1);
+      cs_add_imm64(b, dst_addr, dst_addr, stride);
+      cs_add_imm64(b, res_addr, res_addr, pool->query_stride);
+      cs_add_imm64(b, avail_addr, avail_addr,
+                   sizeof(struct panvk_query_available_obj));
+   }
+}
+
+static void
+panvk_cmd_begin_xfb_query(struct panvk_cmd_buffer *cmd,
+                          struct panvk_query_pool *pool, uint32_t query,
+                          VkQueryControlFlags flags)
+{
+   uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
+   cmd->state.gfx.xfb_query.ptr = report_addr;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index report_addr_gpu = cs_scratch_reg64(b, 0);
+   struct cs_index clear_value = cs_scratch_reg64(b, 2);
+   cs_move64_to(b, report_addr_gpu, report_addr);
+   cs_move64_to(b, clear_value, 0);
+   cs_store64(b, clear_value, report_addr_gpu, 0);
+   cs_store64(b, clear_value, report_addr_gpu, 8);
+   cs_flush_stores(b);
+}
+
+static void
+panvk_cmd_end_xfb_query(struct panvk_cmd_buffer *cmd,
+                        struct panvk_query_pool *pool, uint32_t query)
+{
+   cmd->state.gfx.xfb_query.ptr = 0;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index query_syncobj = cs_scratch_reg64(b, 0);
+   struct cs_index val = cs_scratch_reg32(b, 2);
+
+   cs_move32_to(b, val, 0);
+   cs_flush_caches(
+      b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+      MALI_CS_OTHER_FLUSH_MODE_NONE, val,
+      cs_defer(SB_IMM_MASK, SB_ID(DEFERRED_FLUSH)));
+
+   cs_move32_to(b, val, 1);
+   cs_move64_to(b, query_syncobj, panvk_query_available_dev_addr(pool, query));
+   cs_sync32_set(b, true, panvk_cs_signal_scope(cmd), val, query_syncobj,
+                 cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                   VkQueryPool queryPool, uint32_t firstQuery,
@@ -741,7 +838,8 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
       panvk_cmd_reset_queries(cmd, pool, firstQuery, queryCount);
       break;
    }
@@ -763,7 +861,6 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   /* TODO: transform feedback */
    assert(index == 0);
 
    switch (pool->vk.query_type) {
@@ -773,6 +870,10 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
       panvk_cmd_begin_prims_generated_query(cmd, pool, query, flags);
+      break;
+   }
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      panvk_cmd_begin_xfb_query(cmd, pool, query, flags);
       break;
    }
    default:
@@ -788,7 +889,6 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   /* TODO: transform feedback */
    assert(index == 0);
 
    switch (pool->vk.query_type) {
@@ -798,6 +898,10 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
       panvk_cmd_end_prims_generated_query(cmd, pool, query);
+      break;
+   }
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      panvk_cmd_end_xfb_query(cmd, pool, query);
       break;
    }
    default:
@@ -833,6 +937,11 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
       panvk_copy_query_results(cmd, pool, firstQuery, queryCount,
                                dst_buffer_addr, stride, flags);
+      break;
+   }
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      panvk_copy_xfb_query_results(cmd, pool, firstQuery, queryCount,
+                                   dst_buffer_addr, stride, flags);
       break;
    }
 #if PAN_ARCH >= 10

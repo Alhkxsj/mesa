@@ -236,6 +236,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_astc_decode_mode = PAN_ARCH >= 7,
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
+      .EXT_transform_feedback = PAN_ARCH >= 10,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
@@ -633,7 +634,11 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
-      .transformFeedbackPreservesProvokingVertex = false,
+      .transformFeedbackPreservesProvokingVertex = PAN_ARCH >= 10,
+
+      /* VK_EXT_transform_feedback */
+      .transformFeedback = PAN_ARCH >= 10,
+      .geometryStreams = false,
 
       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
        * make it work, which forces us to apply the same swizzle on the border
@@ -1327,7 +1332,19 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = false,
-      .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+      .transformFeedbackPreservesTriangleFanProvokingVertex = PAN_ARCH >= 10,
+
+      /* VK_EXT_transform_feedback */
+      .maxTransformFeedbackStreams = PAN_ARCH >= 10 ? 1 : 0,
+      .maxTransformFeedbackBuffers = PAN_ARCH >= 10 ? PANVK_MAX_XFB_BUFFERS : 0,
+      .maxTransformFeedbackBufferSize = PAN_ARCH >= 10 ? UINT32_MAX : 0,
+      .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 10 ? 2048 : 0,
+      .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 10 ? 2048 : 0,
+      .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 10 ? 2048 : 0,
+      .transformFeedbackQueries = PAN_ARCH >= 10,
+      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackDraw = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageCoherentReadAccelerated = PAN_ARCH >= 9,
