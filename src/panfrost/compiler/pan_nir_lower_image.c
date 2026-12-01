@@ -236,15 +236,14 @@ lower_image_texel_addr(nir_builder *b, nir_intrinsic_instr *intr,
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    bool image_array = nir_intrinsic_image_array(intr);
 
-   assert(dim != GLSL_SAMPLER_DIM_MS);
-
    nir_def *handle = intr->src[0].ssa;
    nir_def *coords = intr->src[1].ssa;
+   nir_def *msaa_idx = (dim == GLSL_SAMPLER_DIM_MS) ? intr->src[2].ssa : NULL;
    nir_alu_type src_type = 32; /* auto32 */
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *packed = pack_image_coords(b, coords, NULL, dim, image_array,
+   nir_def *packed = pack_image_coords(b, coords, msaa_idx, dim, image_array,
                                        arch);
    nir_def *tex = nir_lea_tex_pan(b, packed, handle, .src_type = src_type);
    nir_def *addr = nir_pack_64_2x32(b, nir_trim_vector(b, tex, 2));

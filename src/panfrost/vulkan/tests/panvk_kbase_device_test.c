@@ -422,6 +422,7 @@ test_policy(void)
       .multiViewport = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
+      .shaderStorageImageMultisample = true,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderClipDistance = true,

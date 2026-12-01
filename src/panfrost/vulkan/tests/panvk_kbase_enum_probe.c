@@ -1586,8 +1586,9 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
          if (api >= VK_API_VERSION_1_4) {
             CHECK(features.alphaToOne && features.inheritedQueries &&
                   features.fillModeNonSolid && features.shaderCullDistance &&
-                  features.multiViewport);
-            optional -= 5;
+                  features.multiViewport &&
+                  features.shaderStorageImageMultisample);
+            optional -= 6;
          }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);

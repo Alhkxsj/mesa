@@ -1477,6 +1477,9 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       maxArraySize = 1;
 
+   const bool allow_storage_ms =
+      physical_device->vk.supported_features.shaderStorageImageMultisample;
+
    if (info->tiling == VK_IMAGE_TILING_OPTIMAL &&
        info->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
        (format_feature_flags &
@@ -1485,7 +1488,7 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
        (!(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
         (info->flags &
          VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
-       !(all_usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+       (allow_storage_ms || !(all_usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
       sampleCounts |=
          get_image_format_sample_counts(physical_device, info->format);
    }

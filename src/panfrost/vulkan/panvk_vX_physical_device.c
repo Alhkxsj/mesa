@@ -357,7 +357,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
-      .shaderStorageImageMultisample = false,
+      .shaderStorageImageMultisample = PAN_ARCH >= 10,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
@@ -1033,7 +1033,8 @@ panvk_per_arch(get_physical_device_properties)(
       .sampledImageIntegerSampleCounts = sample_counts,
       .sampledImageDepthSampleCounts = sample_counts,
       .sampledImageStencilSampleCounts = sample_counts,
-      .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .storageImageSampleCounts =
+         PAN_ARCH >= 10 ? sample_counts : VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics =
          PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,

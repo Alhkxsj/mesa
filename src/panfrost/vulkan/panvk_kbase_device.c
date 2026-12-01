@@ -479,6 +479,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->multiViewport = api14;
       features->shaderImageGatherExtended = api12;
       features->shaderStorageImageExtendedFormats = api12;
+      features->shaderStorageImageMultisample = api14;
       features->shaderStorageImageReadWithoutFormat = api12;
       features->shaderStorageImageWriteWithoutFormat = api12;
       features->shaderClipDistance = api12;
@@ -756,6 +757,7 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
       properties->polygonModePointSize = false;
       properties->maxCullDistances = 0;
       properties->maxViewports = 1;
+      properties->storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {
