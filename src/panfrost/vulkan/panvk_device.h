@@ -174,6 +174,11 @@ struct panvk_device {
    } poly;
 
    struct {
+      simple_mtx_t lock;
+      struct vk_shader *null_fs;
+   } depth_bounds;
+
+   struct {
       struct pandecode_context *decode_ctx;
    } debug;
 

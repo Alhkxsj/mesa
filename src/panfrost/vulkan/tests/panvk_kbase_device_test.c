@@ -419,6 +419,7 @@ test_policy(void)
       .occlusionQueryPrecise = true,
       .inheritedQueries = true,
       .fillModeNonSolid = true,
+      .depthBounds = true,
       .multiViewport = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,

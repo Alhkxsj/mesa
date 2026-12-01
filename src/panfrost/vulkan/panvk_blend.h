@@ -21,6 +21,7 @@
 #include "vk_graphics_state.h"
 
 struct panvk_cmd_buffer;
+struct panvk_shader_variant;
 
 #ifdef PAN_ARCH
 
@@ -31,6 +32,7 @@ struct panvk_blend_info {
 };
 
 VkResult panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct panvk_shader_variant *fs,
                                           struct mali_blend_packed *bds);
 
 #endif

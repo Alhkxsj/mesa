@@ -202,6 +202,9 @@ struct panvk_graphics_sysvals {
 
    struct {
       aligned_u64 blend_descs[MAX_RTS];
+#if PAN_ARCH >= 10
+      float depth_bounds[2];
+#endif
    } fs;
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
@@ -491,6 +494,17 @@ enum panvk_vs_variant {
    PANVK_VS_VARIANTS,
 };
 
+enum panvk_fs_variant {
+   /* Hardware fragment shader */
+   PANVK_FS_VARIANT_HW,
+#if PAN_ARCH >= 10
+   /* Fragment shader variant with depth bounds test via tilebuffer depth load */
+   PANVK_FS_VARIANT_DEPTH_BOUNDS,
+#endif
+
+   PANVK_FS_VARIANTS,
+};
+
 struct panvk_shader {
    struct vk_shader vk;
 
@@ -515,6 +529,9 @@ panvk_shader_num_variants(mesa_shader_stage stage)
    if (stage == MESA_SHADER_VERTEX)
       return PANVK_VS_VARIANTS;
 
+   if (stage == MESA_SHADER_FRAGMENT)
+      return PANVK_FS_VARIANTS;
+
    return 1;
 }
 
@@ -523,6 +540,13 @@ static const char *panvk_vs_shader_variant_name[] = {
 #if PAN_ARCH >= 10
    [PANVK_VS_VARIANT_XFB] = "xfb",
    [PANVK_VS_VARIANT_POLY_POS] = "poly_pos",
+#endif
+};
+
+static const char *panvk_fs_shader_variant_name[] = {
+   [PANVK_FS_VARIANT_HW] = NULL,
+#if PAN_ARCH >= 10
+   [PANVK_FS_VARIANT_DEPTH_BOUNDS] = "depth_bounds",
 #endif
 };
 
@@ -536,6 +560,11 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
    if (shader->vk.stage == MESA_SHADER_VERTEX) {
       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
       return panvk_vs_shader_variant_name[i];
+   }
+
+   if (shader->vk.stage == MESA_SHADER_FRAGMENT) {
+      assert(i < ARRAY_SIZE(panvk_fs_shader_variant_name));
+      return panvk_fs_shader_variant_name[i];
    }
 
    assert(panvk_shader_num_variants(shader->vk.stage) == 1);
@@ -584,6 +613,20 @@ panvk_shader_poly_pos_variant(const struct panvk_shader *shader)
       &shader->variants[PANVK_VS_VARIANT_POLY_POS];
    return var->bin_size ? var : NULL;
 }
+
+static inline const struct panvk_shader_variant *
+panvk_shader_depth_bounds_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_FRAGMENT)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_FS_VARIANT_DEPTH_BOUNDS];
+   return var->bin_size ? var : NULL;
+}
+
+VkResult panvk_per_arch(create_depth_bounds_null_fs)(
+   struct panvk_device *dev, struct vk_shader **shader_out);
 #endif
 
 static inline uint64_t

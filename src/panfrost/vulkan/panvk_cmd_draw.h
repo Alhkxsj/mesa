@@ -321,16 +321,35 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
 }
 
 static inline bool
+panvk_depth_bounds_active(const struct panvk_cmd_graphics_state *state,
+                          const struct vk_dynamic_graphics_state *dyn_state)
+{
+#if PAN_ARCH >= 10
+   return !dyn_state->rs.rasterizer_discard_enable &&
+          dyn_state->ds.depth.bounds_test.enable &&
+          (state->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
+#else
+   return false;
+#endif
+}
+
+static inline bool
 fs_required(const struct panvk_cmd_graphics_state *state,
             const struct vk_dynamic_graphics_state *dyn_state)
 {
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(state->fs.shader);
+      panvk_shader_hw_variant(state->fs.shader);
    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
    const struct vk_color_blend_state *cb = &dyn_state->cb;
    const struct vk_rasterization_state *rs = &dyn_state->rs;
 
-   if (rs->rasterizer_discard_enable || !fs_info)
+   if (rs->rasterizer_discard_enable)
+      return false;
+
+   if (panvk_depth_bounds_active(state, dyn_state))
+      return true;
+
+   if (!fs_info)
       return false;
 
    /* If we generally have side effects */
@@ -387,7 +406,9 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
 
 #define fs_user_dirty(__cmdbuf)                                                \
    (gfx_state_dirty(cmdbuf, FS) ||                                             \
+    gfx_state_dirty(cmdbuf, RENDER_STATE) ||                                   \
     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
+    dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||                \
     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \

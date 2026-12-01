@@ -273,7 +273,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
 
    if (fs_info != NULL) {
-      panvk_per_arch(blend_emit_descs)(cmdbuf, bds);
+      panvk_per_arch(blend_emit_descs)(cmdbuf, fs, bds);
    } else {
       for (unsigned i = 0; i < bd_count; i++) {
          pan_pack(&bds[i], BLEND, cfg) {

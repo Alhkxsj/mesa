@@ -268,6 +268,7 @@ blend_needs_shader(const struct pan_blend_state *state, unsigned rt_idx,
 
 VkResult
 panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+                                 const struct panvk_shader_variant *fs,
                                  struct mali_blend_packed *bds)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
@@ -275,8 +276,6 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_color_blend_state *cb = &dyns->cb;
    const struct vk_color_attachment_location_state *cal = &dyns->cal;
-   const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
    const struct pan_shader_info *fs_info = &fs->info;
    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
