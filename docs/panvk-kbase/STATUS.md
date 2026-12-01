@@ -4,20 +4,22 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261201-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261201-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `8c09251239409b337ed02a5d58d668b31643f6a348f991547817f24b085a8e10`（20,624,608 bytes，对应本地提交 `148dba6`） |
-| 同期调试版（`-O0`） | `d805ec80c1ef1031b6e6aeb78f5b06c42f2e49e1a0da25789fd535935a483c1a`（127,533,984 bytes） |
+| 当前 Pin（`-O3` 性能版） | `ec4c1374b8b787b4d4a22da764735d3b897d70481767084810e9d2a6ecf34f14`（20,690,768 bytes，对应本地提交 `78fdeb6`） |
+| 同期调试版（`-O0`） | `1c2c36e387f276a594d3d7212cae14614bd01c45da63432c1cfcf231da9abd4e` |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`../mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → **`8c092512…`（现行，含 mailbox fence 修复）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → **`ec4c1374…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 相对上一版（`4f983d2f…`）的核心增量
+### 相对上一版（`8c092512…` / `-2`）的核心增量
 
-1. **原生启用 `inheritedQueries`**：CSF 二级命令缓冲遮挡查询原生硬件继承（`IDVS.OQ` + `dummy_oq` 重定向），`apiVersion=1.4` 开启，回退 ≤1.3 自动关闭。
-2. **原生修复 X11 DRI3 Swapchain 缓存一致性与 MAILBOX fence 竞争**：在 `wsi_common_x11.c` 呈现路径加入零拷贝 `DMA_BUF_IOCTL_SYNC`（消除陈旧帧/黑帧）；在 `MAILBOX` 替换旧帧时等待 `fences[replaced]` 后再归还 `acquire_queue`（消除未信号化 fence 复用竞争与 GPU CSG 队列无节制拥塞）。
-3. **修复 DVS 物理核缓冲越界**：`panvk_kbase_compute_queue.inc` 改为按 `util_last_bit64(shader_present)`（24 槽位 / 145 页）分配 `dvs_buf`，修复高编号核心（Core 19）触发 `TRANSLATION_FAULT` / `CS_BUS_FAULT`。
-4. **修复 Arch 12+ 顶点 IDVS 编译器缺陷**：`bifrost_nir.c` 修复控制流后的 `load_shader_output_pan` 漏遍历，及带内存写顶点着色器被误克隆 3 份的问题（公开 `vertex_stores` 探针从 80/176 升至 176/176）。
+1. **X11 `MAILBOX` 延迟 fence 等待（`de85a1c`）**：在 `wsi_common_x11.c` 中以 `x11_image::needs_fence_wait` 跟踪被替换帧，将 `WaitForFences` 从 `x11_queue_present` 移至 `x11_acquire_next_image`（及 `x11_swapchain_destroy` 兜底排空），恢复 2–3 帧 GPU 流水线深度，`MAILBOX` `pres`/`acq` p50 均降至 **1 µs**，同时维持零竞态与有界 CSG 队列深度。
+2. **消除图形帧冗余全量缓存刷洗（`de85a1c`）**：
+   - 在 `flush_sync_points()` 之前记录各子队列真实工作掩码 `cmdbuf->state.work_subqueues`，使图形帧中仅同步 `progress_seqno` 寄存器的空 `COMPUTE` 流跳过 `finish_cs` 及 `kbase_csf_encode` 的两次全量 L2+LSC `FLUSH_CACHES` 停顿。
+   - 单命令缓冲波次共享一次 `flush_id`；主图形命令缓冲在 `FRAGMENT` 活跃、非 suspended 且未启用 `vertexPipelineStoresAndAtomics` 时，跳过 `VERTEX_TILER` 在片元渲染期间重复执行的 `finish_cs` 无条件 `L2+LSC CLEAN`。
+   - **实测收益与门禁**：X11 `MAILBOX` 13 场景 `vkmark`（800×600）从 **`13,915` 提升至 `15,556`（+11.8%）**（`shading cel` +62%、`texture aniso=16` +40%）；全量严格一致性门禁通过（双队列时间戳 `64/64`、Cached BO Oracle `mismatches=0`、A–E 像素回读 `1,600/1,600` 0 LAG1、CTS `vmm-dev`/`event`/`timestamp`/`oq-*` 0 Fail、`device-leak`/`swapchain-leak` 0 泄漏、`-O0` 0 断言、VVL `0 errors / 0 warnings`、30s 原生 X11 DRI3 `905/905 matched`）。
+3. **opt-in `vertexPipelineStoresAndAtomics` 堆预分配（`78fdeb6`）**：当显式开启该 opt-in 特性时将 tiler heap 初始分块提升至 `32`（64 MiB，默认配置保持 `1` 块 / 零额外内存开销），大幅压低中途 `TILER_OOM` 引发的顶点批重试。
 
 ---
 
@@ -58,8 +60,8 @@
 
 ## 4. 已知缺口与诚实说明
 
-1. **`vertexPipelineStoresAndAtomics`（无原生性能完整解法，保持 opt-in）**：
-   - 虽然已修复 2 项编译器 IDVS 缺陷与 DVS 缓冲尺寸 bug，但真机执行序号探针证实 Mali-G925 硬件 `RUN_IDVS2` 仍会对部分顶点执行第二次；非幂等 WAR 顶点着色器在原始 4 例 CTS 上间歇失败（114 Pass / 18 Fail；同机 Manet 对照 0/80；Deferred IDVS 0/64）。
-   - 公开参考的 compute pre-raster 会引入额外派发与中间缓冲读写，不符合原生性能要求。本驱动与闭源 r49p1、上游 Mesa 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
-2. **Zink OpenGL/GLES 版本上限**：当前 Zink 在 PanVK 上暴露 GLES 2.0 / GL 2.1（可稳定运行 `glmark2-es2`），若未来需要更高版本 OpenGL，需要补齐 `shaderClipDistance`、`fillModeNonSolid`、`multiViewport` 等能力。
+1. **`vertexPipelineStoresAndAtomics`（已定位硬件根因并优化 opt-in，仍保持默认关闭）**：
+   - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
+   - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
+2. **Zink OpenGL/GLES 版本上限**：当前 Zink 在 PanVK 上暴露 GLES 2.0 / GL 2.1（可稳定运行 `glmark2-es2`），若未来需要提升至 GL 3.0 / GLES 3.0，首要门控扩展为 `VK_EXT_transform_feedback`；更高版本另需 `geometryShader`、`tessellationShader`、`fillModeNonSolid`、`shaderClipDistance`、`multiViewport`。
 3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
