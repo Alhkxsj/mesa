@@ -6,15 +6,32 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-6`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `1a419da10408281773bf09082f9f70d2856e457d7de54d5f843bd8c9b26c7e67`（20,967,552 bytes，对应提交 `0321fb2`） |
-| 同期调试版（`-O0`） | `13d582cb84653db195bfdd3e7d3f563988d338a1f18735e82dd764b76398f6d1`（128,548,776 bytes） |
+| 当前 Pin（`-O3` 性能版） | `9743cf1376dafde60121c8ad25accdcc34282513bf60f7c04a04699af465c738`（20,967,456 bytes，对应提交 `d8e5cea`） |
+| 同期调试版（`-O0`） | `b6f949b67ba914c03865df3e267709fb13c6d05b6049dec2d8c8d4fe5c06f3f5`（128,549,896 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → **`1a419da1…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → **`9743cf13…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`9d88fbf` + `0321fb2` / `20261202-5`）
+### 当前安装包（`d8e5cea` / `20261202-6`）
+
+本版相对上一版（`1a419da1…` / `20261202-5`）的核心增量：
+
+1. **硬件原生 `shaderResourceMinLod`（`d8e5cea`）**：
+   - 修复 `pan_nir_lower_tex.c` 中的两处 Valhall 纹理降级缺陷：
+     - 在 `build_lod_bias_clamp()` 中以无符号 8.8 定点（`build_ufixed_8_8`，钳位至 `[0.0, 16.0]`）编码 `min_lod`，避免负值 `min_lod` 写入 `VA_TEX_SR_LOD[31:16]` 时回绕为极大正 LOD；
+     - 在 `va_lower_tex()` 中先于 `srcs.bias || srcs.min_lod` 处理显式梯度 `srcs.ddx || srcs.ddy`（避免 `txd` + `min_lod` 丢弃显式导数），并在存在 `srcs.min_lod` 时对 `TEX_GRADIENT` 返回的 `grdesc0[15:0]` 有符号 8.8 LOD 执行 `imax(..., build_sfixed_8_8(min_lod))`，在保留硬件各向异性过滤的同时精确完成最小 LOD 下界钳位。
+   - 在 Valhall CSF（`PAN_ARCH >= 10`）与 kbase `api14` 面启用 `shaderResourceMinLod = true`（`< 1.4` 自动回退为 `false`）。
+   - **实测门禁（安装态默认 `-O3` & `-O0` Debug 双构建）**：
+     - `dEQP-VK.glsl.texture_functions.textureclamp.*`：**32 / 32 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.glsl.texture_functions.textureoffsetclamp.*`：**115 / 115 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.glsl.texture_functions.texturegradclamp.*`：**33 / 33 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.glsl.texture_functions.texturegradoffsetclamp.*`：**120 / 120 supported Pass（0 Fail，0 Warnings）**；
+     - 合计新增 **300 / 300 supported Pass（0 Fail，0 Warnings）**；VVL（`textureclamp` / `texturegradclamp` 2D & Cube）**0 Validation Errors**；
+     - 回归：`texturegrad.*` **66/66**、`texture.*` **99/99**、`explicit_lod.2d.derivatives.*` **8/8**、`mipmap.2d.min_lod.*` **4/4**、`load_store_multisample.*` **156/156**、`shader_viewport_index.*` **33/33**、`clipping.*` **100/100**、双队列时间戳 **64/64（`failures=0/7`）**、`panvk_kbase_enum_probe --live` PASS、`pan-kmod-host` **87/87 OK**。
+
+### 上一版（`1a419da1…` / `20261202-5`）已合入的核心特性
 
 本版相对上一版（`d4b74ed5…` / `20261202-4`）的核心增量：
 
@@ -118,18 +135,18 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`0321fb2` / `20261202-5` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`d8e5cea` / `20261202-6` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 30 项分类**（较上版减少 1 项：`shaderStorageImageMultisample` 已转正）：
+- **核心 Feature 默认为 `false` 的 29 项分类**（较上版减少 1 项：`shaderResourceMinLod` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 24 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（8：`depthBounds`、`pipelineStatisticsQuery`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 23 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（7：`depthBounds`、`pipelineStatisticsQuery`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
