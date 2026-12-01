@@ -415,6 +415,7 @@ test_policy(void)
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
+      .shaderClipDistance = true,
       .bufferDeviceAddress = true,
       .timelineSemaphore = true,
       .synchronization2 = true,
@@ -610,11 +611,14 @@ test_policy(void)
       .lineWidthRange = {0.0f, 7.9921875f},
       .lineWidthGranularity = 1.0f / 128.0f,
       .pointSizeRange = {1.0f, 1024.0f},
-      .pointSizeGranularity = 1.0f / 16.0f};
+      .pointSizeGranularity = 1.0f / 16.0f,
+      .maxClipDistances = 8,
+      .maxCombinedClipAndCullDistances = 8};
    panvk_kbase_physical_device_properties(&props);
    assert(props.apiVersion == VK_API_VERSION_1_4 && props.timestampComputeAndGraphics);
    assert(props.timestampPeriod == 10.0f && !props.conformanceVersion.major);
    assert(props.maxTimelineSemaphoreValueDifference == UINT32_MAX);
+   assert(props.maxClipDistances == 8 && props.maxCombinedClipAndCullDistances == 8);
    assert(props.lineWidthRange[0] == (1.0f / 128.0f) &&
           props.lineWidthRange[1] == 7.9921875f &&
           props.lineWidthGranularity == (1.0f / 128.0f) &&

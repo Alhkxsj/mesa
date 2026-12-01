@@ -1389,6 +1389,77 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 
 static const struct vk_shader_ops panvk_shader_ops;
 
+#if PAN_ARCH >= 9
+static uint8_t
+varying_layout_clip_dist_mask(const struct pan_varying_layout *layout)
+{
+   if (!layout)
+      return 0;
+
+   uint8_t mask = 0;
+   const struct pan_varying_slot *slot0 =
+      pan_varying_layout_find_slot(layout, VARYING_SLOT_CLIP_DIST0);
+   if (slot0)
+      mask |= BITFIELD_MASK(MIN2(slot0->ncomps, 4));
+
+   const struct pan_varying_slot *slot1 =
+      pan_varying_layout_find_slot(layout, VARYING_SLOT_CLIP_DIST1);
+   if (slot1)
+      mask |= BITFIELD_MASK(MIN2(slot1->ncomps, 4)) << 4;
+
+   return mask;
+}
+
+static bool
+panvk_nir_lower_clip_fs(nir_shader *nir, uint8_t clip_dist_mask)
+{
+   if (!clip_dist_mask)
+      return false;
+
+   unsigned max_plane = util_last_bit(clip_dist_mask);
+   nir_variable *var =
+      nir_find_variable_with_location(nir, nir_var_shader_in,
+                                      VARYING_SLOT_CLIP_DIST0);
+   if (var) {
+      assert(var->data.compact);
+      if (glsl_get_length(var->type) < max_plane) {
+         var->type =
+            glsl_array_type(glsl_float_type(), max_plane, sizeof(float));
+      }
+   } else {
+      var = nir_variable_create(
+         nir, nir_var_shader_in,
+         glsl_array_type(glsl_float_type(), max_plane, sizeof(float)),
+         "gl_ClipDistance");
+      var->data.location = VARYING_SLOT_CLIP_DIST0;
+      var->data.compact = true;
+      var->data.interpolation = INTERP_MODE_SMOOTH;
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_deref_instr *var_deref = nir_build_deref_var(&b, var);
+   nir_def *cond = NULL;
+
+   u_foreach_bit(p, clip_dist_mask) {
+      nir_def *val =
+         nir_load_deref(&b, nir_build_deref_array_imm(&b, var_deref, p));
+      nir_def *lt0 = nir_flt_imm(&b, val, 0.0f);
+      cond = cond ? nir_ior(&b, cond, lt0) : lt0;
+   }
+
+   if (cond) {
+      nir_demote_if(&b, cond);
+      nir->info.fs.uses_discard = true;
+   }
+
+   nir->info.clip_distance_array_size =
+      MAX2(nir->info.clip_distance_array_size, max_plane);
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -1524,6 +1595,17 @@ panvk_compile_shader(struct panvk_device *dev,
                &variant->fs.tile_image_color_read,
                &variant->fs.tile_image_z_read,
                &variant->fs.tile_image_s_read);
+
+#if PAN_ARCH >= 9
+      {
+         uint8_t clip_dist_mask = varying_layout_clip_dist_mask(vs_varying_layout);
+         if (!vs_varying_layout && nir->info.clip_distance_array_size > 0)
+            clip_dist_mask =
+               BITFIELD_MASK(MIN2(nir->info.clip_distance_array_size, 8));
+         if (clip_dist_mask)
+            NIR_PASS(_, nir, panvk_nir_lower_clip_fs, clip_dist_mask);
+      }
+#endif
 
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor

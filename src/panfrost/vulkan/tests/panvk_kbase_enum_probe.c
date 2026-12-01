@@ -1574,8 +1574,9 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
                   features.shaderImageGatherExtended &&
                   features.shaderStorageImageExtendedFormats &&
                   features.shaderStorageImageReadWithoutFormat &&
-                  features.shaderStorageImageWriteWithoutFormat);
-            optional -= 23;
+                  features.shaderStorageImageWriteWithoutFormat &&
+                  features.shaderClipDistance);
+            optional -= 24;
          }
          if (api >= VK_API_VERSION_1_4) {
             CHECK(features.alphaToOne && features.inheritedQueries);

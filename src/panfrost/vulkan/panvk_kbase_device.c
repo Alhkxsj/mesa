@@ -472,6 +472,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderStorageImageExtendedFormats = api12;
       features->shaderStorageImageReadWithoutFormat = api12;
       features->shaderStorageImageWriteWithoutFormat = api12;
+      features->shaderClipDistance = api12;
       /* Vendor ICD on G925 also keeps vertexPipelineStoresAndAtomics=false;
        * CTS write_after_read.vert fails with it enabled. Keep opt-in only. */
       features->vertexPipelineStoresAndAtomics =
@@ -738,14 +739,17 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
    properties->maxTimelineSemaphoreValueDifference = UINT32_MAX;
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {
-      /* On apiVersion1.0/1.1 rollback surfaces, wideLines and largePoints are
-       * disabled; Vulkan requires [1.0, 1.0] ranges and 0.0 granularities. */
+      /* On apiVersion1.0/1.1 rollback surfaces, wideLines, largePoints and
+       * shaderClipDistance are disabled; Vulkan requires [1.0, 1.0] ranges,
+       * 0.0 granularities, and 0 clip distances. */
       properties->lineWidthRange[0] = 1.0f;
       properties->lineWidthRange[1] = 1.0f;
       properties->lineWidthGranularity = 0.0f;
       properties->pointSizeRange[0] = 1.0f;
       properties->pointSizeRange[1] = 1.0f;
       properties->pointSizeGranularity = 0.0f;
+      properties->maxClipDistances = 0;
+      properties->maxCombinedClipAndCullDistances = 0;
    } else if (properties->lineWidthRange[0] < (1.0f / 128.0f)) {
       properties->lineWidthRange[0] = (1.0f / 128.0f);
    }
