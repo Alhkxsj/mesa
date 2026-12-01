@@ -4,18 +4,18 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261201-1`（`arm64`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261201-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `adf672c6a5924252fe1a7af82d4345a9c5177639c05c6d100353354199bed85b`（20,624,712 bytes） |
-| 同期调试版（`-O0`） | `8dc168e792e634d4e4e6a1fbe772671c75b5a8ffaa8815828fb194d357c2400a`（127,534,064 bytes） |
+| 当前 Pin（`-O3` 性能版） | `8c09251239409b337ed02a5d58d668b31643f6a348f991547817f24b085a8e10`（20,624,608 bytes，对应本地提交 `148dba6`） |
+| 同期调试版（`-O0`） | `d805ec80c1ef1031b6e6aeb78f5b06c42f2e49e1a0da25789fd535935a483c1a`（127,533,984 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`../mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → **`adf672c6…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → **`8c092512…`（现行，含 mailbox fence 修复）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
 ### 相对上一版（`4f983d2f…`）的核心增量
 
 1. **原生启用 `inheritedQueries`**：CSF 二级命令缓冲遮挡查询原生硬件继承（`IDVS.OQ` + `dummy_oq` 重定向），`apiVersion=1.4` 开启，回退 ≤1.3 自动关闭。
-2. **原生修复 X11 DRI3 Swapchain 缓存一致性**：在 `wsi_common_x11.c` 呈现路径加入 `DMA_BUF_IOCTL_SYNC`（零拷贝），修复非 IO 一致性设备上 Termux:X11 换链/缩放时 CPU 读取陈旧帧或黑帧问题。
+2. **原生修复 X11 DRI3 Swapchain 缓存一致性与 MAILBOX fence 竞争**：在 `wsi_common_x11.c` 呈现路径加入零拷贝 `DMA_BUF_IOCTL_SYNC`（消除陈旧帧/黑帧）；在 `MAILBOX` 替换旧帧时等待 `fences[replaced]` 后再归还 `acquire_queue`（消除未信号化 fence 复用竞争与 GPU CSG 队列无节制拥塞）。
 3. **修复 DVS 物理核缓冲越界**：`panvk_kbase_compute_queue.inc` 改为按 `util_last_bit64(shader_present)`（24 槽位 / 145 页）分配 `dvs_buf`，修复高编号核心（Core 19）触发 `TRANSLATION_FAULT` / `CS_BUS_FAULT`。
 4. **修复 Arch 12+ 顶点 IDVS 编译器缺陷**：`bifrost_nir.c` 修复控制流后的 `load_shader_output_pan` 漏遍历，及带内存写顶点着色器被误克隆 3 份的问题（公开 `vertex_stores` 探针从 80/176 升至 176/176）。
 
