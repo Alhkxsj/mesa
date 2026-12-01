@@ -1822,29 +1822,6 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
       };
 
    xcb_void_cookie_t cookie;
-#ifdef __linux__
-   if (chain->base.wsi->wait_present_before_queue &&
-       image->base.dma_buf_fd >= 0) {
-      /* On non-IO-coherent kbase devices, the X server reads exported
-       * dma-heap swapchain buffers via CPU mmap when copying the pixmap
-       * to the window. Invalidate CPU cachelines after GPU completion so
-       * the X server never reads stale pixels from a previous frame or
-       * initial kernel page zeroing. */
-      struct dma_buf_sync sync = {
-         .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
-      };
-      int sync_ret;
-      do {
-         sync_ret = ioctl(image->base.dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync);
-      } while (sync_ret == -1 && errno == EINTR);
-      if (sync_ret == 0) {
-         sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-         do {
-            sync_ret = ioctl(image->base.dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync);
-         } while (sync_ret == -1 && errno == EINTR);
-      }
-   }
-#endif
 #ifdef HAVE_DRI3_EXPLICIT_SYNC
    if (chain->base.image_info.explicit_sync) {
       uint64_t acquire_point = image->base.explicit_sync[WSI_ES_ACQUIRE].timeline;
@@ -2646,6 +2623,32 @@ x11_manage_present_queue(void *state)
             break;
          }
       }
+
+#ifdef __linux__
+      /* Perform CPU cache invalidation on exported non-IO-coherent dma-heap
+       * swapchain buffers BEFORE acquiring thread_state_lock so the event
+       * thread is never blocked from handling PresentComplete/Idle events
+       * while the kernel invalidates cachelines. */
+      if (!chain->base.wsi->sw &&
+          chain->base.wsi->wait_present_before_queue &&
+          chain->images[image_index].base.dma_buf_fd >= 0) {
+         struct dma_buf_sync sync = {
+            .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+         };
+         int sync_ret;
+         do {
+            sync_ret = ioctl(chain->images[image_index].base.dma_buf_fd,
+                             DMA_BUF_IOCTL_SYNC, &sync);
+         } while (sync_ret == -1 && errno == EINTR);
+         if (sync_ret == 0) {
+            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            do {
+               sync_ret = ioctl(chain->images[image_index].base.dma_buf_fd,
+                                DMA_BUF_IOCTL_SYNC, &sync);
+            } while (sync_ret == -1 && errno == EINTR);
+         }
+      }
+#endif
 
       mtx_lock(&chain->thread_state_lock);
 
