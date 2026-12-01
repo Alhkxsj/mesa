@@ -6,15 +6,30 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `d4b74ed519592b1ec1a314c20054d696c5b13a2c0fbbb33a3ae8140ae9738712`（20,967,408 bytes，对应提交 `2da812d`） |
-| 同期调试版（`-O0`） | `164b38290bf7fd78f29e757f3e829d0c013a28f00e1e0ba91eabd6a6892a20ad`（128,548,288 bytes） |
+| 当前 Pin（`-O3` 性能版） | `1a419da10408281773bf09082f9f70d2856e457d7de54d5f843bd8c9b26c7e67`（20,967,552 bytes，对应提交 `0321fb2`） |
+| 同期调试版（`-O0`） | `13d582cb84653db195bfdd3e7d3f563988d338a1f18735e82dd764b76398f6d1`（128,548,776 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → **`d4b74ed5…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → **`1a419da1…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`2da812d` / `20261202-4`）
+### 当前安装包（`9d88fbf` + `0321fb2` / `20261202-5`）
+
+本版相对上一版（`d4b74ed5…` / `20261202-4`）的核心增量：
+
+1. **WSI X11 呈现线程去锁抖动修复（`9d88fbf`）**：
+   - 将非 IO 一致性 kbase 交换链的 `DMA_BUF_IOCTL_SYNC`（CPU 缓存失效）从持 `chain->thread_state_lock` 的 `x11_present_to_x11_dri3()` 移至 `x11_manage_present_queue()` 中 `WaitForFences()` 之后、加锁之前，避免缓存失效期间阻塞事件线程接收 `PresentCompleteNotify`/`PresentIdleNotify` 引发大小帧交替抖动；`present-draw-probe` **2,000 / 2,000 零失败**。
+2. **硬件原生 `shaderStorageImageMultisample`（`0321fb2`）**：
+   - 补齐 `pan_nir_lower_image.c` 中 `lower_image_texel_addr()` 对 `GLSL_SAMPLER_DIM_MS` 的 `msaa_idx` 传递，使 Valhall（`PAN_ARCH >= 10`）通过原生 `LEA_TEX` / `LD_TEX` 完整支持 MSAA 存储图像读写、`imageSize`/`imageSamples` 与原子操作；按 Vulkan 规范仅对支持颜色/深度模板附着的 2D `OPTIMAL` 格式开放多重采样 `STORAGE_BIT`（`R64_UINT`/`R64_SINT` 保持 `1_BIT`）；在 `api14` 面启用 `shaderStorageImageMultisample = true`、`storageImageSampleCounts = 1|2|4|8|16`（`< 1.4` 自动回退）。
+   - **实测门禁（安装态默认 `-O3` & `-O0` Debug 双构建）**：
+     - `dEQP-VK.image.load_store_multisample.*`：**156 / 156 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.texture.multisample.atomic.*`：**2 / 2 supported Pass（0 Fail）**；
+     - `dEQP-VK.api.info.image_format_properties.2d.optimal.*`：**223 / 223 Pass（0 Fail）**；
+     - `dEQP-VK.image.atomic_operations.*r64*`：**1,232 / 1,232 supported Pass（0 Fail）**；VVL `load_store_multisample` **0 Validation Errors**；
+     - 回归：`shader_viewport_index.*` **33/33**、`clipping.*` **100/100**、`rasterization.culling.*` **42/42**、双队列时间戳 **64/64（`failures=0/7`）**、`present-draw-probe` **2,000/2,000**、`pan-kmod-host` **87/87 OK**。
+
+### 上一版（`d4b74ed5…` / `20261202-4`）已合入的核心特性
 
 本版相对上一版（`33086689…` / `20261202-3`）的核心增量：
 
@@ -103,18 +118,18 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`2da812d` / `20261202-4` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`0321fb2` / `20261202-5` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 31 项分类**（较上版减少 2 项：`multiViewport` 和 `shaderOutputViewportIndex` 已转正）：
+- **核心 Feature 默认为 `false` 的 30 项分类**（较上版减少 1 项：`shaderStorageImageMultisample` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 25 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（9：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 24 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（8：`depthBounds`、`pipelineStatisticsQuery`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
