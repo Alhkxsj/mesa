@@ -6,15 +6,29 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-7`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-8`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `0350401195317cbcbbd7fb0c350bc978ced388aece5522679929dd125a2ba5bc`（21,035,280 bytes，对应提交 `3f55e1f`） |
-| 同期调试版（`-O0`） | `1010f0d9ae210ffd899a53ed908160886312cd33321c95a49701817a0398d9d`（128,612,832 bytes） |
+| 当前 Pin（`-O3` 性能版） | `85599ddf11f8863da6df7aae114ef665edae3bf72e49aba6a6a43ea4360bd160`（21,035,200 bytes，对应提交 `fcaa91a`） |
+| 同期调试版（`-O0`） | `168b29382001799ca22bc0ac5320aa88bf546f460323bfe86d9bb45638755f32`（128,681,880 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → **`03504011…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → **`85599ddf…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`3f55e1f` / `20261202-7`）
+### 当前安装包（`fcaa91a` / `20261202-8`）
+
+本版相对上一版（`03504011…` / `20261202-7`）的核心增量：
+
+1. **无附着可变多重采样率 `variableMultisampleRate`（`fcaa91a`）**：
+   - 在 `csf/panvk_vX_cmd_draw.c` 中新增 `flush_attachmentless_render_ctx()`：当无附着渲染通道中切换 `rasterizationSamples`（或主命令缓冲恢复无附着通道、或执行不同采样率的无附着次级命令缓冲）时，自动冲刷当前批次的 tiling 与 fragment job（保留跨批次开启中的遮挡查询并封装已结束的遮挡查询）、重置 tiler/FBD 与 tile layout `sample_count`/`tile_size_px`，由 `get_render_ctx()` 为新采样率重新生成 tiler 与 FBD。
+   - 在 Valhall CSF（`PAN_ARCH >= 10`）及 kbase `api14` 面启用 `variableMultisampleRate = true`（`< 1.4` 自动回退为 `false`）。
+   - **实测门禁（安装态默认 `-O3` & `-O0` Debug 双构建）**：
+     - `dEQP-VK.pipeline.monolithic.multisample.variable_rate.*`：**340 / 340 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.pipeline.fast_linked_library.multisample.variable_rate.*`：**340 / 340 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.pipeline.pipeline_library.multisample.variable_rate.*`：**340 / 340 supported Pass（0 Fail，0 Warnings）**；
+     - 合计新增 **1,020 / 1,020 supported Pass（0 Fail，0 Warnings）**；
+     - 回归：`depth.format.d32_sfloat.*depth_bounds*` **243/243**、`textureclamp.*` **32/32**、`load_store_multisample.*` **156/156**、`shader_viewport_index.*` **33/33**、双队列时间戳 **64/64（`failures=0/7`）**、`panvk_kbase_enum_probe --live` PASS、`pan-kmod-host` **87/87 OK**。
+
+### 上一版（`03504011…` / `20261202-7`）已合入的核心特性
 
 本版相对上一版（`9743cf13…` / `20261202-6`）的核心增量：
 
@@ -152,18 +166,18 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`3f55e1f` / `20261202-7` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`fcaa91a` / `20261202-8` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 28 项分类**（较上版减少 1 项：`depthBounds` 已转正）：
+- **核心 Feature 默认为 `false` 的 27 项分类**（较上版减少 1 项：`variableMultisampleRate` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 22 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（6：`pipelineStatisticsQuery`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 21 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，实测当前内核 kbase 1.30 拒绝 `SAME_VA` `mmap(MAP_FIXED_NOREPLACE)`，待查核 `FIXED_VA` 区）、稀疏绑定与驻留（10）、其余光栅/着色项（5：`pipelineStatisticsQuery`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
