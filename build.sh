@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+# PanVK kbase (Mali-G925 / CSF) one-click, extensible build, test & packaging script.
+#
+# Quick start:
+#   ./build.sh                     # Build performance (-O3) Vulkan ICD (default)
+#   ./build.sh --profile debug     # Build debug (-O0, assertions enabled) + tests
+#   ./build.sh --profile both      # Build both release (-O3) and debug (-O0)
+#   ./build.sh --test              # Build debug & run pan-kmod-host unit tests
+#   ./build.sh --deb [out_dir]     # Build release & package Debian .deb
+#   ./build.sh --help              # Show all extensible options
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+MESA_VERSION="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "26.2.0-devel")"
+
+# Defaults (override via CLI flags or environment variables)
+PROFILE="${PANVK_BUILD_PROFILE:-release}"
+BUILD_DIR_OVERRIDE="${PANVK_BUILD_DIR:-}"
+BUILD_ROOT="${PANVK_BUILD_ROOT:-}"
+PREFIX="${PANVK_PREFIX:-/usr/local}"
+PLATFORMS="${PANVK_PLATFORMS:-x11}"
+PANFROST_KMDS="${PANVK_KMDS:-kbase,panthor}"
+VULKAN_DRIVERS="${PANVK_VULKAN_DRIVERS:-panfrost}"
+GALLIUM_DRIVERS=""
+GALLIUM_EXPLICIT=0
+PLATFORMS_EXPLICIT=0
+KMDS_EXPLICIT=0
+VULKAN_EXPLICIT=0
+JOBS="${PANVK_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+RECONFIGURE=0
+CLEAN=0
+RUN_TESTS=0
+BUILD_ALL_TARGETS=0
+BUILD_DEB=0
+DEB_OUT_DIR=""
+DEB_REVISION="${PANVK_DEB_REVISION:-1}"
+CHECK_DEPS_ONLY=0
+EXTRA_MESON_ARGS=()
+
+# Detect multiarch libdir & Debian arch
+detect_multiarch() {
+    if command -v dpkg-architecture >/dev/null 2>&1; then
+        dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null && return 0
+    fi
+    local m
+    m="$(uname -m)"
+    case "$m" in
+        aarch64|arm64) echo "aarch64-linux-gnu" ;;
+        x86_64)        echo "x86_64-linux-gnu" ;;
+        *)             echo "${m}-linux-gnu" ;;
+    esac
+}
+
+detect_deb_arch() {
+    if command -v dpkg-architecture >/dev/null 2>&1; then
+        dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null && return 0
+    fi
+    local m
+    m="$(uname -m)"
+    case "$m" in
+        aarch64) echo "arm64" ;;
+        x86_64)  echo "amd64" ;;
+        *)       echo "$m" ;;
+    esac
+}
+
+MULTIARCH="$(detect_multiarch)"
+DEB_ARCH="$(detect_deb_arch)"
+LIBDIR="${PANVK_LIBDIR:-lib/${MULTIARCH}}"
+
+usage() {
+    cat <<'EOF'
+Usage: ./build.sh [OPTIONS]
+
+Profiles:
+  --profile release     Performance (-O3, b_ndebug=true) PanVK kbase ICD [default]
+  --profile debug       Debug (-O0, assertions + host unit tests)
+  --profile both        Build both release (-O3) and debug (-O0)
+  --profile full        Extensible full stack (PanVK + Gallium Panfrost/Zink + EGL/GLES2)
+
+Build & Output Options:
+  --build-dir DIR       Override build directory (single profile)
+  --build-root DIR      Base directory for profile subdirs (default: ../mesa-port-builds if present, else ./build)
+  --prefix DIR          Meson install prefix (default: /usr/local)
+  --jobs, -j N          Parallel Ninja jobs (default: nproc)
+  --all-targets         Build all configured Mesa targets instead of only libvulkan_panfrost.so
+  --reconfigure         Force meson setup --reconfigure on an existing build directory
+  --clean               Remove the target build directory before configuring
+
+Extensibility Options (for future targets/platforms/drivers):
+  --platforms LIST      Comma-separated WSI platforms (default: x11; e.g. x11,wayland)
+  --kmds LIST           Comma-separated panfrost-kmds (default: kbase,panthor)
+  --vulkan LIST         Comma-separated vulkan-drivers (default: panfrost)
+  --gallium LIST        Comma-separated gallium-drivers (profile default: empty for release, panfrost for debug)
+  --meson-arg ARG       Append an extra Meson option (repeatable, e.g. --meson-arg -Dvalgrind=disabled)
+
+Verification & Packaging:
+  --test                Build debug profile and run pan-kmod-host unit tests in a clean environment
+  --deb [OUT_DIR]       Build release profile and create a local mesa-panvk-kbase Debian package
+  --check-deps          Verify build tools and libraries, then exit
+  -h, --help            Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --profile)
+            PROFILE="${2:?--profile requires an argument}"; shift 2 ;;
+        --profile=*)
+            PROFILE="${1#*=}"; shift ;;
+        --build-dir)
+            BUILD_DIR_OVERRIDE="${2:?--build-dir requires an argument}"; shift 2 ;;
+        --build-root)
+            BUILD_ROOT="${2:?--build-root requires an argument}"; shift 2 ;;
+        --prefix)
+            PREFIX="${2:?--prefix requires an argument}"; shift 2 ;;
+        --jobs|-j)
+            JOBS="${2:?--jobs requires an argument}"; shift 2 ;;
+        --platforms)
+            PLATFORMS="${2:?--platforms requires an argument}"; PLATFORMS_EXPLICIT=1; shift 2 ;;
+        --kmds)
+            PANFROST_KMDS="${2:?--kmds requires an argument}"; KMDS_EXPLICIT=1; shift 2 ;;
+        --vulkan)
+            VULKAN_DRIVERS="${2:?--vulkan requires an argument}"; VULKAN_EXPLICIT=1; shift 2 ;;
+        --gallium)
+            GALLIUM_DRIVERS="${2:?--gallium requires an argument}"; GALLIUM_EXPLICIT=1; shift 2 ;;
+        --meson-arg)
+            EXTRA_MESON_ARGS+=("${2:?--meson-arg requires an argument}"); shift 2 ;;
+        --reconfigure)
+            RECONFIGURE=1; shift ;;
+        --clean)
+            CLEAN=1; shift ;;
+        --all-targets)
+            BUILD_ALL_TARGETS=1; shift ;;
+        --test)
+            RUN_TESTS=1; shift ;;
+        --deb)
+            BUILD_DEB=1
+            if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                DEB_OUT_DIR="$2"; shift 2
+            else
+                shift
+            fi
+            ;;
+        --check-deps)
+            CHECK_DEPS_ONLY=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            echo "Error: unknown option '$1'" >&2
+            usage >&2
+            exit 2 ;;
+    esac
+done
+
+case "$PROFILE" in
+    release|debug|both|full) ;;
+    *)
+        echo "Error: invalid profile '$PROFILE' (expected: release, debug, both, full)" >&2
+        exit 2 ;;
+esac
+
+check_deps() {
+    local missing=()
+    local cmd
+    for cmd in meson ninja python3 pkg-config; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "$BUILD_DEB" -eq 1 ]; then
+        command -v dpkg-deb >/dev/null 2>&1 || missing+=("dpkg-deb")
+    fi
+
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "Error: missing required tool(s): ${missing[*]}" >&2
+        echo "Hint (Debian/Ubuntu): sudo apt-get install meson ninja-build python3 python3-mako python3-yaml pkg-config dpkg-dev" >&2
+        return 1
+    fi
+
+    if ! python3 -c "import mako, yaml" >/dev/null 2>&1; then
+        echo "Error: Python modules 'mako' and/or 'yaml' are missing." >&2
+        echo "Hint (Debian/Ubuntu): sudo apt-get install python3-mako python3-yaml" >&2
+        return 1
+    fi
+
+    local pkg_missing=()
+    local pkg
+    for pkg in libdrm zlib; do
+        pkg-config --exists "$pkg" 2>/dev/null || pkg_missing+=("$pkg")
+    done
+    if [[ ",$PLATFORMS," == *,x11,* ]]; then
+        for pkg in x11-xcb xcb-dri3 xcb-present xcb-sync xshmfence xcb-randr xcb-xfixes; do
+            pkg-config --exists "$pkg" 2>/dev/null || pkg_missing+=("$pkg")
+        done
+    fi
+    if [[ ",$PLATFORMS," == *,wayland,* ]]; then
+        for pkg in wayland-client wayland-protocols; do
+            pkg-config --exists "$pkg" 2>/dev/null || pkg_missing+=("$pkg")
+        done
+    fi
+
+    if [ "${#pkg_missing[@]}" -gt 0 ]; then
+        echo "Error: missing pkg-config library(ies): ${pkg_missing[*]}" >&2
+        echo "Hint (Debian/Ubuntu): sudo apt-get install libdrm-dev zlib1g-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxshmfence-dev libxcb-randr0-dev libxcb-xfixes0-dev" >&2
+        return 1
+    fi
+
+    echo "[deps] OK (meson $(meson --version), ninja $(ninja --version), arch=${MULTIARCH})"
+}
+
+resolve_build_dir() {
+    local prof="$1"
+    if [ -n "$BUILD_DIR_OVERRIDE" ] && [ "$PROFILE" != "both" ]; then
+        echo "$BUILD_DIR_OVERRIDE"
+        return 0
+    fi
+    if [ -n "$BUILD_ROOT" ]; then
+        echo "${BUILD_ROOT}/${prof}"
+        return 0
+    fi
+    # Reuse existing sibling workspace build dirs when present for full compatibility
+    local sibling_builds
+    sibling_builds="$(dirname -- "$SCRIPT_DIR")/mesa-port-builds"
+    if [ -d "$sibling_builds" ]; then
+        case "$prof" in
+            release) echo "$sibling_builds/drivers-kbase-opt" ;;
+            debug)   echo "$sibling_builds/drivers-kbase" ;;
+            full)    echo "$sibling_builds/drivers-kbase-full" ;;
+        esac
+    else
+        echo "$SCRIPT_DIR/build/${prof}"
+    fi
+}
+
+build_profile() {
+    local prof="$1"
+    local bdir
+    bdir="$(resolve_build_dir "$prof")"
+
+    local gallium="$GALLIUM_DRIVERS"
+    local meson_args=(
+        "-Dprefix=${PREFIX}"
+        "-Dlibdir=${LIBDIR}"
+        "-Dplatforms=${PLATFORMS}"
+        "-Dvulkan-drivers=${VULKAN_DRIVERS}"
+        "-Dpanfrost-kmds=${PANFROST_KMDS}"
+        "-Dllvm=enabled"
+        "-Dpanfrost-disassemble=true"
+    )
+
+    case "$prof" in
+        release)
+            [ "$GALLIUM_EXPLICIT" -eq 0 ] && gallium=""
+            meson_args+=(
+                "-Dbuildtype=debugoptimized"
+                "-Ddebug=false"
+                "-Doptimization=3"
+                "-Db_ndebug=true"
+                "-Dgallium-drivers=${gallium}"
+                "-Dopengl=false"
+                "-Dgles1=disabled"
+                "-Dgles2=disabled"
+                "-Degl=disabled"
+                "-Dglx=disabled"
+                "-Dbuild-tests=true"
+            )
+            ;;
+        debug)
+            [ "$GALLIUM_EXPLICIT" -eq 0 ] && gallium="panfrost"
+            meson_args+=(
+                "-Dbuildtype=debug"
+                "-Ddebug=true"
+                "-Doptimization=0"
+                "-Db_ndebug=if-release"
+                "-Dgallium-drivers=${gallium}"
+                "-Dopengl=true"
+                "-Degl=disabled"
+                "-Dglx=disabled"
+                "-Dvalgrind=disabled"
+                "-Dbuild-tests=true"
+            )
+            ;;
+        full)
+            [ "$GALLIUM_EXPLICIT" -eq 0 ] && gallium="panfrost,zink"
+            meson_args+=(
+                "-Dbuildtype=debugoptimized"
+                "-Ddebug=false"
+                "-Doptimization=3"
+                "-Db_ndebug=true"
+                "-Dgallium-drivers=${gallium}"
+                "-Dopengl=true"
+                "-Dgles1=disabled"
+                "-Dgles2=enabled"
+                "-Degl=enabled"
+                "-Dglx=disabled"
+                "-Dbuild-tests=false"
+            )
+            ;;
+    esac
+
+    if [ "${#EXTRA_MESON_ARGS[@]}" -gt 0 ]; then
+        meson_args+=("${EXTRA_MESON_ARGS[@]}")
+    fi
+
+    if [ "$CLEAN" -eq 1 ] && [ -d "$bdir" ]; then
+        echo "[clean] Removing $bdir"
+        rm -rf -- "$bdir"
+    fi
+
+    local need_reconf="$RECONFIGURE"
+    if [ "$PLATFORMS_EXPLICIT" -eq 1 ] || [ "$KMDS_EXPLICIT" -eq 1 ] || \
+       [ "$VULKAN_EXPLICIT" -eq 1 ] || [ "$GALLIUM_EXPLICIT" -eq 1 ] || \
+       [ "${#EXTRA_MESON_ARGS[@]}" -gt 0 ]; then
+        need_reconf=1
+    fi
+
+    if [ ! -f "$bdir/build.ninja" ]; then
+        echo "[setup] Configuring profile=${prof} in ${bdir}"
+        meson setup "$bdir" "$SCRIPT_DIR" "${meson_args[@]}"
+    elif [ "$need_reconf" -eq 1 ]; then
+        echo "[reconfigure] Updating profile=${prof} in ${bdir}"
+        meson setup --reconfigure "$bdir" "$SCRIPT_DIR" "${meson_args[@]}"
+    else
+        echo "[build] Reusing existing Meson config in ${bdir}"
+    fi
+
+    if [ "$BUILD_ALL_TARGETS" -eq 1 ] || [ "$prof" = "full" ]; then
+        echo "[ninja] Building all targets (jobs=${JOBS}) in ${bdir}"
+        ninja -C "$bdir" -j "$JOBS"
+    else
+        echo "[ninja] Building libvulkan_panfrost.so (jobs=${JOBS}) in ${bdir}"
+        ninja -C "$bdir" -j "$JOBS" src/panfrost/vulkan/libvulkan_panfrost.so
+    fi
+
+    local so_path="$bdir/src/panfrost/vulkan/libvulkan_panfrost.so"
+    if [ -f "$so_path" ]; then
+        local sha sz
+        sha="$(sha256sum "$so_path" | awk '{print $1}')"
+        sz="$(stat -c%s "$so_path")"
+        echo "[done] profile=${prof} so=${so_path} bytes=${sz} sha256=${sha}"
+    fi
+}
+
+run_host_tests() {
+    local bdir
+    bdir="$(resolve_build_dir debug)"
+    if [ ! -f "$bdir/build.ninja" ]; then
+        build_profile debug
+    fi
+    echo "[test] Running pan-kmod-host unit tests in clean environment (${bdir})"
+    env -u PANVK_KBASE_DEVICE \
+        -u PAN_KMOD_RESTRICT_TO_BACKENDS \
+        -u PANVK_KBASE_WSI_NATIVE \
+        -u PANVK_KBASE_WSI_SW \
+        -u PANVK_KBASE_DRI3 \
+        -u PANVK_KBASE_DRI3_IDLE_FENCE \
+        -u PANVK_KBASE_EXPERIMENT \
+        -u PANVK_KBASE_USER_CACHE_SYNC \
+        -u PANVK_KBASE_WSI_KCPU_FENCES \
+        -u PANVK_KBASE_TS_QUERY_REJECT \
+        -u WSI_X11_TERMUX \
+        meson test -C "$bdir" --suite pan-kmod-host --print-errorlogs
+}
+
+package_deb() {
+    local bdir so_path out_dir
+    bdir="$(resolve_build_dir release)"
+    so_path="$bdir/src/panfrost/vulkan/libvulkan_panfrost.so"
+    if [ ! -f "$so_path" ]; then
+        echo "Error: release binary not found at $so_path" >&2
+        exit 1
+    fi
+
+    out_dir="${DEB_OUT_DIR:-$SCRIPT_DIR/build/packages}"
+    mkdir -p "$out_dir"
+
+    local base_ver date_tag pkg_ver sha stage deb_path icd_arch
+    base_ver="${MESA_VERSION%%-*}"
+    date_tag="$(date +%Y%m%d)"
+    pkg_ver="${base_ver}~devel+kbase${date_tag}-${DEB_REVISION}"
+    sha="$(sha256sum "$so_path" | awk '{print $1}')"
+    icd_arch="$(uname -m)"
+    deb_path="${out_dir}/mesa-panvk-kbase_${pkg_ver}_${DEB_ARCH}.deb"
+
+    stage="$(mktemp -d)"
+    trap 'rm -rf -- "${stage:-}"; trap - RETURN' RETURN
+
+    mkdir -p \
+        "$stage/DEBIAN" \
+        "$stage/usr/lib/${MULTIARCH}" \
+        "$stage/usr/share/vulkan/icd.d" \
+        "$stage/etc/profile.d" \
+        "$stage/usr/share/doc/mesa-panvk-kbase"
+
+    install -m 0755 "$so_path" "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so"
+
+    cat > "$stage/usr/share/vulkan/icd.d/panfrost_kbase_icd.${icd_arch}.json" <<EOF
+{
+    "ICD": {
+        "api_version": "1.4.352",
+        "library_arch": "64",
+        "library_path": "/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so"
+    },
+    "file_format_version": "1.0.1"
+}
+EOF
+
+    cat > "$stage/etc/profile.d/panvk-kbase.sh" <<'EOF'
+# Default runtime configuration for Mali-G925 PanVK kbase Vulkan 1.4 driver
+if [ -e /dev/mali0 ]; then
+    export PANVK_KBASE_DEVICE="${PANVK_KBASE_DEVICE:-/dev/mali0}"
+    export PAN_KMOD_RESTRICT_TO_BACKENDS="${PAN_KMOD_RESTRICT_TO_BACKENDS:-kbase}"
+    export PANVK_KBASE_WSI_NATIVE="${PANVK_KBASE_WSI_NATIVE:-1}"
+    export PANVK_KBASE_DRI3="${PANVK_KBASE_DRI3:-raw}"
+fi
+EOF
+    chmod 0644 "$stage/etc/profile.d/panvk-kbase.sh"
+
+    if [ -f "$SCRIPT_DIR/docs/panvk-kbase/README.md" ]; then
+        install -m 0644 "$SCRIPT_DIR/docs/panvk-kbase/README.md" \
+            "$stage/usr/share/doc/mesa-panvk-kbase/README.md"
+    fi
+
+    local installed_kb deb_maintainer
+    installed_kb="$(du -sk "$stage/usr" "$stage/etc" | awk '{s+=$1} END {print s}')"
+    if [ -n "${PANVK_DEB_MAINTAINER:-}" ]; then
+        deb_maintainer="$PANVK_DEB_MAINTAINER"
+    else
+        local git_name git_email
+        git_name="$(git -C "$SCRIPT_DIR" config user.name 2>/dev/null || echo "Alhkxsj")"
+        git_email="$(git -C "$SCRIPT_DIR" config user.email 2>/dev/null || echo "Alhkxsj@users.noreply.github.com")"
+        deb_maintainer="${git_name} <${git_email}>"
+    fi
+
+    cat > "$stage/DEBIAN/control" <<EOF
+Package: mesa-panvk-kbase
+Version: ${pkg_ver}
+Architecture: ${DEB_ARCH}
+Maintainer: ${deb_maintainer}
+Homepage: https://github.com/Alhkxsj/mesa
+Installed-Size: ${installed_kb}
+Provides: vulkan-icd
+Conflicts: mesa-vulkan-drivers
+Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, zlib1g (>= 1:1.1.4), libvulkan1
+Section: libs
+Priority: optional
+Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali-G925 kbase CSF
+ Locally built and verified performance (-O3) Mesa PanVK Vulkan 1.4
+ driver for Arm Mali kbase CSF (/dev/mali0) in Linux chroot.
+ SHA256: ${sha}.
+EOF
+
+    cat > "$stage/DEBIAN/conffiles" <<'EOF'
+/etc/profile.d/panvk-kbase.sh
+EOF
+
+    cat > "$stage/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    ldconfig
+fi
+EOF
+    chmod 0755 "$stage/DEBIAN/postinst"
+
+    (cd "$stage" && find usr etc -type f -print0 | xargs -0 md5sum > DEBIAN/md5sums)
+    dpkg-deb --root-owner-group --build "$stage" "$deb_path" >/dev/null
+
+    echo "[deb] Built ${deb_path}"
+    echo "[deb] SHA256: $(sha256sum "$deb_path" | awk '{print $1}')"
+    echo "[deb] Install & pin:"
+    echo "      sudo dpkg -i '${deb_path}' && sudo apt-mark hold mesa-panvk-kbase"
+}
+
+main() {
+    check_deps
+    if [ "$CHECK_DEPS_ONLY" -eq 1 ]; then
+        exit 0
+    fi
+
+    if [ "$PROFILE" = "both" ]; then
+        build_profile release
+        build_profile debug
+    else
+        build_profile "$PROFILE"
+    fi
+
+    if [ "$RUN_TESTS" -eq 1 ]; then
+        run_host_tests
+    fi
+
+    if [ "$BUILD_DEB" -eq 1 ]; then
+        if [ "$PROFILE" != "release" ] && [ "$PROFILE" != "both" ]; then
+            build_profile release
+        fi
+        package_deb
+    fi
+}
+
+main
