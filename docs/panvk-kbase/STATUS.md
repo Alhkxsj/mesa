@@ -4,15 +4,29 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `a57e466d3aa3f5383d1f66aa1503d7b06dde0533b1266abe9c5f83d0c44099fd`（20,831,272 bytes，对应本地提交 `19628da`） |
-| 同期调试版（`-O0`） | `efcc0a2999498c4fdd4fa62a21b86085c6972ba2e33c1c86318f785a2c21e19e`（128,186,296 bytes） |
+| 当前 Pin（`-O3` 性能版） | `b18bf026650f711e70ecf72d389b85e4ab1319ec68a5a3a9bdb36e2f31c48b20`（20,966,088 bytes，对应本地提交 `8db13f5`） |
+| 同期调试版（`-O0`） | `b81ee719631290f79a79db2cf5cc58b90a78e82eeef9ca9ad7e142e3b3039958`（128,439,312 bytes） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`../mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → **`a57e466d…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → **`b18bf026…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 相对上一版（`ec4c1374…` / `20261201-4`）的核心增量
+### 相对上一版（`a57e466d…` / `20261202-1`）的核心增量
+
+1. **GPU 原生 `fillModeNonSolid` + `extendedDynamicState3PolygonMode` + `polygonModePointSize`（`8db13f5`）**：
+   - 在 CSF（`PAN_ARCH >= 10`）上实现完整的非实心多边形（`VK_POLYGON_MODE_LINE` / `VK_POLYGON_MODE_POINT`）GPU 管线，对常规 `VK_POLYGON_MODE_FILL` 零编译/零运行开销：
+     - 仅在静态非 FILL、动态 `VK_DYNAMIC_STATE_POLYGON_MODE_EXT` 或 GPL 管线编译轻量级位置计算着色器变体 `PANVK_VS_VARIANT_POLY_POS`（复用于前/背面剔除）；
+     - 内置 GPU 计算着色器 `panvk_poly_tri_extract`（支持 direct/indexed `uint8`/`uint16`/`uint32`/indirect/indirect-count、primitive restart、`TRIANGLES`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`）与 `panvk_poly_cull_emit`（按 Vulkan §27.7.1 齐次有符号面积行列式精确执行 `FRONT`/`BACK` 面剔除与负高视口翻转），再交由硬件 IDVS 以 `LINES`/`POINTS` 渲染（同步修正 `build_dcd_flags`/`prepare_dcd`，避免硬件 DCD 在线/点光栅化时误剔除正面图元）。
+   - 默认在 `api14` 面启用 `fillModeNonSolid = true`、`extendedDynamicState3PolygonMode = true` 与 `polygonModePointSize = true`。
+   - **实测门禁（`-O0` Debug & `-O3` Release 双构建）**：
+     - `dEQP-VK.rasterization.culling.*` **42/42 Pass（0 Fail）**（含全部 24 例 `front_*`/`back_*` `*_line`/`*_point` 面剔除用例）；
+     - `dEQP-VK.rasterization.polygon_as_large_points.*` **2/2 Pass**、`default_size.polygon_as_points.*` **2/2 Pass**、`line_continuity.polygon-mode-lines` **1/1 Pass**；
+     - `dEQP-VK.pipeline.*.extended_dynamic_state.*.polygon_mode_*` **48/48 Pass**、`dEQP-VK.rasterization.primitives.*` **47/47 Pass**、`flatshading.*` **15/15 Pass**、`provoking_vertex.*` **25/25 Pass**；
+     - 回归：`clipping.*` **71/71 Pass**、`transform_feedback.simple.*` **273/273 Pass**、双队列时间戳 **64/64 Pass（`failures=0/7`）**、`pan-kmod-host` **87/87 OK**。
+   - **Zink 基础要求 100% 满足**：彻底消除最后一条 `doesn't support base Zink requirements` 启动告警；OpenGL 3.3 Core 实测 `glPolygonMode(GL_LINE / GL_POINT)` + `GL_CULL_FACE` + `gl_PointSize` 像素读回精确通过（`fill=2888`、`line=230`、`cull_line=0`、`point=75`）。
+
+### 上一版（`a57e466d…` / `20261202-1`）已合入的核心特性
 
 1. **核心特性 `shaderClipDistance`（`71ff54d`）**：
    - 在 `panvk_vX_shader.c` 中实现 `varying_layout_clip_dist_mask` 与 `panvk_nir_lower_clip_fs`（在 `nir_assign_io_var_locations` / `panvk_lower_nir_io` 之前通过 compact `gl_ClipDistance` 输入与 `nir_demote_if` 完成每像素裁剪距离测试），在 `PAN_ARCH >= 9` 默认开启 `shaderClipDistance = true`、`maxClipDistances = 8`、`maxCombinedClipAndCullDistances = 8`（`api12+` 暴露，`< 1.2` 自动清零）。
@@ -48,7 +62,7 @@
 | 原生 X11 DRI3 缩放 + `oldSwapchain` | `DRI3=raw` **20/20**，`DRI3=std` **20/20** | Termux:X11 `DISPLAY=:1`，5 档动态缩放，GPU/窗口/根窗口像素一致 |
 | **600 秒原生 X11 DRI3 长测** | **17,965 帧 GPU 读回 / 18,074 窗口采样全匹配** | `unmatched=0`，`draw_missing=0`，零黑帧 |
 | `vkmark` 800×600（Termux:X11 & Headless） | XCB mailbox 7 场景 **18,355**（`cube` 26,527 / `clear` 26,741）、default 13 场景 **17,717**、immediate 7 场景 **1,633**；Headless 7 场景 **17,527** | 安装态默认 ICD 单场景 `cube` 28,660 FPS |
-| Mesa Zink（OpenGL 3.3 / GLES 3.1 on Vulkan） | 桌面 OpenGL **3.3（Core + Compat，GLSL 3.30）** & **OpenGL ES 3.1（GLSL ES 3.10）**；窗口化 `glmark2`（640×480）**Score 1,003**（`build` 1,332 FPS），`glmark2-es2` **Score 654**；GL 3.3 Core XFB 读回验证 **PASS** | 安装态默认 ICD 开箱即用，无环境变量覆盖；`shaderClipDistance` 告警已消除 |
+| Mesa Zink（OpenGL 3.3 / GLES 3.1 on Vulkan） | 桌面 OpenGL **3.3（Core + Compat，GLSL 3.30）** & **OpenGL ES 3.1（GLSL ES 3.10）**；窗口化 `glmark2`（640×480）**Score 1,003**（`build` 1,332 FPS），`glmark2-es2` **Score 654**；GL 3.3 Core XFB 与 `glPolygonMode(GL_LINE/GL_POINT)` 读回验证 **PASS** | 安装态默认 ICD 开箱即用，**零 Zink 基础要求缺失告警** |
 
 完整原始日志归档于 `../mesa-port-backups/release/current/logs/acceptance/`。
 
@@ -60,14 +74,14 @@
 - **Vulkan 1.1–1.4 直接提升扩展**：**84 / 86（97.7%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**79 / 81**（仅缺 `VK_EXT_shader_viewport_index_layer`［硬件具备，待接多视口索引］与 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 35 项分类**（较上版减少 1 项：`shaderClipDistance` 已转正）：
+- **核心 Feature 默认为 `false` 的 34 项分类**（较上版减少 1 项：`fillModeNonSolid` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 29 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`shaderOutputViewportIndex` / `multiViewport`（2）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（11：`fillModeNonSolid`、`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderCullDistance`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 28 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`shaderOutputViewportIndex` / `multiViewport`（2）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（10：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderCullDistance`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
@@ -76,5 +90,5 @@
 1. **`vertexPipelineStoresAndAtomics`（已定位硬件根因并优化 opt-in，仍保持默认关闭）**：
    - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
    - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
-2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，仅剩一条基础告警（`fillModeNonSolid` 线框/点多边形模式未开）；若未来需要继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项依次为 `fillModeNonSolid`、`shaderCullDistance`、`multiViewport`、`geometryShader`、`tessellationShader`（以及桌面 GL 4.0 所需的 `shaderFloat64`，Mali-G925 硅片无原生 FP64 需软件模拟）。
+2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，且**基础 Zink 要求 100% 满足（零告警）**；若未来需要继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项依次为 `shaderResourceMinLod`、`shaderCullDistance`、`multiViewport`、`geometryShader`、`tessellationShader`（以及桌面 GL 4.0 所需的 `shaderFloat64`，Mali-G925 硅片无原生 FP64 需软件模拟）。
 3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
