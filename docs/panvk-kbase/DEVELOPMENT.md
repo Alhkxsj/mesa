@@ -1,6 +1,8 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # 开发规范、测试与发布流程
 
-## 1. 核心工程铁律
+## 1. 开发约束
 
 1. **真实 Mali GPU 原生执行**：禁止用 CPU 模拟、软件回退、伪造成功返回值、削弱同步/缓存一致性或规避测试来冒充通过。CPU/mock 仅限隔离宿主单元测试。
 2. **闭源真机成功即按硬件原生能力处理**：对闭源 r49p1 在同机已跑通的特性，缺口归因于未复现私有协议或未接线，不随意归咎硬件缺失；尚未有原生性能方案前，特性保持默认关闭（opt-in）。
@@ -10,7 +12,7 @@
    - **E3**：Khronos Vulkan-CTS（`deqp-vk`）逐用例结果（`Fail=0`，NSUP 不可算 Pass；不宣称官方一致性认证，`conformanceVersion=0.0.0.0`）。
    - **E4**：涉及私有 kbase ioctl / 固件语义时，须附内核 UAPI 或厂商实测字段级对照。
    - **E5**：双构建（`-O0` 与 `-O3`）同步构建、版本回退校验与 SHA-256 绑定。
-4. **串行 GPU 测试与保护冻结件**：所有 GPU 测试严格串行执行并保留原始输出。严禁覆盖或删除首代冻结件（`../mesa-port-backups/release/frozen/libvulkan_panfrost.so`，SHA-256 `f111a22a…`），严禁使用 `ALLOW_SO_CHANGE=1` 绕过 Pin 核验。
+4. **串行 GPU 测试与保护冻结件**：所有 GPU 测试严格串行执行并保留原始输出。首代冻结件（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`，SHA-256 `f111a22a…`）只存在于开发机，不应覆盖或删除；重新构建后不要用 `ALLOW_SO_CHANGE=1` 绕过 Pin 核验。
 5. **版本控制纪律**：在未获明确指示前，不对源码仓库执行破坏性 git 操作（`git stash` / `git checkout` / `git push`）。
 
 ---
@@ -26,26 +28,30 @@
 
 > **为什么需要清洗环境？** `/etc/profile.d/panvk-kbase.sh` 会在登录 shell 中自动导出 `PANVK_KBASE_WSI_NATIVE=1` 等变量；而 `panvk_kbase_device` / `panvk_kbase_physical_device` 宿主单测验证默认无 WSI 扩展表。`./build.sh --test` 已内置 `env -u PANVK_KBASE_*`。
 
-### 2.2 全量真机验收
+### 2.2 真机验收（可选）
 
-发布候选替换 `../mesa-port-backups/release/current/` 后，可通过验收脚本做端到端复验：
+仓库不包含验收脚本。开发机上如果保留了 `mesa-port-backups`
+（`$WORKSPACE` 指放置它的目录），可以在替换发布候选后做端到端复验：
 
 ```bash
 # 仅核对哈希与资产完整性（不触碰 GPU）
-../mesa-port-backups/validation/run-acceptance.sh --check
+"$WORKSPACE/mesa-port-backups/validation/run-acceptance.sh" --check
 
 # 完整验收（需 /dev/mali0 及具备 DRI3/Present 的 DISPLAY=:1）
-../mesa-port-backups/validation/run-acceptance.sh /tmp/acceptance-$(date +%Y%m%d-%H%M%S)
+"$WORKSPACE/mesa-port-backups/validation/run-acceptance.sh" \
+    "/tmp/acceptance-$(date +%Y%m%d-%H%M%S)"
 ```
+
+这些脚本和资产不在本仓库中，公开构建不需要它们。
 
 ### 2.3 打包、安装与 APT 锁包
 
 ```bash
 # 1. 打出本地 .deb（默认落盘到 ./build/packages/，或指定输出目录）
-./build.sh --deb ../mesa-port-backups/release/current
+./build.sh --deb /path/to/output
 
 # 2. 安装并锁包，防止 apt upgrade 用上游 mesa-vulkan-drivers 覆盖
-sudo dpkg -i ../mesa-port-backups/release/current/mesa-panvk-kbase_*_arm64.deb
+sudo dpkg -i /path/to/output/mesa-panvk-kbase_*_arm64.deb
 sudo apt-mark hold mesa-panvk-kbase
 ```
 

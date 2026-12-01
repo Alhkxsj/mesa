@@ -418,9 +418,14 @@ fi
 EOF
     chmod 0644 "$stage/etc/profile.d/panvk-kbase.sh"
 
-    if [ -f "$SCRIPT_DIR/docs/panvk-kbase/README.md" ]; then
-        install -m 0644 "$SCRIPT_DIR/docs/panvk-kbase/README.md" \
-            "$stage/usr/share/doc/mesa-panvk-kbase/README.md"
+    if [ -d "$SCRIPT_DIR/docs/panvk-kbase" ]; then
+        for doc in README.md README.zh-CN.md ARCHITECTURE.md \
+                   DEVELOPMENT.md STATUS.md LICENSING.md; do
+            if [ -f "$SCRIPT_DIR/docs/panvk-kbase/$doc" ]; then
+                install -m 0644 "$SCRIPT_DIR/docs/panvk-kbase/$doc" \
+                    "$stage/usr/share/doc/mesa-panvk-kbase/$doc"
+            fi
+        done
     fi
 
     local installed_kb deb_maintainer

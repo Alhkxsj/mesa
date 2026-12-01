@@ -1,3 +1,5 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # PanVK kbase 架构与环境变量参考
 
 ## 1. 核心架构概览
@@ -19,6 +21,11 @@
    - `panvk_cmd_query.h` / `csf/panvk_cmd_buffer.h` / `csf/panvk_vX_cmd_buffer.c` / `csf/panvk_vX_cmd_draw.c` / `csf/panvk_vX_cmd_query.c`：二级 CB 声明 `occlusionQueryEnable` 时，直接配置 `MALI_OCCLUSION_MODE_COUNTER`，绘制阶段保留主 CB 的 `IDVS.OQ` 寄存器；若主 CB 未开启遮挡查询，则安全重定向至子队列 `dummy_oq` 地址。
 5. **Arch 12+ 编译器修复（`bifrost_nir.c`）**：
    - 修复 `bifrost_make_unified_idvs_shader` 漏遍历控制流后的 `load_shader_output_pan`，以及 `bifrost_compile_shader_nir` 对带 `writes_memory` 的顶点着色器在 `POSITION`/`ATTRIB`/`VARY` 间误克隆 3 份的问题。
+6. **GPU 原生多视口与视口索引（`multiViewport` / `VK_EXT_shader_viewport_index_layer`）**：
+   - 在 CSF（`PAN_ARCH >= 10`）上启用 `maxViewports=16`、`multiViewport`、`shaderOutputViewportIndex` 和 `VK_EXT_shader_viewport_index_layer`；低于 Vulkan 1.4 时回退到单视口。
+   - 顶点着色器写 `gl_ViewportIndex` 时，在收集 varying 格式前从硬件输出中移除 `VARYING_SLOT_VIEWPORT`，避免它和 `VARYING_SLOT_LAYER` 在 Position FIFO 偏移 2 处冲突；同时编译 `PANVK_VS_VARIANT_POLY_POS`，把每顶点视口索引写入 GPU 缓冲。
+   - 片元着色器读取 `VARYING_SLOT_VIEWPORT` 时，改为读 `sysvals.vs.viewport_index`，复用原来的 4 字节 `_pad_xfb` 槽位。
+   - GPU 图元提取/剔除管线按 provoking vertex 的 `gl_ViewportIndex` 过滤图元，越界值映射到视口 0，然后按视口逐个发起 IDVS 绘制，并为每个视口设置变换、scissor、深度范围和负高度时的绕序符号。
 
 ---
 
@@ -53,14 +60,16 @@
 
 ---
 
-## 3. 外部参考仓库与资料（只读对照）
+## 3. 本地验证资料（不随仓库分发）
 
-项目外部参考资源集中在 `/home/zl/github/` 同级目录，不混入 Mesa 源码树：
+以下目录只存在于开发机，公开构建不需要它们。`$WORKSPACE` 指开发机
+放置这些同级仓库的目录，不是仓库内的变量。仓库文档和脚本不应依赖这些
+路径；需要复现时，用 `PANVK_BUILD_ROOT` 或命令参数显式指定。
 
-| 资源 | 路径 | 用途 |
+| 资源 | 示例路径 | 用途 |
 |---|---|---|
-| 发布、验证资产与历史归档 | `../mesa-port-backups/` | `release/current`、`release/frozen`（不可覆盖）、`validation/`（CTS 与探针）、`archive/`（仅历史追溯）。 |
-| r49p1 原厂内核参考源码 | `../mt6991-kernel-src/` | 核对 kbase UAPI、CSF 寄存器（如 `CSG_DVS_BUF`）、OOM/sync 内核语义。 |
-| 本机厂商 ABI 逆向资料 | `../mali-re/` | 同机闭源 r49p1 库与 ioctl 抓包对照（仅供本机研究，不分发）。 |
-| Manet 对照树 | `../mesa-manet/` | 独立历史对照实现（`c6ffbdc5…`）。 |
-| 逆向工具链 | `../re-tools/` | Ghidra / JADX / Rizin 本地路径与版本说明。 |
+| 发布、验证资产与历史归档 | `$WORKSPACE/mesa-port-backups/` | `release/current`、`release/frozen`（不可覆盖）、`validation/`（CTS 与探针）、`archive/`（仅历史追溯）。 |
+| r49p1 原厂内核参考源码 | `$WORKSPACE/mt6991-kernel-src/` | 核对 kbase UAPI、CSF 寄存器（如 `CSG_DVS_BUF`）、OOM/sync 内核语义。 |
+| 本机厂商 ABI 逆向资料 | `$WORKSPACE/mali-re/` | 同机闭源 r49p1 库与 ioctl 抓包对照（仅供本机研究，不分发）。 |
+| Manet 对照树 | `$WORKSPACE/mesa-manet/` | 独立历史对照实现（`c6ffbdc5…`）。 |
+| 逆向工具链 | `$WORKSPACE/re-tools/` | Ghidra / JADX / Rizin 本地路径与版本说明。 |

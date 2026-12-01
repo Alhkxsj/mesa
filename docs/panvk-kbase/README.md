@@ -1,60 +1,115 @@
-# PanVK kbase (Mali-G925 / CSF) 源码文档总览
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-本目录是 **Mesa PanVK + 自研 `pan_kmod` kbase CSF 后端**的唯一权威项目文档（Single Source of Truth）。
+# PanVK kbase
 
-## 目标硬件与运行场景
+This directory documents the PanVK kbase backend in this Mesa fork. The
+backend drives Arm Mali GPUs through the vendor `mali_kbase` CSF kernel
+interface (`/dev/mali0`). It does not use the DRM/panthor interface that
+upstream PanVK uses, and it is not part of upstream Mesa.
 
-| 项目 | 规格 / 状态 |
-|---|---|
-| 目标设备 | OnePlus PLC110 / MT6991（Dimensity 9400+） / **Mali-G925-Immortalis MC12** |
-| 内核接口 | 厂商 `mali_kbase` CSF（`/dev/mali0`，UAPI 1.30，Linux 6.6.89，非 DRM） |
-| 实测硬件寄存器 | `RAW_GPU_ID=0xd8300015`（Arch 13.8.0 / 5th Gen）、`shader_present=0xee0077`（12 核，最高物理核号 23）、`GPU_FEATURES=0xf`（含 RTU）、4×512 KB = 2 MB L2、48-bit GPU VA / 40-bit PA |
-| 目标环境 | Debian arm64 chroot 容器图形加速（原生 Vulkan 1.4 + Termux:X11 DRI3/Present + Mesa Zink OpenGL/GLES） |
-| 不在交付范围 | Android 原生 AHB / Gralloc / SurfaceFlinger、游戏兼容性专项、无控第三方基准对照 |
+The backend is developed and tested on a Mali-G925-Immortalis MC12
+(Dimensity 9400+) running Debian arm64 in a chroot. It is not a Khronos
+conformant implementation.
 
-## 一键构建与打包（`./build.sh`）
+## Requirements
 
-在源码根目录执行：
+- Mali GPU with a kbase CSF kernel driver and `/dev/mali0`
+- Linux arm64 userspace; the tested environment is a Debian chroot
+- A C compiler, `meson`, `ninja`, `python3`, `pkg-config`, and the
+  Python modules `mako` and `yaml`
+- X11 development headers for the default `x11` platform
+- `dpkg-deb` when building the Debian package
 
-```bash
-# 1. 默认一键编译性能版（-O3, b_ndebug=true）libvulkan_panfrost.so
+Run `./build.sh --check-deps` for the checks the script performs.
+
+## Build
+
+From the top of the tree:
+
+```sh
 ./build.sh
+```
 
-# 2. 编译调试版（-O0, assertions 启用）并运行 87 项 pan-kmod-host 宿主单元测试
+The default profile builds a release (`-O3`) `libvulkan_panfrost.so`.
+Other profiles and targets:
+
+```sh
 ./build.sh --profile debug --test
-
-# 3. 同时编译 release (-O3) 和 debug (-O0) 双构建
 ./build.sh --profile both
-
-# 4. 一键构建 release 并打出本地 Debian 锁包（.deb）
 ./build.sh --deb
-
-# 5. 检查构建依赖 / 查看全部可扩展参数（如 Wayland、Gallium、额外 Meson 参数）
 ./build.sh --check-deps
 ./build.sh --help
 ```
 
-> `./build.sh` 会自动兼容现有同级 `../mesa-port-builds/` 目录（增量秒编）；在独立克隆的新仓库中则自动落盘到 `./build/<profile>`。
+`build.sh` uses `../mesa-port-builds` when that directory exists, and
+`./build` otherwise. Override the location with `--build-root` or
+`PANVK_BUILD_ROOT`.
 
-## 运行环境与容器应用（Vulkan / X11 / Zink）
+The script configures Mesa with `-Dplatforms=x11`, the `kbase` and
+`panthor` panfrost KMDs, and the `panfrost` Vulkan driver. Extra Meson
+options can be passed with `--meson-arg`.
 
-安装 `mesa-panvk-kbase` `.deb` 后，`/etc/profile.d/panvk-kbase.sh` 在检测到 `/dev/mali0` 时会自动设置：
+## Install
 
-```bash
-export PANVK_KBASE_DEVICE=/dev/mali0
-export PAN_KMOD_RESTRICT_TO_BACKENDS=kbase
-export PANVK_KBASE_WSI_NATIVE=1
-export PANVK_KBASE_DRI3=raw
+```sh
+sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb
+sudo apt-mark hold mesa-panvk-kbase
 ```
 
-- **原生 Vulkan 验证**：直接运行 `vulkaninfo --summary` 或 `vkmark --winsys xcb -p mailbox -s 800x600`。
-- **容器 OpenGL / OpenGL ES 应用（via Mesa Zink）**：Zink 是 Mesa 官方的 OpenGL-on-Vulkan 翻译层（`OpenGL/GLES → Zink → PanVK → Mali-G925`）。在 chroot 中启用方式：
-  ```bash
-  MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
-  ```
+The package installs the ICD, a profile script for `/dev/mali0`, and the
+documents in this directory. `apt-mark hold` prevents
+`mesa-vulkan-drivers` from replacing the library.
 
-## 文档索引
+## Run
 
-- [STATUS.md](STATUS.md) — 当前发布版本、SHA-256、CTS/长测/性能实测数据、Vulkan 1.1–1.4 能力矩阵与已知缺口。
-- [ARCHITECTURE.md](ARCHITECTURE.md) — kbase CSF 后端架构、同步/内存/WSI/继承查询机制、环境变量全表与外部参考索引。
-- [DEVELOPMENT.md](DEVELOPMENT.md) — 工程铁律、E1–E5 提升门禁、测试与锁包流程、常见环境坑位排查。
+```sh
+vulkaninfo --summary
+vkmark --winsys xcb -p mailbox -s 800x600
+```
+
+The profile script sets:
+
+```sh
+PANVK_KBASE_DEVICE=/dev/mali0
+PAN_KMOD_RESTRICT_TO_BACKENDS=kbase
+PANVK_KBASE_WSI_NATIVE=1
+PANVK_KBASE_DRI3=raw
+```
+
+For OpenGL and OpenGL ES through Zink:
+
+```sh
+MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) lists the runtime variables and the
+fallback switches.
+
+## Status
+
+[STATUS.md](STATUS.md) records the source revision, package hashes, CTS
+results, and known gaps. The current source implements `multiViewport`
+and `VK_EXT_shader_viewport_index_layer` on CSF; the last packaged
+binary may be older. Treat the file as a dated snapshot, not a
+conformance statement.
+
+## Documentation
+
+- [STATUS.md](STATUS.md): tested revisions, results, known gaps
+- [ARCHITECTURE.md](ARCHITECTURE.md): kbase backend design and variables
+- [DEVELOPMENT.md](DEVELOPMENT.md): build, test, package, troubleshooting
+- [LICENSING.md](LICENSING.md): MIT terms and file-header policy
+- [README.zh-CN.md](README.zh-CN.md): Chinese entry point
+
+`ARCHITECTURE.md`, `DEVELOPMENT.md`, and `STATUS.md` are currently
+written in Chinese. This page is the English entry point and summarizes
+the parts needed to build and run the driver.
+
+## License
+
+New code in this fork is MIT. Files inherited from Mesa keep their
+original copyright and SPDX headers. See [LICENSING.md](LICENSING.md)
+and `licenses/MIT`.
+
+This project is not upstream Mesa and is not affiliated with Arm or
+Khronos.

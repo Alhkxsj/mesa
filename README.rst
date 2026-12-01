@@ -1,6 +1,22 @@
 `Mesa <https://mesa3d.org>`_ - The 3D Graphics Library
 ======================================================
 
+PanVK kbase fork
+----------------
+
+This tree is a fork of Mesa that adds a PanVK backend for Arm's
+``mali_kbase`` CSF kernel driver (``/dev/mali0``). It targets
+Mali-G925-Immortalis MC12 hardware and is tested on Debian arm64 in a
+chroot. It is not part of upstream Mesa.
+
+Build with ``./build.sh`` from the top of the tree. The build profiles,
+package layout, runtime variables, architecture, and current test
+results are documented in
+`docs/panvk-kbase/README.md <docs/panvk-kbase/README.md>`__.
+
+The fork's new code is MIT. Mesa-derived files keep their original
+copyright and SPDX headers. See
+`docs/panvk-kbase/LICENSING.md <docs/panvk-kbase/LICENSING.md>`__.
 
 Source
 ------

@@ -1,3 +1,5 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-02）
 
 ## 1. 当前交付身份
@@ -8,11 +10,33 @@
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
 | 当前 Pin（`-O3` 性能版） | `330866896061cdb2ca67bd6197598f2cd9ddc1b69c5d8f18322bcf6c09efb80f`（20,967,264 bytes，对应本地提交 `69d3b40`） |
 | 同期调试版（`-O0`） | `1edda2d82565436b011f6bff36a42d7168406e28e9e82cf36cc2c5ab2f5c6e6f`（128,460,152 bytes） |
-| 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`../mesa-port-backups/release/frozen/`） |
+| 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
 | 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → **`33086689…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 相对上一版（`b18bf026…` / `20261202-2`）的核心增量
+### 最新代码提交（`2da812d`，尚未打包）
+
+- 在 CSF（`PAN_ARCH >= 10`，API 1.4）上实现 `multiViewport`
+  （`maxViewports=16`）、`shaderOutputViewportIndex` 和
+  `VK_EXT_shader_viewport_index_layer`；低于 1.4 时回退到单视口。
+- 顶点阶段把 `gl_ViewportIndex` 写入 GPU 缓冲；图元提取/剔除按
+  provoking vertex 的视口索引过滤，并逐视口发起 IDVS 绘制。
+- `-O0` debug ICD 实测：
+  - `dEQP-VK.draw.renderpass.shader_viewport_index.*`：33/33 supported Pass
+  - `dEQP-VK.draw.dynamic_rendering.*.shader_viewport_index.*`：99/99 Pass
+  - `dEQP-VK.draw.renderpass.shader_layer.*`：9/9 supported Pass
+  - 回归：`clipping.*` 100/100、`rasterization.culling.*` 42/42、
+    `transform_feedback.simple.*` 327/327、`pan-kmod-host` 87/87 OK
+- Zink 额外暴露 `GL_ARB_viewport_array`、
+  `GL_ARB_fragment_layer_viewport`、
+  `GL_ARB_shader_viewport_layer_array` 和
+  `GL_AMD_vertex_shader_viewport_index`。
+- 该提交尚未生成新的 `-O3` 安装包；上表的 Pin 和哈希仍对应
+  `69d3b40`。
+
+### 当前安装包（`69d3b40` / `20261202-3`）
+
+本版相对上一版（`b18bf026…` / `20261202-2`）的核心增量：
 
 1. **GPU 原生 `shaderCullDistance`（`69d3b40`）**：
    - 复用并扩展 CSF（`PAN_ARCH >= 10`）上的 `PANVK_VS_VARIANT_POLY_POS` / `panvk_poly_tri_extract` / `panvk_poly_cull_emit` GPU 管线，支持全部 6 种基础图元拓扑（`POINTS`/`LINES`/`LINE_STRIP`/`TRIANGLES`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`）与 `FIRST`/`LAST` provoking vertex，在片元前按 Vulkan 规范精确完成每图元全顶点 `< 0.0` 剔除（`-0.0` 与 `NaN` 不误剔除）。
@@ -76,31 +100,32 @@
 | `vkmark` 800×600（Termux:X11 & Headless） | XCB mailbox 7 场景 **18,355**（`cube` 26,527 / `clear` 26,741）、default 13 场景 **17,717**、immediate 7 场景 **1,633**；Headless 7 场景 **17,527** | 安装态默认 ICD 单场景 `cube` 28,660 FPS |
 | Mesa Zink（OpenGL 3.3 / GLES 3.1 on Vulkan） | 桌面 OpenGL **3.3（Core + Compat，GLSL 3.30）** & **OpenGL ES 3.1（GLSL ES 3.10）**；窗口化 `glmark2`（640×480）**Score 1,003**（`build` 1,332 FPS），`glmark2-es2` **Score 654**；GL 3.3 Core XFB 与 `glPolygonMode(GL_LINE/GL_POINT)` 读回验证 **PASS** | 安装态默认 ICD 开箱即用，**零 Zink 基础要求缺失告警** |
 
-完整原始日志归档于 `../mesa-port-backups/release/current/logs/acceptance/`。
+完整原始日志归档于开发机的
+`$WORKSPACE/mesa-port-backups/release/current/logs/acceptance/`，不在本仓库中。
 
 ---
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（原生 WSI 模式暴露 **185** 个设备扩展，含 `VK_EXT_transform_feedback`；不构成官方一致性认证）。
-- **Vulkan 1.1–1.4 直接提升扩展**：**84 / 86（97.7%）**
+- **API 版本**：Vulkan **1.4.0**（`69d3b40` 安装态实测暴露 **185** 个设备扩展；最新代码提交又加入 `VK_EXT_shader_viewport_index_layer`，尚未重新统计。不构成官方一致性认证）。
+- **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
-  - 设备扩展：**79 / 81**（仅缺 `VK_EXT_shader_viewport_index_layer`［硬件具备，待接多视口索引］与 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 33 项分类**（较上版减少 1 项：`shaderCullDistance` 已转正）：
+  - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
+- **核心 Feature 默认为 `false` 的 31 项分类**（较上版减少 2 项：`multiViewport` 和 `shaderOutputViewportIndex` 已转正）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 27 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`shaderOutputViewportIndex` / `multiViewport`（2）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（9：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 25 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5）、`bufferDeviceAddressCaptureReplay`（1，缺 `BASE_MEM_FIXED` 固定 VA 接线）、稀疏绑定与驻留（10）、其余光栅/着色项（9：`depthBounds`、`pipelineStatisticsQuery`、`shaderStorageImageMultisample`、`shaderResourceMinLod`、`variableMultisampleRate`、`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
-## 4. 已知缺口与诚实说明
+## 4. 已知缺口
 
 1. **`vertexPipelineStoresAndAtomics`（已定位硬件根因并优化 opt-in，仍保持默认关闭）**：
    - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
    - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
-2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30，含 `GL_ARB_cull_distance`）与 OpenGL ES 3.1（GLSL ES 3.10）**，且**基础 Zink 要求 100% 满足（零告警）**；若未来需要继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项依次为 `multiViewport`、`geometryShader`、`tessellationShader`（以及桌面 GL 4.0 所需的 `shaderFloat64`，Mali-G925 硅片无原生 FP64 需软件模拟）。
+2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，基础 Zink 要求无缺失告警。最新代码提交 `2da812d` 又解锁了 `GL_ARB_viewport_array`、`GL_ARB_fragment_layer_viewport`、`GL_ARB_shader_viewport_layer_array` 和 `GL_AMD_vertex_shader_viewport_index`。若继续推向 OpenGL ES 3.2 或 OpenGL 4.0+，后续关键门控项是 `geometryShader`、`tessellationShader`，以及桌面 GL 4.0 所需的 `shaderFloat64`（Mali-G925 无原生 FP64，需要软件模拟）。
 3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
