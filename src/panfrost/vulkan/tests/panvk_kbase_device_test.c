@@ -427,6 +427,7 @@ test_policy(void)
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
+      .shaderResourceMinLod = true,
       .bufferDeviceAddress = true,
       .timelineSemaphore = true,
       .synchronization2 = true,

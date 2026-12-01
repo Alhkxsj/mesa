@@ -1587,8 +1587,9 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
             CHECK(features.alphaToOne && features.inheritedQueries &&
                   features.fillModeNonSolid && features.shaderCullDistance &&
                   features.multiViewport &&
-                  features.shaderStorageImageMultisample);
-            optional -= 6;
+                  features.shaderStorageImageMultisample &&
+                  features.shaderResourceMinLod);
+            optional -= 7;
          }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);

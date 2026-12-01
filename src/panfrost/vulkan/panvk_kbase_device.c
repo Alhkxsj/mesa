@@ -484,6 +484,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderStorageImageWriteWithoutFormat = api12;
       features->shaderClipDistance = api12;
       features->shaderCullDistance = api14;
+      features->shaderResourceMinLod = api14;
       /* Vendor ICD on G925 also keeps vertexPipelineStoresAndAtomics=false;
        * CTS write_after_read.vert fails with it enabled. Keep opt-in only. */
       features->vertexPipelineStoresAndAtomics =

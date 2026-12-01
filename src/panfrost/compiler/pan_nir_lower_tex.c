@@ -143,10 +143,17 @@ build_sfixed_8_8(nir_builder *b, nir_def *x)
 }
 
 static nir_def *
+build_ufixed_8_8(nir_builder *b, nir_def *x)
+{
+   nir_def *x_div16_sat = nir_fsat(b, nir_fmul_imm(b, x, 1.0 / 16.0));
+   return nir_f2u16(b, nir_fmul_imm(b, x_div16_sat, 16.0 * 256.0));
+}
+
+static nir_def *
 build_lod_bias_clamp(nir_builder *b, nir_def *bias, nir_def *min)
 {
    bias = bias ? build_sfixed_8_8(b, bias) : nir_imm_intN_t(b, 0, 16);
-   min = min ? build_sfixed_8_8(b, min) : nir_imm_intN_t(b, 0, 16);
+   min = min ? build_ufixed_8_8(b, min) : nir_imm_intN_t(b, 0, 16);
    return nir_pack_32_2x16(b, nir_vec2(b, bias, min));
 }
 
@@ -934,15 +941,23 @@ va_lower_tex(nir_builder *b, nir_tex_instr *tex, unsigned arch)
             flags.lod_mode = BI_VA_LOD_MODE_EXPLICIT;
             sr[VA_TEX_SR_LOD] = nir_u2u32(b, build_sfixed_8_8(b, srcs.lod));
          }
-      } else if (srcs.bias || srcs.min_lod) {
-         flags.lod_mode = BI_VA_LOD_MODE_COMPUTED_BIAS;
-         sr[VA_TEX_SR_LOD] = build_lod_bias_clamp(b, srcs.bias, srcs.min_lod);
       } else if (srcs.ddx || srcs.ddy) {
          flags.lod_mode = BI_VA_LOD_MODE_GRDESC;
          nir_def *grdesc = build_va_gradient_desc(b, tex_h, tex->sampler_dim,
                                                   srcs.ddx, srcs.ddy);
-         sr[VA_TEX_SR_GRDESC0] = nir_channel(b, grdesc, 0);
+         nir_def *grdesc0 = nir_channel(b, grdesc, 0);
+         if (srcs.min_lod) {
+            nir_def *lod_i16 = nir_unpack_32_2x16_split_x(b, grdesc0);
+            nir_def *hi16 = nir_unpack_32_2x16_split_y(b, grdesc0);
+            nir_def *min_i16 = build_sfixed_8_8(b, srcs.min_lod);
+            lod_i16 = nir_imax(b, lod_i16, min_i16);
+            grdesc0 = nir_pack_32_2x16_split(b, lod_i16, hi16);
+         }
+         sr[VA_TEX_SR_GRDESC0] = grdesc0;
          sr[VA_TEX_SR_GRDESC1] = nir_channel(b, grdesc, 1);
+      } else if (srcs.bias || srcs.min_lod) {
+         flags.lod_mode = BI_VA_LOD_MODE_COMPUTED_BIAS;
+         sr[VA_TEX_SR_LOD] = build_lod_bias_clamp(b, srcs.bias, srcs.min_lod);
       } else {
          flags.lod_mode = BI_VA_LOD_MODE_COMPUTED_LOD;
       }
