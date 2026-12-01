@@ -248,5 +248,17 @@ main(void)
          ungated_wait64_count++;
    }
    assert(ungated_wait64_count == 0);
+
+   /* Register-only sync-point streams opt out of the pre-call cache flush. */
+   info.timeline_waits = NULL;
+   info.timeline_wait_count = 0;
+   info.skip_pre_flush = true;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned skip_flush_count = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      if ((commands[i] >> 56) == MALI_CS_OPCODE_FLUSH_CACHE2)
+         skip_flush_count++;
+   }
+   assert(skip_flush_count == 0);
    return 0;
 }

@@ -586,6 +586,7 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool contains_event_waits;
+      uint8_t work_subqueues;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;

@@ -104,7 +104,8 @@ flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
 }
 
 static void
-finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
+finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
+          bool skip_cache_clean)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, subqueue);
@@ -134,23 +135,25 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
     * command pool where they get recycled. If we don't clean dirty cache lines,
     * those cache lines might get evicted asynchronously and their content
     * pushed back to main memory after the CPU has written new stuff there. */
-   struct cs_index flush_id = cs_scratch_reg32(b, 0);
+   if (!skip_cache_clean) {
+      struct cs_index flush_id = cs_scratch_reg32(b, 0);
 
-   panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
-                                          PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
-   cs_move32_to(b, flush_id, 0);
-   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
-                   MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
-                   cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
-   cs_wait_slot(b, SB_ID(IMM_FLUSH));
-   struct panvk_instr_end_args instr_info_flush = {
-      .flush_cache = {
-         .l2 = MALI_CS_FLUSH_MODE_CLEAN,
-         .lsc = MALI_CS_FLUSH_MODE_CLEAN,
-         .other = MALI_CS_OTHER_FLUSH_MODE_NONE,
-      }};
-   panvk_per_arch(panvk_instr_end_work)(
-      subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
+      panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
+                                             PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
+      cs_move32_to(b, flush_id, 0);
+      cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+                      MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
+                      cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+      cs_wait_slot(b, SB_ID(IMM_FLUSH));
+      struct panvk_instr_end_args instr_info_flush = {
+         .flush_cache = {
+            .l2 = MALI_CS_FLUSH_MODE_CLEAN,
+            .lsc = MALI_CS_FLUSH_MODE_CLEAN,
+            .other = MALI_CS_OTHER_FLUSH_MODE_NONE,
+         }};
+      panvk_per_arch(panvk_instr_end_work)(
+         subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
+   }
 
    /* If this is a secondary command buffer, we don't poison the reg file to
     * preserve the render pass context. We also don't poison the reg file if the
@@ -270,7 +273,24 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       finish_queries(cmdbuf);
 
    emit_tls(cmdbuf);
+
+   uint8_t work_subqueues = 0;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      struct cs_builder *b = &cmdbuf->state.cs[i].builder;
+      if (b->root_chunk.size != 0 || b->cur_chunk.pos != 0)
+         work_subqueues |= BITFIELD_BIT(i);
+   }
+   cmdbuf->state.work_subqueues = work_subqueues;
+
    flush_sync_points(cmdbuf);
+
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool skip_vt_clean =
+      kbase_compute &&
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      (work_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
+      !cmdbuf->state.gfx.render.suspended &&
+      !dev->vk.enabled_features.vertexPipelineStoresAndAtomics;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
@@ -278,11 +298,20 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       if (!cs_is_valid(b)) {
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      } else if (kbase_compute && i != PANVK_SUBQUEUE_COMPUTE &&
-                 b->root_chunk.size == 0 && b->cur_chunk.pos == 0) {
-         cs_end(b);
+      } else if (kbase_compute && !(work_subqueues & BITFIELD_BIT(i))) {
+         /* A subqueue with no work before flush_sync_points() either is
+          * completely empty or contains only register-only progress_seqno
+          * updates (ADD_IMM64), so it never needs a full L2+LSC cache clean.
+          * Keep a trivial COMPUTE finish_cs when the entire command buffer is
+          * empty so empty-cmdbuf submit tests still emit one stream. */
+         if (work_subqueues != 0 || i != PANVK_SUBQUEUE_COMPUTE ||
+             b->root_chunk.size != 0 || b->cur_chunk.pos != 0)
+            cs_end(b);
+         else
+            finish_cs(cmdbuf, i, false);
       } else {
-         finish_cs(cmdbuf, i);
+         finish_cs(cmdbuf, i,
+                   i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean);
       }
    }
 

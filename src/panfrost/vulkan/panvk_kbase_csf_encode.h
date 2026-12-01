@@ -22,6 +22,7 @@ struct panvk_kbase_csf_encode_info {
    uint64_t stream_address;
    uint32_t stream_size;
    uint32_t flush_id;
+   bool skip_pre_flush;
    uint64_t seqno_address;
    /* Waits that gate this stream's work: emitted before the call into the
     * gated stream so the CS blocks on them (the captured vendor ring wait). */

@@ -201,12 +201,14 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       cs_heap_set(&b, addr64);
    }
 
-   cs_move32_to(&b, val32, info->flush_id);
-   cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
-                   cs_defer(0, info->flush_slot));
-   cs_wait_slot(&b, info->flush_slot);
+   if (!info->skip_pre_flush) {
+      cs_move32_to(&b, val32, info->flush_id);
+      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                      MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
+                      cs_defer(0, info->flush_slot));
+      cs_wait_slot(&b, info->flush_slot);
+   }
 
    /* The caller's CALL-time waits gate this stream's work, so they are emitted
     * before the call into it: the CS blocks here until every counter passes its

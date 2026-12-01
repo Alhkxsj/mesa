@@ -1251,6 +1251,7 @@ struct x11_image {
     * This should allow over 25k FPS on a 60 Hz monitor. Any more than this is comical. */
 #define X11_SWAPCHAIN_MAX_PENDING_COMPLETIONS 128
    uint32_t                                  present_queued_count;
+   bool                                      needs_fence_wait;
    struct x11_image_pending_completion       pending_completions[X11_SWAPCHAIN_MAX_PENDING_COMPLETIONS];
 #ifdef HAVE_DRI3_EXPLICIT_SYNC
    uint32_t                                  dri3_syncobj[WSI_ES_COUNT];
@@ -2242,6 +2243,22 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
       return result;
 
    assert(*image_index < chain->base.image_count);
+   if (chain->images[*image_index].needs_fence_wait) {
+      VkResult wait_res = chain->base.wsi->WaitForFences(
+         chain->base.device, 1, &chain->base.fences[*image_index],
+         true, timeout);
+      if (wait_res == VK_TIMEOUT) {
+         wsi_queue_push(&chain->acquire_queue, *image_index);
+         return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+      }
+      if (wait_res != VK_SUCCESS) {
+         mtx_lock(&chain->thread_state_lock);
+         result = x11_swapchain_result(chain, VK_ERROR_OUT_OF_DATE_KHR);
+         mtx_unlock(&chain->thread_state_lock);
+         return result;
+      }
+      chain->images[*image_index].needs_fence_wait = false;
+   }
 #ifdef HAVE_X11_DRM
    if (chain->images[*image_index].shm_fence &&
        !chain->base.image_info.explicit_sync &&
@@ -2330,13 +2347,8 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
 
       if (did_replace) {
          if (chain->base.async_present_fence_wait &&
-             !chain->base.image_info.explicit_sync) {
-            VkResult wait_res = chain->base.wsi->WaitForFences(
-               chain->base.device, 1, &chain->base.fences[replaced],
-               true, UINT64_MAX);
-            if (wait_res != VK_SUCCESS)
-               return x11_swapchain_result(chain, VK_ERROR_OUT_OF_DATE_KHR);
-         }
+             !chain->base.image_info.explicit_sync)
+            chain->images[replaced].needs_fence_wait = true;
          wsi_queue_push(&chain->acquire_queue, replaced);
       }
    } else {
@@ -3117,6 +3129,15 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    wsi_queue_push(&chain->present_queue, UINT32_MAX);
    thrd_join(chain->queue_manager, NULL);
    thrd_join(chain->event_manager, NULL);
+
+   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+      if (chain->images[i].needs_fence_wait) {
+         chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                        &chain->base.fences[i],
+                                        true, UINT64_MAX);
+         chain->images[i].needs_fence_wait = false;
+      }
+   }
 
    if (!chain->base.image_info.explicit_sync)
       wsi_queue_destroy(&chain->acquire_queue);
