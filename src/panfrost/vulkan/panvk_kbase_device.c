@@ -394,6 +394,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->EXT_shader_tile_image = api14;
       extensions->EXT_shader_subgroup_ballot = api14;
       extensions->EXT_shader_subgroup_vote = api14;
+      extensions->EXT_shader_viewport_index_layer = api14;
       extensions->EXT_shader_replicated_composites = api14;
       extensions->EXT_shader_uniform_buffer_unsized_array = api14;
       extensions->KHR_shader_clock = api14;
@@ -470,6 +471,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->occlusionQueryPrecise = api12;
       features->inheritedQueries = api14;
       features->fillModeNonSolid = api14;
+      features->multiViewport = api14;
       features->shaderImageGatherExtended = api12;
       features->shaderStorageImageExtendedFormats = api12;
       features->shaderStorageImageReadWithoutFormat = api12;
@@ -555,6 +557,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->samplerMirrorClampToEdge = api12;
       features->samplerFilterMinmax = api12;
       features->shaderOutputLayer = api12;
+      features->shaderOutputViewportIndex = api14;
       features->shaderBufferInt64Atomics = api12;
       features->shaderSharedInt64Atomics = api12;
       features->vertexAttributeInstanceRateDivisor = api12;
@@ -747,6 +750,7 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
    if (properties->apiVersion < VK_API_VERSION_1_4) {
       properties->polygonModePointSize = false;
       properties->maxCullDistances = 0;
+      properties->maxViewports = 1;
    }
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {

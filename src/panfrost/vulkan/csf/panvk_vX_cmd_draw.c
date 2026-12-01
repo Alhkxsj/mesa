@@ -927,9 +927,17 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
 {
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
-   const VkViewport *viewport =
-      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
-   const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
+   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+   uint32_t vp_idx =
+      cmdbuf->state.gfx.active_vp_idx < vp->viewport_count
+         ? cmdbuf->state.gfx.active_vp_idx
+         : 0;
+   uint32_t sc_idx =
+      cmdbuf->state.gfx.active_vp_idx < vp->scissor_count
+         ? cmdbuf->state.gfx.active_vp_idx
+         : 0;
+   const VkViewport *viewport = &vp->viewports[vp_idx];
+   const VkRect2D *scissor = &vp->scissors[sc_idx];
 
    /* XXX: Switch scissor_array_enable to true and use array based variant
     * for future proofness */
@@ -1009,9 +1017,17 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
 {
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
-   const VkViewport *viewport =
-      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
-   const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
+   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+   uint32_t vp_idx =
+      cmdbuf->state.gfx.active_vp_idx < vp->viewport_count
+         ? cmdbuf->state.gfx.active_vp_idx
+         : 0;
+   uint32_t sc_idx =
+      cmdbuf->state.gfx.active_vp_idx < vp->scissor_count
+         ? cmdbuf->state.gfx.active_vp_idx
+         : 0;
+   const VkViewport *viewport = &vp->viewports[vp_idx];
+   const VkRect2D *scissor = &vp->scissors[sc_idx];
 
    if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS)) {
@@ -3901,41 +3917,47 @@ struct panvk_poly_tri_extract_args {
    uint64_t out_pos_params_addr; /* 40 */
    uint64_t out_pos_buf_addr;    /* 48 */
    uint64_t out_cull_buf_addr;   /* 56 */
-   uint64_t out_dispatch_addr;   /* 64 */
-   uint64_t out_cull_meta_addr;  /* 72 */
-   uint32_t topo;                /* 80: 0=TRI,1=TSTRIP,2=TFAN,3=PTS,4=LINES,5=LSTRIP */
-   uint32_t mode;                /* 84: 0=POINT, 1=LINE, 2=EXTRACT_FOR_CULL */
-   uint32_t index_size;          /* 88: 0=direct, 1/2/4=indexed */
-   uint32_t index_buf_size;      /* 92 */
-   uint32_t restart_enable;      /* 96 */
-   uint32_t direct_vtx_count;    /* 100 */
-   uint32_t direct_inst_count;   /* 104 */
-   uint32_t direct_first_index;  /* 108 */
-   int32_t direct_vtx_offset;    /* 112 */
-   int32_t direct_first_inst;    /* 116 */
-   uint32_t draw_id;             /* 120 */
-   uint32_t max_prims;           /* 124 */
-   uint32_t inst_override;       /* 128 */
-   uint32_t flatshade_first;     /* 132 */
+   uint64_t out_vp_buf_addr;     /* 64 */
+   uint64_t out_dispatch_addr;   /* 72 */
+   uint64_t out_cull_meta_addr;  /* 80 */
+   uint32_t topo;                /* 88: 0=TRI,1=TSTRIP,2=TFAN,3=PTS,4=LINES,5=LSTRIP */
+   uint32_t mode;                /* 92: 0=POINT, 1=LINE, 2=EXTRACT_FOR_CULL */
+   uint32_t index_size;          /* 96: 0=direct, 1/2/4=indexed */
+   uint32_t index_buf_size;      /* 100 */
+   uint32_t restart_enable;      /* 104 */
+   uint32_t direct_vtx_count;    /* 108 */
+   uint32_t direct_inst_count;   /* 112 */
+   uint32_t direct_first_index;  /* 116 */
+   int32_t direct_vtx_offset;    /* 120 */
+   int32_t direct_first_inst;    /* 124 */
+   uint32_t draw_id;             /* 128 */
+   uint32_t max_prims;           /* 132 */
+   uint32_t inst_override;       /* 136 */
+   uint32_t flatshade_first;     /* 140 */
 };
 
 struct panvk_poly_cull_emit_args {
    uint64_t tri_idx_addr;      /* 0 */
    uint64_t pos_buf_addr;      /* 8 */
    uint64_t cull_buf_addr;     /* 16 */
-   uint64_t cull_meta_addr;    /* 24 */
-   uint64_t out_ib_addr;       /* 32 */
-   uint64_t out_indirect_addr; /* 40 */
-   uint32_t is_line;           /* 48 */
-   uint32_t front_cw;          /* 52 */
-   uint32_t cull_front;        /* 56 */
-   uint32_t cull_back;         /* 60 */
-   uint32_t vp_flip_sign;      /* 64 */
-   uint32_t inst_offset;       /* 68 */
-   uint32_t verts_per_prim;    /* 72 */
-   uint32_t cull_dist_count;   /* 76 */
-   uint32_t do_face_cull;      /* 80 */
-   uint32_t _pad;              /* 84 */
+   uint64_t vp_buf_addr;       /* 24 */
+   uint64_t cull_meta_addr;    /* 32 */
+   uint64_t out_ib_addr;       /* 40 */
+   uint64_t out_indirect_addr; /* 48 */
+   uint32_t is_line;           /* 56 */
+   uint32_t front_cw;          /* 60 */
+   uint32_t cull_front;        /* 64 */
+   uint32_t cull_back;         /* 68 */
+   uint32_t vp_flip_sign;      /* 72 */
+   uint32_t inst_offset;       /* 76 */
+   uint32_t verts_per_prim;    /* 80 */
+   uint32_t cull_dist_count;   /* 84 */
+   uint32_t do_face_cull;      /* 88 */
+   uint32_t filter_vp_enable;  /* 92 */
+   uint32_t target_vp_idx;     /* 96 */
+   uint32_t vp_count;          /* 100 */
+   uint32_t provoking_last;    /* 104 */
+   uint32_t _pad;              /* 108 */
 };
 
 static void
@@ -4003,6 +4025,7 @@ get_poly_tri_extract_shader(struct panvk_device *dev)
    nir_def *out_pos_p = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_pos_params_addr));
    nir_def *out_pos_b = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_pos_buf_addr));
    nir_def *out_cull_b = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_cull_buf_addr));
+   nir_def *out_vp_b = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_vp_buf_addr));
    nir_def *out_disp = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_dispatch_addr));
    nir_def *out_meta = xfb_load_u64(&b, args, offsetof(struct panvk_poly_tri_extract_args, out_cull_meta_addr));
 
@@ -4354,6 +4377,7 @@ get_poly_tri_extract_shader(struct panvk_device *dev)
       xfb_store_u32(&b, out_pos_p, offsetof(struct panvk_poly_pos_params, base_instance), finst);
       xfb_store_u32(&b, out_pos_p, offsetof(struct panvk_poly_pos_params, draw_id), draw_id);
       xfb_store_u64(&b, out_pos_p, offsetof(struct panvk_poly_pos_params, out_cull_addr), out_cull_b);
+      xfb_store_u64(&b, out_pos_p, offsetof(struct panvk_poly_pos_params, out_vp_idx_addr), out_vp_b);
 
       nir_def *wg_x = nir_umax(&b, nir_ushr_imm(&b, nir_iadd_imm(&b, total_verts, 63), 6),
                                nir_imm_int(&b, 1));
@@ -4420,6 +4444,7 @@ get_poly_cull_emit_shader(struct panvk_device *dev)
    nir_def *tri_idx_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, tri_idx_addr));
    nir_def *pos_buf_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, pos_buf_addr));
    nir_def *cull_buf_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, cull_buf_addr));
+   nir_def *vp_buf_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, vp_buf_addr));
    nir_def *meta_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, cull_meta_addr));
    nir_def *out_ib_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, out_ib_addr));
    nir_def *out_ind_addr = xfb_load_u64(&b, args, offsetof(struct panvk_poly_cull_emit_args, out_indirect_addr));
@@ -4433,6 +4458,10 @@ get_poly_cull_emit_shader(struct panvk_device *dev)
    nir_def *vpp = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, verts_per_prim));
    nir_def *cull_dcnt = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, cull_dist_count));
    nir_def *do_fcull = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, do_face_cull));
+   nir_def *flt_vp = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, filter_vp_enable));
+   nir_def *tgt_vp = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, target_vp_idx));
+   nir_def *vp_cnt = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, vp_count));
+   nir_def *prov_last = xfb_load_u32(&b, args, offsetof(struct panvk_poly_cull_emit_args, provoking_last));
 
    nir_def *tri_cnt = xfb_load_u32(&b, meta_addr, 0);
    nir_def *inst_cnt = xfb_load_u32(&b, meta_addr, 4);
@@ -4458,7 +4487,23 @@ get_poly_cull_emit_shader(struct panvk_device *dev)
       nir_variable *culled_v = nir_local_variable_create(b.impl, glsl_bool_type(), "culled");
       nir_store_var(&b, culled_v, nir_imm_false(&b), 1);
 
-      nir_push_if(&b, nir_ine_imm(&b, do_fcull, 0));
+      /* Viewport index filter: read provoking vertex's gl_ViewportIndex */
+      nir_push_if(&b, nir_ine_imm(&b, flt_vp, 0));
+      {
+         nir_def *prov_c = nir_bcsel(&b, nir_ine_imm(&b, prov_last, 0),
+                                     nir_isub(&b, vpp, nir_imm_int(&b, 1)),
+                                     nir_imm_int(&b, 0));
+         nir_def *vp_vidx = nir_iadd(&b, nir_imul(&b, t, vpp), prov_c);
+         nir_def *raw_vp = xfb_load_u32(&b, nir_iadd(&b, vp_buf_addr,
+                                                     nir_u2u64(&b, nir_imul_imm(&b, vp_vidx, 4))), 0);
+         nir_def *eff_vp = nir_bcsel(&b, nir_ult(&b, raw_vp, vp_cnt),
+                                     raw_vp, nir_imm_int(&b, 0));
+         nir_store_var(&b, culled_v, nir_ine(&b, eff_vp, tgt_vp), 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, nir_iand(&b, nir_inot(&b, nir_load_var(&b, culled_v)),
+                               nir_ine_imm(&b, do_fcull, 0)));
       {
          nir_def *p_base = nir_iadd(&b, pos_buf_addr,
                                     nir_u2u64(&b, nir_imul_imm(&b, t, 3 * 16)));
@@ -4663,7 +4708,8 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
                                uint32_t draw_idx,
                                struct panvk_shader_desc_state orig_vs_desc,
                                bool non_solid_tri,
-                               bool has_cull_dist)
+                               bool has_cull_dist,
+                               bool has_multi_vp)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct vk_dynamic_graphics_state *dyns =
@@ -4680,7 +4726,7 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
 
    const bool is_line = non_solid_tri && rs->polygon_mode == VK_POLYGON_MODE_LINE;
    const bool do_face_cull = non_solid_tri && rs->cull_mode != VK_CULL_MODE_NONE;
-   const bool need_eval_cs = do_face_cull || has_cull_dist;
+   const bool need_eval_cs = do_face_cull || has_cull_dist || has_multi_vp;
    const bool flatshade_first =
       rs->provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
@@ -4807,10 +4853,9 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
    if (!poly_pos_cs || !cull_cs)
       return;
 
-   const VkViewport *vp = &dyns->vp.viewports[0];
-   bool vp_flip_sign = (vp->width * vp->height) < 0.0f;
    uint32_t inst_iters = indirect_draw_addr ? 1 : draw->instance.count;
    uint32_t cull_dcnt = has_cull_dist ? vs_shader->cull_dist_count : 0;
+   uint32_t vp_iters = has_multi_vp ? MAX2(dyns->vp.viewport_count, 1) : 1;
 
    for (uint32_t inst = 0; inst < inst_iters; inst++) {
       struct pan_ptr tri_idx_mem = panvk_cmd_alloc_dev_mem(
@@ -4829,23 +4874,23 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
          if (!cull_buf_mem.gpu)
             return;
       }
+      struct pan_ptr vp_buf_mem = {0};
+      if (has_multi_vp) {
+         vp_buf_mem = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, (size_t)max_prims * vpp * sizeof(uint32_t), 16);
+         if (!vp_buf_mem.gpu)
+            return;
+      }
       struct pan_ptr pos_params_mem = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc, sizeof(struct panvk_poly_pos_params), 16);
       struct pan_ptr disp_mem =
          panvk_cmd_alloc_dev_mem(cmdbuf, desc, 3 * sizeof(uint32_t), 16);
       struct pan_ptr meta_mem =
          panvk_cmd_alloc_dev_mem(cmdbuf, desc, 4 * sizeof(uint32_t), 16);
-      struct pan_ptr out_ib =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_ib_bytes, 16);
-      struct pan_ptr out_ind = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
       struct pan_ptr ext_args_mem = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc, sizeof(struct panvk_poly_tri_extract_args), 16);
-      struct pan_ptr cull_args_mem = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(struct panvk_poly_cull_emit_args), 16);
       if (!tri_idx_mem.gpu || !pos_params_mem.gpu || !disp_mem.gpu ||
-          !meta_mem.gpu || !out_ib.gpu || !out_ind.gpu || !ext_args_mem.gpu ||
-          !cull_args_mem.gpu)
+          !meta_mem.gpu || !ext_args_mem.gpu)
          return;
 
       struct panvk_poly_tri_extract_args *eargs = ext_args_mem.cpu;
@@ -4857,6 +4902,7 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
       eargs->out_pos_params_addr = pos_params_mem.gpu;
       eargs->out_pos_buf_addr = pos_buf_mem.gpu;
       eargs->out_cull_buf_addr = cull_buf_mem.gpu;
+      eargs->out_vp_buf_addr = vp_buf_mem.gpu;
       eargs->out_dispatch_addr = disp_mem.gpu;
       eargs->out_cull_meta_addr = meta_mem.gpu;
       eargs->topo = topo;
@@ -4893,60 +4939,99 @@ launch_non_solid_poly_draw_one(struct panvk_cmd_buffer *cmdbuf,
       poly_emit_cs_barrier(cmdbuf, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            VK_ACCESS_2_SHADER_READ_BIT);
 
-      struct panvk_poly_cull_emit_args *cargs = cull_args_mem.cpu;
-      memset(cargs, 0, sizeof(*cargs));
-      cargs->tri_idx_addr = tri_idx_mem.gpu;
-      cargs->pos_buf_addr = pos_buf_mem.gpu;
-      cargs->cull_buf_addr = cull_buf_mem.gpu;
-      cargs->cull_meta_addr = meta_mem.gpu;
-      cargs->out_ib_addr = out_ib.gpu;
-      cargs->out_indirect_addr = out_ind.gpu;
-      cargs->is_line = is_line ? 1 : 0;
-      cargs->front_cw = rs->front_face == VK_FRONT_FACE_CLOCKWISE ? 1 : 0;
-      cargs->cull_front = (rs->cull_mode & VK_CULL_MODE_FRONT_BIT) ? 1 : 0;
-      cargs->cull_back = (rs->cull_mode & VK_CULL_MODE_BACK_BIT) ? 1 : 0;
-      cargs->vp_flip_sign = vp_flip_sign ? 1 : 0;
-      cargs->inst_offset = inst;
-      cargs->verts_per_prim = vpp;
-      cargs->cull_dist_count = cull_dcnt;
-      cargs->do_face_cull = do_face_cull ? 1 : 0;
+      for (uint32_t k = 0; k < vp_iters; k++) {
+         struct pan_ptr out_ib =
+            panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_ib_bytes, 16);
+         struct pan_ptr out_ind = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
+         struct pan_ptr cull_args_mem = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, sizeof(struct panvk_poly_cull_emit_args), 16);
+         if (!out_ib.gpu || !out_ind.gpu || !cull_args_mem.gpu)
+            return;
 
-      dispatch_xfb_internal_cs(cmdbuf, cull_cs, cull_args_mem.gpu);
+         const VkViewport *vp =
+            &dyns->vp.viewports[k < dyns->vp.viewport_count ? k : 0];
+         bool vp_flip_sign = (vp->width * vp->height) < 0.0f;
 
-      poly_emit_cs_barrier(
-         cmdbuf,
-         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-         VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
-            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+         struct panvk_poly_cull_emit_args *cargs = cull_args_mem.cpu;
+         memset(cargs, 0, sizeof(*cargs));
+         cargs->tri_idx_addr = tri_idx_mem.gpu;
+         cargs->pos_buf_addr = pos_buf_mem.gpu;
+         cargs->cull_buf_addr = cull_buf_mem.gpu;
+         cargs->vp_buf_addr = vp_buf_mem.gpu;
+         cargs->cull_meta_addr = meta_mem.gpu;
+         cargs->out_ib_addr = out_ib.gpu;
+         cargs->out_indirect_addr = out_ind.gpu;
+         cargs->is_line = is_line ? 1 : 0;
+         cargs->front_cw = rs->front_face == VK_FRONT_FACE_CLOCKWISE ? 1 : 0;
+         cargs->cull_front = (rs->cull_mode & VK_CULL_MODE_FRONT_BIT) ? 1 : 0;
+         cargs->cull_back = (rs->cull_mode & VK_CULL_MODE_BACK_BIT) ? 1 : 0;
+         cargs->vp_flip_sign = vp_flip_sign ? 1 : 0;
+         cargs->inst_offset = inst;
+         cargs->verts_per_prim = vpp;
+         cargs->cull_dist_count = cull_dcnt;
+         cargs->do_face_cull = do_face_cull ? 1 : 0;
+         cargs->filter_vp_enable = has_multi_vp ? 1 : 0;
+         cargs->target_vp_idx = k;
+         cargs->vp_count = vp_iters;
+         cargs->provoking_last = flatshade_first ? 0 : 1;
 
-      struct panvk_draw_info poly_draw = {
-         .index = {
-            .buffer_dev_addr = out_ib.gpu,
-            .buffer_size = out_ib_bytes,
-            .index_size = sizeof(uint32_t),
-            .offset = 0,
-            .restart_enable = false,
-         },
-         .indirect = {
-            .buffer_dev_addr = out_ind.gpu,
-            .draw_count = 1,
-            .stride = sizeof(VkDrawIndexedIndirectCommand),
-         },
-         .prim = out_prim,
-         .draw_id = orig_draw_id,
-      };
+         dispatch_xfb_internal_cs(cmdbuf, cull_cs, cull_args_mem.gpu);
 
-      gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+         poly_emit_cs_barrier(
+            cmdbuf,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+               VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+               VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+               VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+               VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+
+         if (has_multi_vp) {
+            cmdbuf->state.gfx.active_vp_idx = k;
+            BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                       MESA_VK_DYNAMIC_VP_VIEWPORTS);
+            BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                       MESA_VK_DYNAMIC_VP_SCISSORS);
+            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+         }
+
+         struct panvk_draw_info poly_draw = {
+            .index = {
+               .buffer_dev_addr = out_ib.gpu,
+               .buffer_size = out_ib_bytes,
+               .index_size = sizeof(uint32_t),
+               .offset = 0,
+               .restart_enable = false,
+            },
+            .indirect = {
+               .buffer_dev_addr = out_ind.gpu,
+               .draw_count = 1,
+               .stride = sizeof(VkDrawIndexedIndirectCommand),
+            },
+            .prim = out_prim,
+            .draw_id = orig_draw_id,
+         };
+
+         gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+         if (prepare_descs(cmdbuf, &poly_draw) != VK_SUCCESS)
+            return;
+         patch_vs_attribs(cmdbuf, &poly_draw);
+         if (prepare_draw(cmdbuf, &poly_draw) != VK_SUCCESS)
+            return;
+         launch_indirect_draw(cmdbuf, &poly_draw);
+      }
+   }
+
+   if (has_multi_vp) {
+      cmdbuf->state.gfx.active_vp_idx = 0;
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_VP_SCISSORS);
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      if (prepare_descs(cmdbuf, &poly_draw) != VK_SUCCESS)
-         return;
-      patch_vs_attribs(cmdbuf, &poly_draw);
-      if (prepare_draw(cmdbuf, &poly_draw) != VK_SUCCESS)
-         return;
-      launch_indirect_draw(cmdbuf, &poly_draw);
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
    }
 }
 
@@ -4954,7 +5039,8 @@ static void
 launch_non_solid_poly_draw(struct panvk_cmd_buffer *cmdbuf,
                            const struct panvk_draw_info *draw,
                            bool non_solid_tri,
-                           bool has_cull_dist)
+                           bool has_cull_dist,
+                           bool has_multi_vp)
 {
    struct panvk_shader_desc_state base_desc = cmdbuf->state.gfx.vs.desc;
    uint32_t vs_res_table_size =
@@ -4969,11 +5055,11 @@ launch_non_solid_poly_draw(struct panvk_cmd_buffer *cmdbuf,
          launch_non_solid_poly_draw_one(
             cmdbuf, draw,
             draw->indirect.buffer_dev_addr + (uint64_t)d * draw->indirect.stride,
-            d, d_desc, non_solid_tri, has_cull_dist);
+            d, d_desc, non_solid_tri, has_cull_dist, has_multi_vp);
       }
    } else {
       launch_non_solid_poly_draw_one(cmdbuf, draw, 0, draw->draw_id, base_desc,
-                                     non_solid_tri, has_cull_dist);
+                                     non_solid_tri, has_cull_dist, has_multi_vp);
    }
 }
 
@@ -5419,8 +5505,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    const bool has_cull_dist =
       !rs->rasterizer_discard_enable &&
       cmdbuf->state.gfx.vs.shader->cull_dist_count > 0;
-   if (non_solid_tri || has_cull_dist) {
-      launch_non_solid_poly_draw(cmdbuf, &draw, non_solid_tri, has_cull_dist);
+   const bool has_multi_vp =
+      !rs->rasterizer_discard_enable &&
+      cmdbuf->state.gfx.vs.shader->writes_viewport &&
+      cmdbuf->vk.dynamic_graphics_state.vp.viewport_count > 1;
+   if (non_solid_tri || has_cull_dist || has_multi_vp) {
+      launch_non_solid_poly_draw(cmdbuf, &draw, non_solid_tri, has_cull_dist,
+                                 has_multi_vp);
       return;
    }
 

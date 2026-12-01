@@ -896,7 +896,13 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
          &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp =
          &cmdbuf->vk.dynamic_graphics_state.vp;
-      const VkViewport *viewport = &vp->viewports[0];
+      uint32_t vp_idx = 0;
+#if PAN_ARCH >= 10
+      if (cmdbuf->state.gfx.active_vp_idx < vp->viewport_count)
+         vp_idx = cmdbuf->state.gfx.active_vp_idx;
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.viewport_index, vp_idx);
+#endif
+      const VkViewport *viewport = &vp->viewports[vp_idx];
 
       /* Doing the viewport transform in the vertex shader and then depth
        * clipping with the viewport depth range gets a similar result to

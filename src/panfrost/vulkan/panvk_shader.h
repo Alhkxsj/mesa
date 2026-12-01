@@ -60,8 +60,9 @@ struct panvk_poly_pos_params {
    int32_t base_instance;     /* offset 32 */
    uint32_t draw_id;          /* offset 36 */
    uint64_t out_cull_addr;    /* offset 40: total_verts * 8 float cull distances (0 if unused) */
+   uint64_t out_vp_idx_addr;  /* offset 48: total_verts uint32 viewport indices (0 if unused) */
 };
-static_assert(sizeof(struct panvk_poly_pos_params) == 48,
+static_assert(sizeof(struct panvk_poly_pos_params) == 56,
               "struct panvk_poly_pos_params layout mismatch");
 #endif
 
@@ -194,7 +195,7 @@ struct panvk_graphics_sysvals {
       int32_t base_instance;
       uint32_t noperspective_varyings;
 #if PAN_ARCH >= 10
-      uint32_t _pad_xfb;
+      uint32_t viewport_index;
       aligned_u64 xfb_params;
 #endif
    } vs;
@@ -502,6 +503,7 @@ struct panvk_shader {
    } xfb;
    uint8_t clip_dist_count;
    uint8_t cull_dist_count;
+   uint8_t writes_viewport;
 #endif
 
    struct panvk_shader_variant variants[];
