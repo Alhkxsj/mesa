@@ -3064,7 +3064,11 @@ out:
 static bool
 use_modifiers(const struct wsi_device *wsi_device)
 {
-   return wsi_device->supports_modifiers && !wsi_device->x11.ignore_suboptimal;
+   /* Termux:X11 / Winlator raw-FD and kbase no-idle-fence servers consume
+    * only linear buffers. */
+   return wsi_device->supports_modifiers && !wsi_device->x11.ignore_suboptimal &&
+          !wsi_device->x11.use_raw_fd_modifier &&
+          !wsi_device->x11.no_present_idle_fence;
 }
 
 #ifdef HAVE_X11_DRM

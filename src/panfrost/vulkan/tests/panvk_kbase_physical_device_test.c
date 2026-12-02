@@ -164,6 +164,9 @@ fixture_init(struct panvk_instance *instance)
 int
 main(void)
 {
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
+   unsetenv("PANVK_KBASE_WSI_SW");
+   unsetenv("PANVK_KBASE_EXPERIMENT");
    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
    struct panvk_instance instance;
    fixture_init(&instance);
@@ -197,13 +200,18 @@ main(void)
    };
    VkExternalBufferProperties external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
    panvk_GetPhysicalDeviceExternalBufferProperties(panvk_physical_device_to_handle(&device), &external_info, &external);
-   /* Import works through kbase_kmod_bo_import(); export is still ENOTSUP. */
+   /* Import works through kbase_kmod_bo_import(); export works through
+    * dma-heap allocation / dup of imported dma-buf FDs. */
+   assert(device.vk.supported_extensions.EXT_image_drm_format_modifier);
    assert(external.externalMemoryProperties.externalMemoryFeatures ==
-          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+          (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+           VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT));
    assert(external.externalMemoryProperties.compatibleHandleTypes ==
           (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT));
-   assert(!external.externalMemoryProperties.exportFromImportedHandleTypes);
+   assert(external.externalMemoryProperties.exportFromImportedHandleTypes ==
+          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT));
    uint8_t cache_uuid[VK_UUID_SIZE];
    assert(cache_calls == 1 && strstr(cache_renderer, "kbase_m4a_v1"));
    memcpy(cache_uuid, device.cache_uuid, sizeof(cache_uuid));

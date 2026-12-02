@@ -1214,7 +1214,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list->pDrmFormatModifierProperties,
                               &list->drmFormatModifierCount);
 
-      if (tex && !panvk_physical_device_uses_kbase(physical_device)) {
+      if (tex &&
+          physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
             uint32_t caps =
@@ -1248,7 +1249,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list2->pDrmFormatModifierProperties,
                               &list2->drmFormatModifierCount);
 
-      if (tex && !panvk_physical_device_uses_kbase(physical_device)) {
+      if (tex &&
+          physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
             uint32_t caps =
@@ -1566,10 +1568,6 @@ panvk_get_external_image_format_properties(
    VkExternalMemoryHandleTypeFlagBits handleType,
    VkExternalMemoryProperties *external_properties)
 {
-   if (panvk_physical_device_uses_kbase(physical_device)) {
-      *external_properties = (VkExternalMemoryProperties){0};
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   }
    const VkExternalMemoryHandleTypeFlags supported_handle_types =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -1726,12 +1724,6 @@ panvk_GetPhysicalDeviceImageFormatProperties2(
     *    present and VkExternalImageFormatProperties will be ignored.
     */
    if (external_info && external_info->handleType != 0) {
-      if (panvk_physical_device_uses_kbase(physical_device)) {
-         if (external_props)
-            external_props->externalMemoryProperties = (VkExternalMemoryProperties){0};
-         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
-         goto fail;
-      }
       VkExternalImageFormatProperties fallback_external_props;
 
       if (!external_props) {
@@ -1916,28 +1908,9 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
    const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
    VkExternalBufferProperties *pExternalBufferProperties)
 {
-   VK_FROM_HANDLE(panvk_physical_device, physical_device, physicalDevice);
-   if (panvk_physical_device_uses_kbase(physical_device)) {
-      const VkExternalMemoryHandleTypeFlags supported_handle_types =
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-
-      if (pExternalBufferInfo->handleType & supported_handle_types) {
-         /* kbase_kmod_bo_import() can import these; kbase_kmod_bo_export()
-          * still returns ENOTSUP, so do not advertise EXPORTABLE_BIT. */
-         pExternalBufferProperties->externalMemoryProperties =
-            (VkExternalMemoryProperties){
-               .externalMemoryFeatures =
-                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
-               .exportFromImportedHandleTypes = 0,
-               .compatibleHandleTypes = supported_handle_types,
-            };
-      } else {
-         pExternalBufferProperties->externalMemoryProperties =
-            (VkExternalMemoryProperties){0};
-      }
-      return;
-   }
+   /* kbase exports through dma-heap backed allocations (see
+    * panvk_AllocateMemory export path), so the buffer properties are the same
+    * as on the upstream kernel-driver backends. */
    if (pExternalBufferInfo->handleType ==
        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
       vk_android_get_ahb_buffer_properties(physicalDevice, pExternalBufferInfo,

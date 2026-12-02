@@ -198,6 +198,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->KHR_external_memory = true;
       extensions->KHR_external_memory_fd = true;
       extensions->EXT_external_memory_dma_buf = true;
+      extensions->EXT_image_drm_format_modifier = api12;
       if (wsi_enabled) {
          extensions->KHR_swapchain = true;
          extensions->KHR_swapchain_mutable_format = api13;

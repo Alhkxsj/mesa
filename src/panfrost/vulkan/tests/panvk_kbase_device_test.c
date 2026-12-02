@@ -382,6 +382,7 @@ test_policy(void)
       .EXT_debug_marker = true,
       .EXT_multi_draw = true,
       .EXT_transform_feedback = true,
+      .EXT_image_drm_format_modifier = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore = true,
@@ -765,6 +766,9 @@ test_policy(void)
 int
 main(void)
 {
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
+   unsetenv("PANVK_KBASE_WSI_SW");
+   unsetenv("PANVK_KBASE_EXPERIMENT");
    test_selection();
    test_open();
    test_enumerate();

@@ -291,10 +291,15 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
    physical_device->wsi_device.disable_unordered_submits =
       panvk_physical_device_uses_kbase(physical_device);
 
-   /* Native kbase WSI uses linear dma-bufs until DRM format modifiers are
-    * verified; modifiers would require VK_EXT_image_drm_format_modifier. */
+   /* DRM format modifiers are negotiated on dma-buf based platforms (Wayland,
+    * display, headless).  The X11 raw-FD / no-idle-fence paths (Termux:X11,
+    * Winlator) consume only linear buffers, and wsi_common_x11.c keeps them
+    * linear regardless of this flag.  PANVK_KBASE_WSI_NO_MODIFIERS=1 forces
+    * the previous linear-only behaviour on every platform. */
+   const char *no_mods = getenv("PANVK_KBASE_WSI_NO_MODIFIERS");
    physical_device->wsi_device.supports_modifiers =
-      !panvk_physical_device_uses_kbase(physical_device);
+      !(panvk_physical_device_uses_kbase(physical_device) && no_mods &&
+        strcmp(no_mods, "0") != 0);
    physical_device->wsi_device.can_present_on_device =
       panvk_can_present_on_device;
 

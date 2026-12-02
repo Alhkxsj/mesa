@@ -21,7 +21,7 @@ PROFILE="${PANVK_BUILD_PROFILE:-release}"
 BUILD_DIR_OVERRIDE="${PANVK_BUILD_DIR:-}"
 BUILD_ROOT="${PANVK_BUILD_ROOT:-}"
 PREFIX="${PANVK_PREFIX:-/usr/local}"
-PLATFORMS="${PANVK_PLATFORMS:-x11}"
+PLATFORMS="${PANVK_PLATFORMS:-x11,wayland}"
 PANFROST_KMDS="${PANVK_KMDS:-kbase,panthor}"
 VULKAN_DRIVERS="${PANVK_VULKAN_DRIVERS:-panfrost}"
 GALLIUM_DRIVERS=""
@@ -91,7 +91,7 @@ Build & Output Options:
   --clean               Remove the target build directory before configuring
 
 Extensibility Options (for future targets/platforms/drivers):
-  --platforms LIST      Comma-separated WSI platforms (default: x11; e.g. x11,wayland)
+  --platforms LIST      Comma-separated WSI platforms (default: x11,wayland)
   --kmds LIST           Comma-separated panfrost-kmds (default: kbase,panthor)
   --vulkan LIST         Comma-separated vulkan-drivers (default: panfrost)
   --gallium LIST        Comma-separated gallium-drivers (profile default: empty for release, panfrost for debug)
@@ -448,7 +448,7 @@ Homepage: https://github.com/Alhkxsj/mesa
 Installed-Size: ${installed_kb}
 Provides: vulkan-icd
 Conflicts: mesa-vulkan-drivers
-Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, zlib1g (>= 1:1.1.4), libvulkan1
+Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libvulkan1
 Section: libs
 Priority: optional
 Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali-G925 kbase CSF
