@@ -6,15 +6,33 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-11`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-12`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `5edcfb54a2cd241e79e2afec3450386b87980938e0267af62e1c7bb0574a91b2`（21,187,064 bytes，对应提交 `7987ce5`） |
-| 同期调试版（`-O0`） | `63630f0e044338d87ab1e4ea52671687369a599b424f0bc4577d0bd2f3c9bfb0` |
+| 当前 Pin（`-O3` 性能版） | `c495ab3b194acd9c017493bcc29687c1e429cd59cfbf1933cf211248209e9027`（21,588,600 bytes，对应提交 `a074347`） |
+| 同期调试版（`-O0`） | `e339e8547aeb669c825f53290bee9162cfc73fc4b2ae67e48326607bba12fe35` |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → **`5edcfb54…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → **`c495ab3b…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`7987ce5` / `20261202-11`）
+### 当前安装包（`a074347` / `20261202-12`）
+
+本版相对上一版（`5edcfb54…` / `20261202-11`）的核心增量（**路线 A 第一阶段：`geometryShader` + `shaderTessellationAndGeometryPointSize`**）：
+
+1. **完整实现 `geometryShader` 与 `shaderTessellationAndGeometryPointSize`（`a074347`）**：
+   - 在 Valhall CSF（`PAN_ARCH >= 10`）及 kbase `api14` 面启用 Vulkan 1.0 `geometryShader`、`shaderTessellationAndGeometryPointSize` 及全部 GS 限额（`maxGeometryShaderInvocations=32`、`maxGeometryInputComponents=128`、`maxGeometryOutputComponents=128`、`maxGeometryOutputVertices=256`、`maxGeometryTotalOutputComponents=1024`，`< 1.4` 回退自动关闭）；
+   - 在 `panvk_vX_shader.c` 新增 3 套着色器路径：`PANVK_VS_VARIANT_GS_IN`（计算前端 VS，适配 Valhall 计算态 `LD_ATTR_IMM` per-instance `src0` 路由）、`PANVK_GS_VARIANT_CS`（降低为计算着色器执行用户 GS，支持全部 10 种输入拓扑、索引与 primitive restart、邻接图元、多实例与 GS invocations、`EndPrimitive`、provoking vertex 绕序及 `gl_PointSize`/`gl_Layer`/`gl_ViewportIndex`/`gl_PrimitiveID`）、`PANVK_GS_VARIANT_RAST`（硬件 IDVS 顶点着色器，读取 GS 输出缓冲并完整输出 clip/cull distances 供 FS 读取），同步支持 GS XFB 拷贝表提取与二进制序列化，并在纯 VS XFB 中补全 4 种邻接拓扑；
+   - 在 `csf/panvk_vX_cmd_draw.c` 实现 5 阶段 GS 管线（`gs_prep` → `vs_gs_in` → `gs_cs` → `gs_compact` → IDVS 光栅化）及 `gs_xfb_prep` + 64 线程并行 `gs_xfb_copy`（支持 `VK_EXT_transform_feedback` 与 `VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT`）；补全 `GEOMETRY_SHADER_INVOCATIONS` / `GEOMETRY_SHADER_PRIMITIVES` 管线统计（含二级命令缓冲继承传播），并修复内部计算着色器溢出 TLS 时的全局 TLS 描述符拷贝；
+   - 修复 GS 分层渲染验证期间暴露的 2 处上游 PanVK 缺陷：`panvk_vX_cmd_frame_shaders.c` 预加载 cube/cube_array 帧缓冲层时将 `MALI_TEXTURE_DIMENSION_CUBE` 转为 `2D`（匹配 `pan_fb_nir` 的 `2D_ARRAY` 采样），以及 `cmd_run_fullscreen()` 中动态 `layer_count == 0` 的 `set_run_fullscreen_tiler_flags()` 参数顺序颠倒问题；
+   - 同步更新 `panvk_kbase_{device,enum_probe,runtime}_test.c` 策略门禁断言。
+   - **实测门禁（`-O0` Debug & `-O3` Release 双构建）**：
+     - `pan-kmod-host`：**87/87 OK（debug + opt）**；
+     - `dEQP-VK.geometry.*`：**189 / 189 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.clipping.*`：**180 / 180 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.transform_feedback.*`：**7,323 / 7,323 supported Pass（0 Fail，0 Warnings）**（含全部 GS XFB 与 4 种邻接拓扑）；
+     - `dEQP-VK.query_pool.statistics_query.*`：**17,304 / 17,304 supported Pass（0 Fail，0 Warnings）**（含 GS 统计与全部二级命令缓冲继承）；
+     - 回归：`input_assembly.*adjacency*` **68/68**、`present-draw-probe 2000` **`readback_fail=0/2000`**、`timestamp-queues 64` **64/64 PASS（`failures=0/7`）**、`vkmark xcb` `clear` **20,441 FPS**、Zink `glmark2` `build` **1,498 FPS**（Score **1,493**）、Zink `glxinfo` **OpenGL 3.3 Core & Compat（GLSL 3.30）**、`run-acceptance.sh --check` OK。
+
+### 上一版（`5edcfb54…` / `20261202-11`）已合入的核心特性
 
 本版相对上一版（`cbc0a43f…` / `20261202-10`）的核心增量（**Anland 原生 Wayland WSI + DRM Format Modifiers 前置接入**）：
 
@@ -216,18 +234,18 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`7987ce5` / `20261202-11` 安装态实测暴露 **17** 个实例扩展与 **187** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`a074347` / `20261202-12` 安装态实测暴露 **17** 个实例扩展与 **187** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
-- **核心 Feature 默认为 `false` 的 26 项分类**（较上版减少 1 项：`pipelineStatisticsQuery` 已转正，路线 B 高收益项全部收尾）：
+- **核心 Feature 默认为 `false` 的 24 项分类**（较上版减少 2 项：`geometryShader` 与 `shaderTessellationAndGeometryPointSize` 已转正，路线 A 第一阶段收尾）：
 
 | 类别 | 数量 | 项与依据 |
 |---|---:|---|
 | 硅片硬件确实缺失 | 2 | `textureCompressionBC`（`RAW_TEXTURE_FEATURES_0` BC 位 7–16 全零）、`shaderFloat64`（Valhall 指令表无原生 FP64 算术）。 |
 | chroot / 单 GPU 环境不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`（需 TEE/受保护提交路径）、`bufferDeviceAddressMultiDevice`（单物理 GPU）。 |
 | 已知硬件执行行为限制（opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 §4）。 |
-| 硬件/协议可推进（未实现或未验证） | 20 | 含 `geometryShader` / `tessellationShader` 及 3 项关联特性（5，**下一阶段路线 A 重点**）、`bufferDeviceAddressCaptureReplay`（1，实测当前内核 kbase 1.30 拒绝 `SAME_VA` `mmap(MAP_FIXED_NOREPLACE)`，待查核 `FIXED_VA` 区）、稀疏绑定与驻留（10）、其余光栅项（4：`smoothLines`、`stippled*Lines`×3）。 |
+| 硬件/协议可推进（未实现或未验证） | 18 | 含 `tessellationShader` 及 2 项关联特性（3，**下一阶段路线 A 第二阶段重点**）、`bufferDeviceAddressCaptureReplay`（1，实测当前内核 kbase 1.30 拒绝 `SAME_VA` `mmap(MAP_FIXED_NOREPLACE)`，待查核 `FIXED_VA` 区）、稀疏绑定与驻留（10）、其余光栅项（4：`smoothLines`、`stippled*Lines`×3）。 |
 
 ---
 
@@ -236,5 +254,5 @@
 1. **`vertexPipelineStoresAndAtomics`（已定位硬件根因并优化 opt-in，仍保持默认关闭）**：
    - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
    - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
-2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，基础 Zink 要求无缺失告警，且已覆盖几乎全部桌面 OpenGL 4.x ARB 扩展（含 `GL_ARB_gpu_shader_fp64` 软模拟、`GL_ARB_cull_distance`、`GL_ARB_viewport_array`、`GL_ARB_fragment_layer_viewport`、`GL_ARB_shader_viewport_layer_array`、`GL_EXT_depth_bounds_test`、`GL_ARB_pipeline_statistics_query` 等）。路线 B 已收尾，目前距离桌面 OpenGL 4.0–4.6 及 OpenGL ES 3.2 的核心门控项仅剩 **`geometryShader`** 与 **`tessellationShader`**（对应路线 A）。
+2. **Zink OpenGL/GLES 版本上限与后续演进**：当前 Zink 在默认安装态已稳定暴露 **OpenGL 3.3（Core + Compatibility，GLSL 3.30）与 OpenGL ES 3.1（GLSL ES 3.10）**，基础 Zink 要求无缺失告警，且已启用完整原生 `geometryShader` 与几乎全部桌面 OpenGL 4.x ARB 扩展（含 `GL_ARB_gpu_shader_fp64` 软模拟、`GL_ARB_cull_distance`、`GL_ARB_viewport_array`、`GL_ARB_fragment_layer_viewport`、`GL_ARB_shader_viewport_layer_array`、`GL_EXT_depth_bounds_test`、`GL_ARB_pipeline_statistics_query` 等）。路线 A 第一阶段（`geometryShader`）已收尾，目前距离桌面 OpenGL 4.0–4.6 及 OpenGL ES 3.2 的核心门控项仅剩 **`tessellationShader`**（路线 A 第二阶段）。
 3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
