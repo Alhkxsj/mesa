@@ -23,6 +23,7 @@
  */
 
 #include "util/detect_os.h"
+#include "util/os_time.h"
 
 #include "zink_context.h"
 #include "zink_screen.h"
@@ -414,6 +415,10 @@ update_caps(struct zink_screen *screen, struct kopper_displaytarget *cdt)
 {
    VkResult error = VKSCR(GetPhysicalDeviceSurfaceCapabilitiesKHR)(screen->pdev, cdt->surface, &cdt->caps);
    zink_screen_handle_vkresult(screen, error);
+   if (error == VK_SUCCESS) {
+      cdt->caps_dirty = false;
+      cdt->last_caps_ns = os_time_get_nano();
+   }
    return error;
 }
 
@@ -633,6 +638,7 @@ kopper_acquire(struct zink_screen *screen, struct zink_resource *res, uint64_t t
       if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
          if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
             res->obj->new_dt = true;
+            cdt->caps_dirty = true;
             continue;
          }
          if (ret == VK_NOT_READY || ret == VK_TIMEOUT) {
@@ -815,8 +821,11 @@ kopper_present(void *data, void *gdata, int thread_idx)
    swapchain->last_present = cpi->image;
    if (cpi->indefinite_acquire)
       p_atomic_dec(&swapchain->num_acquires);
-   if (error2 == VK_SUBOPTIMAL_KHR && cdt->swapchain == swapchain)
+   if ((error2 == VK_SUBOPTIMAL_KHR || error2 == VK_ERROR_OUT_OF_DATE_KHR) &&
+       cdt->swapchain == swapchain) {
       cpi->res->obj->new_dt = true;
+      cdt->caps_dirty = true;
+   }
 
    /* it's illegal to destroy semaphores if they're in use by a cmdbuf.
     * but what does "in use" actually mean?
@@ -1148,11 +1157,20 @@ zink_kopper_update(struct pipe_screen *pscreen, struct pipe_resource *pres, int 
       *h = res->base.b.height0;
       return true;
    }
-   VkResult ret = update_caps(screen, cdt);
-   if (ret != VK_SUCCESS) {
-      mesa_loge("zink: failed to update swapchain capabilities: %s", vk_Result_to_str(ret));
-      cdt->is_kill = true;
-      return false;
+   /* Avoid per-frame synchronous xcb_get_geometry roundtrips when the X11
+    * swapchain is steady; WSI already signals SUBOPTIMAL/OUT_OF_DATE on
+    * ConfigureNotify, and a 50 ms fallback handles silent external resizes. */
+   const bool need_caps =
+      !cdt->swapchain || cdt->caps_dirty || res->obj->new_dt ||
+      !cdt->caps.currentExtent.width || !cdt->caps.currentExtent.height ||
+      (os_time_get_nano() - cdt->last_caps_ns) >= 50000000ull;
+   if (need_caps) {
+      VkResult ret = update_caps(screen, cdt);
+      if (ret != VK_SUCCESS) {
+         mesa_loge("zink: failed to update swapchain capabilities: %s", vk_Result_to_str(ret));
+         cdt->is_kill = true;
+         return false;
+      }
    }
 
    if (cdt->caps.currentExtent.width == 0xFFFFFFFF && cdt->caps.currentExtent.height == 0xFFFFFFFF) {

@@ -38,6 +38,7 @@ struct kbase_kmod_dev {
    bool jit_initialized;
    bool is_csf;
    bool alias_cleanup_uncertain;
+   uint8_t gpu_mem_group;
    int dma_heap_fd;
 };
 
@@ -92,19 +93,30 @@ kbase_cntfrq(void)
 #endif
 }
 
-static uint64_t
-kbase_gpuprop_get(const uint8_t *buf, size_t size, uint32_t key)
+static bool
+kbase_gpuprop_find(const uint8_t *buf, size_t size, uint32_t key,
+                   uint64_t *out)
 {
    size_t offset = 0;
    while (offset < size) {
       uint32_t header = kbase_read_le(buf + offset, 4);
       unsigned value_size = 1u << (header & 3);
       offset += 4;
-      if ((header >> 2) == key)
-         return kbase_read_le(buf + offset, value_size);
+      if ((header >> 2) == key) {
+         *out = kbase_read_le(buf + offset, value_size);
+         return true;
+      }
       offset += value_size;
    }
-   return 0;
+   return false;
+}
+
+static uint64_t
+kbase_gpuprop_get(const uint8_t *buf, size_t size, uint32_t key)
+{
+   uint64_t value = 0;
+   kbase_gpuprop_find(buf, size, key, &value);
+   return value;
 }
 
 bool
@@ -172,7 +184,22 @@ kbase_kmod_parse_props(const uint8_t *buf, size_t size,
    uint32_t thread_features =
       kbase_gpuprop_get(buf, size, KBASE_GPUPROP_RAW_THREAD_FEATURES);
    result.max_tasks_per_core = MAX2(thread_features >> 24, 1);
-   result.num_registers_per_core = thread_features & 0xffff;
+   result.num_registers_per_core = thread_features & 0x3fffff;
+   uint64_t coherency_mode = 31; /* COHERENCY_NONE */
+   bool has_ace_lite = false;
+   if (kbase_gpuprop_find(buf, size, KBASE_GPUPROP_RAW_COHERENCY_MODE,
+                          &coherency_mode)) {
+      const char *env = getenv("PANVK_KBASE_IO_COHERENT");
+      const bool disabled = env && !strcmp(env, "0");
+      /* COHERENCY_ACE_LITE (0) / COHERENCY_ACE (1) with coherent core group.
+       * Advertise PAN_KMOD_BO_FLAG_IO_COHERENT as an opt-in BO flag for
+       * driver-internal CPU-shared metadata (rings, seqnos, timelines, cmd/desc
+       * pools) while keeping props.is_io_coherent false so large user
+       * VkDeviceMemory allocations stay on high-bandwidth COHERENT_LOCAL + SLC
+       * instead of routing through the slower ACP snoop filter. */
+      has_ace_lite = !disabled && coherency_mode != 31 &&
+                     (result.mem_features & 1);
+   }
    result.max_tls_instance_per_core =
       kbase_gpuprop_get(buf, size, KBASE_GPUPROP_TLS_ALLOC);
    if (!result.max_tls_instance_per_core)
@@ -185,7 +212,8 @@ kbase_kmod_parse_props(const uint8_t *buf, size_t size,
                                PAN_KMOD_BO_FLAG_NO_MMAP |
                                PAN_KMOD_BO_FLAG_WB_MMAP |
                                PAN_KMOD_BO_FLAG_GPU_UNCACHED |
-                               PAN_KMOD_BO_FLAG_CSF_EVENT;
+                               PAN_KMOD_BO_FLAG_CSF_EVENT |
+                               (has_ace_lite ? PAN_KMOD_BO_FLAG_IO_COHERENT : 0);
 
    unsigned va_bits = MMU_FEATURES_VA_BITS(result.mmu_features);
    if (!result.gpu_id || !result.shader_present || va_bits < 32 || va_bits > 48) {
@@ -317,6 +345,21 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    dev->tracking_page = tracking;
    simple_mtx_init(&dev->jit_lock, mtx_plain);
    dev->is_csf = is_csf;
+   /* MediaTek MT6991 (Dimensity 9400) maps GPU memory group 6 (GPU_ONLY_PBHA)
+    * to the SoC System Level Cache (SLC) via mali_mgm_mt6991_r49.  Default to
+    * group 6 on live Mali-G925 when MGM is present; PANVK_KBASE_MEM_GROUP=0..15
+    * overrides for rollback or experimentation. */
+   const char *mem_group_env = getenv("PANVK_KBASE_MEM_GROUP");
+   if (mem_group_env && *mem_group_env) {
+      long v = strtol(mem_group_env, NULL, 0);
+      dev->gpu_mem_group = (v >= 0 && v <= 15) ? (uint8_t)v : 0;
+   } else if (is_csf &&
+              pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
+              access("/sys/devices/platform/mgm", F_OK) == 0) {
+      dev->gpu_mem_group = 6;
+   } else {
+      dev->gpu_mem_group = 0;
+   }
 
    /* dma-buf backing for WSI/export.  Without it, BOs are allocated through
     * MEM_ALLOC and cannot be exported (kbase has no dma-buf exporter), which
@@ -366,11 +409,24 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
 }
 
 static uint64_t
-to_kbase_mem_flags(uint32_t flags)
+to_kbase_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
 {
+   const struct kbase_kmod_dev *kdev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   /* Only use ACE-Lite system coherency (SHARE_BOTH) when explicitly requested
+    * via PAN_KMOD_BO_FLAG_IO_COHERENT (driver-internal CPU-shared metadata and
+    * CSF event/sync buffers).  User GPU allocations stay on
+    * BASE_MEM_COHERENT_LOCAL + MTK SLC PBHA group for full SLC/DRAM bandwidth. */
+   const bool io_coherent =
+      (flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
+      !(flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED);
    uint64_t value = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
                     BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                    BASE_MEM_COHERENT_LOCAL;
+                    (io_coherent ? BASE_MEM_COHERENT_SYSTEM
+                                 : BASE_MEM_COHERENT_LOCAL);
+   if (!io_coherent && kdev->gpu_mem_group &&
+       !(flags & (PAN_KMOD_BO_FLAG_GPU_UNCACHED | PAN_KMOD_BO_FLAG_CSF_EVENT)))
+      value |= ((uint64_t)kdev->gpu_mem_group << 22) & (0xfull << 22);
    if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
       value |= BASE_MEM_PROT_GPU_EX;
       value &= ~BASE_MEM_PROT_GPU_WR;
@@ -383,7 +439,10 @@ to_kbase_mem_flags(uint32_t flags)
       value |= BASE_MEM_UNCACHED_GPU;
    if (flags & PAN_KMOD_BO_FLAG_CSF_EVENT) {
       value |= BASE_MEM_CSF_EVENT;
-      value &= ~BASE_MEM_COHERENT_LOCAL;
+      if (io_coherent)
+         value |= BASE_MEM_CACHED_CPU;
+      else
+         value &= ~BASE_MEM_COHERENT_LOCAL;
    }
    return value;
 }
@@ -458,7 +517,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    }
    bo->dmabuf_fd = -1;
    bo->dmabuf_cpu = NULL;
-   uint64_t memory_flags = to_kbase_mem_flags(flags);
+   uint64_t memory_flags = to_kbase_mem_flags(base, flags);
    uint64_t handle;
    if (dev->is_csf && pan_kmod_driver_version_at_least(&base->driver, 1, 9)) {
       union kbase_ioctl_mem_alloc_ex req = {
@@ -500,6 +559,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
       goto error_free_memory;
    bo->gpu_va = bo->same_va ? (uintptr_t)bo->cpu_ptr : handle;
    pan_kmod_bo_init(&bo->base, base, vm, size, flags, previous + 1);
+   if (!(memory_flags & BASE_MEM_COHERENT_SYSTEM))
+      bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
    return &bo->base;
 
 error_free_memory: {
@@ -676,6 +737,8 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    pan_kmod_bo_init(&bo->base, base, NULL, size,
                     PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP,
                     previous + 1);
+   if (!(req.out.flags & BASE_MEM_COHERENT_SYSTEM))
+      bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
    if (bo->dmabuf_cpu) {
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
       /* Linux dma-heap (e.g. /dev/dma_heap/system) CPU mappings are Write-Back
@@ -1124,7 +1187,10 @@ kbase_kmod_alias_create(struct pan_kmod_bo *base, uint64_t size, uint32_t count)
       union kbase_ioctl_mem_alias req = {
          .in = {
             .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                     BASE_MEM_PROT_CPU_RD,
+                     BASE_MEM_PROT_CPU_RD |
+                     ((bo->memory_flags & BASE_MEM_COHERENT_SYSTEM)
+                         ? BASE_MEM_COHERENT_SYSTEM
+                         : 0),
             .stride = size / KBASE_PAGE_SIZE,
             .nents = count,
             .aliasing_info = (uintptr_t)entries,

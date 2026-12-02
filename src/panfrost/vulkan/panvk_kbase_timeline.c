@@ -92,6 +92,15 @@ timeline_read_payload(struct panvk_kbase_timeline_sync *timeline,
    if (!timeline->payload_bo || !timeline->payload_bo->addr.host)
       return VK_ERROR_DEVICE_LOST;
 
+   if (timeline->payload_bo->bo &&
+       (timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+#if defined(__aarch64__)
+      __asm__ volatile("dmb ishld" ::: "memory");
+#endif
+      *value = *(volatile uint32_t *)timeline->payload_bo->addr.host;
+      return VK_SUCCESS;
+   }
+
 #if defined(__aarch64__)
    if (!(timeline->dev->kmod.dev->flags &
          PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL)) {

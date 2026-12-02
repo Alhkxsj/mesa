@@ -705,10 +705,12 @@ queue_create_common(struct kbase_csf_context *ctx,
    queue->ctx = ctx;
    kbase_csf_context_ref(ctx);
 
+   const uint32_t io_coh =
+      ctx->dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_IO_COHERENT;
    queue->ring = pan_kmod_bo_alloc(ctx->dev, ctx->vm, ring_size,
-                                   PAN_KMOD_BO_FLAG_WB_MMAP);
+                                   PAN_KMOD_BO_FLAG_WB_MMAP | io_coh);
    queue->seqno = pan_kmod_bo_alloc(ctx->dev, ctx->vm, CSF_SEQNO_SIZE,
-                                    PAN_KMOD_BO_FLAG_CSF_EVENT);
+                                    PAN_KMOD_BO_FLAG_CSF_EVENT | io_coh);
    if (!queue->ring || !queue->seqno)
       goto fail;
    queue->ring_map = pan_kmod_bo_mmap(queue->ring, PROT_READ | PROT_WRITE,
@@ -730,8 +732,11 @@ queue_create_common(struct kbase_csf_context *ctx,
    }
    memset(queue->ring_map, 0, ring_size);
    memset(queue->seqno_map, 0, CSF_SEQNO_SIZE);
-   if (kbase_kmod_bo_sync(queue->ring, 0, ring_size,
-                          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH) ||
+   if (!(queue->ring->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
+       kbase_kmod_bo_sync(queue->ring, 0, ring_size,
+                          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
+      goto fail;
+   if (!(queue->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
        kbase_kmod_bo_sync(queue->seqno, 0, CSF_SEQNO_SIZE,
                           PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH))
       goto fail;
@@ -1231,9 +1236,24 @@ cache_invalidate_range(const void *start, size_t size)
    gpu_wmb();
 }
 
+static inline void
+seqno_invalidate(struct kbase_csf_queue *q)
+{
+   if (q->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) {
+#if defined(__aarch64__)
+      __asm__ volatile("dmb ishld" ::: "memory");
+#endif
+      return;
+   }
+   cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+}
+
 static int
 flush_ring_range(struct kbase_csf_context *ctx, struct kbase_csf_queue *q)
 {
+   if (q->ring->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)
+      return 0;
+
    const uint64_t ring_size = q->ring->size;
    const uint64_t written = q->prepared_insert - q->published_insert;
    const uint64_t len = MIN2(written, ring_size);
@@ -1531,7 +1551,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             errno = EINVAL;
             return -1;
          }
-         cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+         seqno_invalidate(q);
          uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
          uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
          if (error) {
@@ -1601,7 +1621,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             errno = EINVAL;
             WAIT_RETURN(-1);
          }
-         cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+         seqno_invalidate(q);
          uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
          uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
          if (error) {

@@ -211,10 +211,9 @@ pan_kmod_flush_bo_map_syncs_locked(struct pan_kmod_dev *dev)
 void
 pan_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
 {
-   if (dev->props.is_io_coherent)
-      return;
-
-   /* Barrier to make sure all flush/invalidate requests are effective. */
+   /* Barrier to make sure all flush/invalidate requests are effective.
+    * Even on IO-coherent devices, imported non-coherent dma-bufs may queue
+    * explicit cache syncs; when no syncs are pending this fast-paths out. */
    if (p_atomic_xchg(&dev->pending_bo_syncs.user_cache_ops_pending, false))
       util_post_flush_inval_fence();
 

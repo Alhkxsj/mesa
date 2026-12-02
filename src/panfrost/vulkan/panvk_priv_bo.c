@@ -28,6 +28,12 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
    if (!priv_bo)
       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if ((flags & (PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_CSF_EVENT)) &&
+       !(flags & (PAN_KMOD_BO_FLAG_GPU_UNCACHED | PAN_KMOD_BO_FLAG_NO_MMAP |
+                  PAN_KMOD_BO_FLAG_EXECUTABLE)) &&
+       (dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_IO_COHERENT))
+      flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
+
    struct pan_kmod_bo *bo =
       pan_kmod_bo_alloc(dev->kmod.dev, dev->kmod.vm, size, flags);
    if (!bo) {

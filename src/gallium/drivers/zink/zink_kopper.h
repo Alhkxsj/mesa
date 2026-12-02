@@ -105,6 +105,8 @@ struct kopper_displaytarget
    unsigned readback_counter;
 
    bool age_locked; //disables buffer age during readback
+   bool caps_dirty;
+   uint64_t last_caps_ns;
 };
 
 struct zink_kopper_present_info {
