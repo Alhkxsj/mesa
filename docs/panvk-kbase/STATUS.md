@@ -6,15 +6,33 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-10`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-11`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `cbc0a43ffd59e6f929d4e2d31f4ed6af8e25b6556a2946cc79d6b64ef6fdeb4b`（21,105,784 bytes，对应提交 `738cb46`） |
-| 同期调试版（`-O0`） | `5ccd660a8e151d54fb20b283e7e70281a760491aa484ba4ea9d26d1874473a8e` |
+| 当前 Pin（`-O3` 性能版） | `5edcfb54a2cd241e79e2afec3450386b87980938e0267af62e1c7bb0574a91b2`（21,187,064 bytes，对应提交 `7987ce5`） |
+| 同期调试版（`-O0`） | `63630f0e044338d87ab1e4ea52671687369a599b424f0bc4577d0bd2f3c9bfb0` |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → **`cbc0a43f…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → **`5edcfb54…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`738cb46` / `20261202-10`）
+### 当前安装包（`7987ce5` / `20261202-11`）
+
+本版相对上一版（`cbc0a43f…` / `20261202-10`）的核心增量（**Anland 原生 Wayland WSI + DRM Format Modifiers 前置接入**）：
+
+1. **启用 `VK_KHR_wayland_surface` 与 `VK_EXT_image_drm_format_modifier`（`7987ce5`）**：
+   - `build.sh` 默认平台扩展为 `x11,wayland` 并在 `.deb` `Depends` 中补齐 `libwayland-client0 (>= 1.20)`；
+   - `panvk_kbase_device.c` 在 `api12+` 开放 `VK_EXT_image_drm_format_modifier`（rev 2），实例扩展新增 `VK_KHR_wayland_surface`（rev 6）（实例扩展 **17** 个，设备扩展增至 **187** 个）；
+   - `panvk_physical_device.c` 解除 kbase 上的 DRM format modifier 枚举限制（按 `EXT_image_drm_format_modifier` 开关门控，保障 `< 1.2` 回退干净）与 dma-buf/opaque_fd 图像及缓冲导入/导出属性限制（底层由 `kbase_kmod_bo_import` 与 `/dev/dma_heap/system` 导出支撑）；
+   - `panvk_wsi.c` 与 `wsi_common_x11.c` 在 kbase 上默认启用 `wsi_device.supports_modifiers = true`（支持 `PANVK_KBASE_WSI_NO_MODIFIERS=1` 回退），同时强制 Termux:X11 / Winlator 的 raw-FD 与 `no_present_idle_fence` X11 路径保持纯线性，避免破坏 X11 兼容；
+   - `panvk_kbase_{device,physical_device}_test.c` 同步策略断言并清洗 `PANVK_KBASE_WSI_*` 环境变量实现宿主单测完全隔离。
+   - **实测门禁（`-O0` Debug & `-O3` Release 双构建）**：
+     - `pan-kmod-host`：**87/87 OK（debug + opt）**；
+     - `dEQP-VK.drm_format_modifiers.*`：**969 / 969 supported Pass（0 Fail，0 Warnings）**；
+     - `dEQP-VK.api.external.memory.dma_buf.*`：**44 / 44 supported Pass（0 Fail，0 Warnings）**；
+     - **Anland 同款实机探针**：`/dev/dma_heap/system` 分配 → `VkImageDrmFormatModifierExplicitCreateInfoEXT` 显式 pitch 导入 → GPU 渲染 → 合成器侧 `DMA_BUF_IOCTL_SYNC` CPU 回读 **65,536/65,536 像素精确通过**；Mali-G925 全部 **8 种 DRM format modifiers**（`LINEAR` + ARM 16×16 U-interleaved + 6 种 AFBC）导出→显式导入→GPU 回读 **100% 精确通过**；
+     - **真实 Wayland WSI 端到端**：headless Weston（`wl_shm` / `PANVK_KBASE_WSI_SW=1`）`vkmark --winsys wayland` 通过（337 分）；自建 `zwp_linux_dmabuf_v1` Wayland 合成器下原生零拷贝呈现通过（`LINEAR` 2,578 帧且实读非零渲染像素、`ARM_16X16_BLOCK_U_INTERLEAVED` 5,393 帧 / `cube` **1,424 FPS**、`-O0` debug 1,395 帧零断言）；
+     - **X11 / Zink 零退化回归**：`present-draw-probe 2000` 双档 **`readback_fail=0/2000`**、`timestamp-queues 64` **64/64 PASS（`failures=0/7`）**、`vkmark --winsys xcb` **23,096 分（22,921 / 23,272 FPS）**、Zink `glmark2` **919 分**、`run-acceptance.sh --check` OK。
+
+### 上一版（`cbc0a43f…` / `20261202-10`）已合入的核心优化
 
 本版相对上一版（`01860bed…` / `20261202-9`）的核心增量（**Zink / Timeline / kbase / WSI 性能与高吞吐环回优化**）：
 
@@ -198,7 +216,7 @@
 
 ## 3. Vulkan 1.1–1.4 能力覆盖矩阵
 
-- **API 版本**：Vulkan **1.4.0**（`27f6854` / `20261202-9` 安装态实测暴露 **186** 个设备扩展，不构成官方一致性认证）。
+- **API 版本**：Vulkan **1.4.0**（`7987ce5` / `20261202-11` 安装态实测暴露 **17** 个实例扩展与 **187** 个设备扩展，不构成官方一致性认证）。
 - **Vulkan 1.1–1.4 直接提升扩展**：**85 / 86（98.8%）**
   - 实例扩展：**5 / 5**
   - 设备扩展：**80 / 81**（仅缺 `VK_EXT_pipeline_protected_access`［需 TEE 受保护内存，Linux chroot 不可用］）。
