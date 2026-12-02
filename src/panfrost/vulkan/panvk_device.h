@@ -25,6 +25,7 @@
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "util/cnd_monotonic.h"
 #endif
 #include "util/perf/u_trace.h"
 
@@ -96,6 +97,17 @@ struct panvk_device {
       mtx_t timeline_payload_lock;
       struct list_head timeline_payload_free;
       bool timeline_payload_closed;
+
+      util_once_flag timeline_watch_once;
+      mtx_t timeline_watch_lock;
+      struct u_cnd_monotonic timeline_watch_cond;
+      struct list_head timeline_watches;
+      struct list_head timeline_watch_free;
+      uint64_t timeline_watch_gen;
+      thrd_t timeline_watch_thread;
+      bool timeline_watch_running;
+      bool timeline_watch_stop;
+
       simple_mtx_t event_lock;
       struct list_head event_queues;
       bool event_scheduler_initialized;

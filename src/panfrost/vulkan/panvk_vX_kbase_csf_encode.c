@@ -235,15 +235,17 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
    }
 
-   for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
-      const struct panvk_kbase_timeline_signal *signal =
-         &info->timeline_signals[i];
+   if (info->timeline_signal_count) {
       kbase_flush_caches(&b, info, val32);
-      kbase_move64_to(&b, addr64, signal->address);
-      cs_move32_to(&b, val32, signal->add_value);
-      cs_sync32_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val32, addr64,
-                    cs_defer(0, info->deferred_slot));
-      cs_wait_slot(&b, info->deferred_slot);
+      for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
+         const struct panvk_kbase_timeline_signal *signal =
+            &info->timeline_signals[i];
+         kbase_move64_to(&b, addr64, signal->address);
+         cs_move32_to(&b, val32, signal->add_value);
+         cs_sync32_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val32, addr64,
+                       cs_defer(0, info->deferred_slot));
+         cs_wait_slot(&b, info->deferred_slot);
+      }
    }
 
    kbase_move64_to(&b, addr64, info->seqno_address);

@@ -21,10 +21,12 @@ struct panvk_kbase_timeline_wait {
 
 struct panvk_kbase_timeline_signal {
    struct vk_sync *sync;
+   struct kbase_csf_queue *previous_queue;
    uint64_t address;
    uint64_t previous_value;
    uint64_t value;
    uint64_t add_value;
+   bool previous_done;
 };
 
 extern const struct vk_sync_type panvk_kbase_timeline_sync_type;

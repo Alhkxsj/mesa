@@ -77,7 +77,7 @@ struct kbase_csf_queue {
    uint64_t prepared_insert;
    uint64_t prepared_target;
    uint64_t published_insert;
-   uint64_t published_target;
+   atomic_uint_least64_t published_target;
    uint8_t group_handle;
    uint8_t group_valid;
    uint8_t queue_registered;
@@ -701,6 +701,7 @@ queue_create_common(struct kbase_csf_context *ctx,
       return NULL;
    atomic_init(&queue->refs, 1);
    atomic_init(&queue->cancelled, false);
+   atomic_init(&queue->published_target, 0);
    queue->ctx = ctx;
    kbase_csf_context_ref(ctx);
 
@@ -855,10 +856,7 @@ kbase_csf_queue_published_target(struct kbase_csf_queue *queue)
 {
    if (!queue)
       return 0;
-   mtx_lock(&queue->ctx->lock);
-   uint64_t target = queue->published_target;
-   mtx_unlock(&queue->ctx->lock);
-   return target;
+   return atomic_load_explicit(&queue->published_target, memory_order_acquire);
 }
 
 /* Firmware progress counters, for diagnostics only.  CS_EXTRACT reports how
@@ -981,7 +979,9 @@ diag_prepare(const struct kbase_csf_queue *queue, uint32_t size, int ret,
            " extract=%" PRIu64 " active=%u\n",
            (const void *)queue, ret, ret ? error : 0, size,
            queue->prepared_insert, queue->prepared_target,
-           queue->published_insert, queue->published_target,
+           queue->published_insert,
+           (uint64_t)atomic_load_explicit(&queue->published_target,
+                                          memory_order_relaxed),
            diag_extract(queue), diag_active(queue));
    errno = saved_errno;
 }
@@ -998,7 +998,9 @@ diag_publish(const struct kbase_csf_queue *queue, const char *path, int ret,
            " insert=%" PRIu64 " target=%" PRIu64
            " extract=%" PRIu64 " active=%u\n",
            (const void *)queue, path, ret, ret ? error : 0,
-           queue->published_insert, queue->published_target,
+           queue->published_insert,
+           (uint64_t)atomic_load_explicit(&queue->published_target,
+                                          memory_order_relaxed),
            diag_extract(queue), diag_active(queue));
    errno = saved_errno;
 }
@@ -1032,7 +1034,9 @@ diag_wait(struct kbase_csf_queue *const *queues,
               " budget_us=%" PRId64 "\n",
               i, (const void *)queue, result, result < 0 ? error : 0,
               targets[i], seqno, last_seqno[i], seqno_error,
-              queue->published_insert, queue->published_target,
+              queue->published_insert,
+              (uint64_t)atomic_load_explicit(&queue->published_target,
+                                             memory_order_relaxed),
               diag_extract(queue), diag_active(queue),
               now > start_ns ? (now - start_ns) / 1000 : 0,
               first_done_ns[i] > start_ns ?
@@ -1084,7 +1088,9 @@ diag_ring_pub(struct kbase_csf_queue *q, int flush_ret, const char *path)
            q->diag_write_off, q->diag_write_size,
            q->ring_va + q->diag_write_off, q->diag_write_ns,
            q->ring_va + q->diag_write_off, q->published_insert,
-           q->published_target, monotonic_ns());
+           (uint64_t)atomic_load_explicit(&q->published_target,
+                                          memory_order_relaxed),
+           monotonic_ns());
    errno = saved_errno;
 }
 
@@ -1120,7 +1126,11 @@ queue_prepare_locked(struct kbase_csf_queue *queue, const void *commands,
       errno = EINVAL;
       return -1;
    }
-   if (padded + wrap > queue->ring->size - used) {
+   /* Mali CSF firmware prefetches ahead of CS_EXTRACT, so keep one page of
+    * headroom on multi-page rings to avoid CS_FATAL (0x40) on high-rate wraps. */
+   const uint64_t headroom =
+      queue->ring->size > CSF_PAGE_SIZE ? CSF_PAGE_SIZE : 0;
+   if (padded + wrap + headroom > queue->ring->size - used) {
       errno = EAGAIN;
       return -1;
    }
@@ -1259,7 +1269,9 @@ publish_locked(struct kbase_csf_context *ctx,
          diag_publish(q, "check_live", -1, errno);
          return -1;
       }
-      if (!q->prepared_target || q->prepared_target <= q->published_target ||
+      uint64_t published_target =
+         atomic_load_explicit(&q->published_target, memory_order_relaxed);
+      if (!q->prepared_target || q->prepared_target <= published_target ||
           q->prepared_insert <= q->published_insert) {
          errno = EINVAL;
          diag_publish(q, "target_invalid", -1, errno);
@@ -1282,7 +1294,8 @@ publish_locked(struct kbase_csf_context *ctx,
       struct kbase_csf_queue *q = queues[i];
       *q->insert = q->prepared_insert;
       q->published_insert = q->prepared_insert;
-      q->published_target = q->prepared_target;
+      atomic_store_explicit(&q->published_target, q->prepared_target,
+                            memory_order_release);
    }
    *inserted = true;
    gpu_wmb();
@@ -1527,6 +1540,8 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       spin_until = start_ns + MIN2(max_spin, half_budget);
    }
 
+   uint64_t poll_slice_ns = 50000ull;
+
    for (;;) {
       if (ctx_is_lost(ctx)) {
          errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
@@ -1534,31 +1549,16 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          WAIT_RETURN(-1);
       }
       bool complete = true;
-      while (mtx_trylock(&ctx->lock) != thrd_success) {
-         if (ctx_is_lost(ctx)) {
-            errno = ECANCELED;
-            WAIT_RETURN(-1);
-         }
-         uint64_t now = monotonic_ns();
-         if (!now || now >= abs_timeout_ns)
-            WAIT_RETURN(0);
-         struct timespec delay = {
-            .tv_sec = 0,
-            .tv_nsec = MIN2(abs_timeout_ns - now, 50000ull),
-         };
-         thrd_sleep(&delay, NULL);
-      }
       for (uint32_t i = 0; i < count; i++) {
          struct kbase_csf_queue *q = queues[i];
-         if (queue_check_live(q)) {
-            mtx_unlock(&ctx->lock);
+         if (queue_check_live(q))
             WAIT_RETURN(-1);
-         }
          if (!targets[i])
             continue;
-         if (targets[i] > q->published_target) {
+         uint64_t published =
+            atomic_load_explicit(&q->published_target, memory_order_acquire);
+         if (targets[i] > published) {
             errno = EINVAL;
-            mtx_unlock(&ctx->lock);
             WAIT_RETURN(-1);
          }
          cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
@@ -1567,7 +1567,6 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          if (error) {
             ctx_mark_lost(ctx);
             errno = EIO;
-            mtx_unlock(&ctx->lock);
             WAIT_RETURN(-1);
          }
          if (seqno < targets[i])
@@ -1576,7 +1575,6 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          if (seqno >= targets[i] && !first_done_ns[i])
             first_done_ns[i] = monotonic_ns();
       }
-      mtx_unlock(&ctx->lock);
       if (ctx_is_lost(ctx)) {
          errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                     ECANCELED : EIO;
@@ -1670,9 +1668,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          WAIT_RETURN(0);
 
       uint64_t remaining = abs_timeout_ns - now;
-      uint64_t slice = MIN2(remaining, 1000000ull);
+      uint64_t slice = MIN2(remaining, poll_slice_ns);
       if (mtx_trylock(&ctx->reader_lock) != thrd_success) {
-         struct timespec delay = {.tv_sec = 0, .tv_nsec = MIN2(remaining, 50000ull)};
+         struct timespec delay = {.tv_sec = 0, .tv_nsec = MIN2(remaining, 25000ull)};
          thrd_sleep(&delay, NULL);
          continue;
       }
@@ -1686,10 +1684,12 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          mtx_unlock(&ctx->reader_lock);
          WAIT_RETURN(0);
       }
-      slice = MIN2(abs_timeout_ns - now, 1000000ull);
+      slice = MIN2(abs_timeout_ns - now, poll_slice_ns);
       struct timespec timeout = {.tv_sec = 0, .tv_nsec = slice};
       struct pollfd pfd = {.fd = ctx->dev->fd, .events = POLLIN};
       int polled = ppoll(&pfd, 1, &timeout, NULL);
+      if (polled == 0 && poll_slice_ns < 1000000ull)
+         poll_slice_ns = MIN2(poll_slice_ns * 2, 1000000ull);
       if (polled < 0) {
          int error = errno;
          mtx_unlock(&ctx->reader_lock);
