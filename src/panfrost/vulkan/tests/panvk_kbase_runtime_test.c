@@ -416,7 +416,7 @@ test_device_capability_rejection(struct runtime_fixture *fixture)
 {
    struct vk_device rejected;
    struct vk_device_dispatch_table dispatch = {0};
-   VkPhysicalDeviceFeatures features = {.geometryShader = VK_TRUE};
+   VkPhysicalDeviceFeatures features = {.tessellationShader = VK_TRUE};
    VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .pEnabledFeatures = &features};
    assert(vk_device_init(&rejected, &fixture->physical_device.vk, &dispatch,

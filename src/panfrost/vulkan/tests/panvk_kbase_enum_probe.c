@@ -1586,13 +1586,15 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
          if (api >= VK_API_VERSION_1_4) {
             CHECK(features.alphaToOne && features.inheritedQueries &&
                   features.pipelineStatisticsQuery &&
+                  features.geometryShader &&
+                  features.shaderTessellationAndGeometryPointSize &&
                   features.fillModeNonSolid && features.depthBounds &&
                   features.shaderCullDistance &&
                   features.multiViewport &&
                   features.shaderStorageImageMultisample &&
                   features.shaderResourceMinLod &&
                   features.variableMultisampleRate);
-            optional -= 10;
+            optional -= 12;
          }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);

@@ -64,6 +64,56 @@ struct panvk_poly_pos_params {
 };
 static_assert(sizeof(struct panvk_poly_pos_params) == 56,
               "struct panvk_poly_pos_params layout mismatch");
+
+struct panvk_gs_vs_params {
+   uint64_t index_buf_addr;   /* offset 0 */
+   uint64_t out_vtx_buf_addr; /* offset 8: verts_per_inst * inst_count * vs_out_stride_B */
+   uint32_t verts_per_inst;   /* offset 16 */
+   uint32_t instance_count;   /* offset 20 */
+   uint32_t index_size;       /* offset 24: 0=direct, 1/2/4=indexed */
+   uint32_t index_buf_size;   /* offset 28 */
+   uint32_t first_index;      /* offset 32 */
+   int32_t vertex_offset;     /* offset 36 */
+   int32_t first_vertex;      /* offset 40 */
+   int32_t base_instance;     /* offset 44 */
+   uint32_t draw_id;          /* offset 48 */
+   uint32_t view_index;       /* offset 52 */
+   uint32_t restart_enable;   /* offset 56 */
+   uint32_t per_instance_attrib_mask; /* offset 60: bit i=1 if attrib i is per-instance */
+};
+static_assert(sizeof(struct panvk_gs_vs_params) == 64,
+              "struct panvk_gs_vs_params layout mismatch");
+
+struct panvk_gs_exec_params {
+   uint64_t vs_out_buf_addr;     /* offset 0 */
+   uint64_t vs_outputs_mask;     /* offset 8 */
+   uint64_t in_prim_idx_addr;    /* offset 16: restart-unrolled input prim vertex indices */
+   uint64_t gs_vtx_buf_addr;     /* offset 24: total_inv * max_verts * gs_out_stride_B */
+   uint64_t gs_prim_idx_addr;    /* offset 32: total_inv * max_out_prims * out_vpp * 4 */
+   uint64_t gs_prim_counts_addr; /* offset 40: total_inv uint32 emitted prim counts */
+   uint32_t vs_out_stride_B;     /* offset 48 */
+   uint32_t prims_per_inst;      /* offset 52 */
+   uint32_t total_invocations;   /* offset 56: total_in_prims * gs_invocations */
+   uint32_t topo_mode;           /* offset 60: enum mesa_prim input topology */
+   uint32_t has_restart_list;    /* offset 64: 1=read from in_prim_idx_addr */
+   uint32_t flatshade_first;     /* offset 68 */
+   uint32_t view_index;          /* offset 72 */
+   uint32_t in_verts_per_prim;   /* offset 76 */
+   uint32_t verts_per_inst;      /* offset 80 */
+   uint32_t _pad;                /* offset 84 */
+};
+static_assert(sizeof(struct panvk_gs_exec_params) == 88,
+              "struct panvk_gs_exec_params layout mismatch");
+
+struct panvk_gs_xfb_copy {
+   uint16_t src_off_B; /* byte offset in gs_vtx_buf vertex (0xffff = write 0) */
+   uint16_t dst_off_B; /* byte offset in XFB buffer vertex */
+   uint8_t buffer;     /* XFB buffer index 0..3 */
+   uint8_t size_B;     /* 2, 4, 8, 12, or 16 */
+   uint16_t _pad;
+};
+static_assert(sizeof(struct panvk_gs_xfb_copy) == 8,
+              "struct panvk_gs_xfb_copy layout mismatch");
 #endif
 
 #if PAN_ARCH < 9
@@ -197,6 +247,7 @@ struct panvk_graphics_sysvals {
 #if PAN_ARCH >= 10
       uint32_t viewport_index;
       aligned_u64 xfb_params;
+      aligned_u64 gs_out_buf;
 #endif
    } vs;
 
@@ -490,10 +541,23 @@ enum panvk_vs_variant {
    PANVK_VS_VARIANT_XFB,
    /* Position-only compute shader variant for non-solid polygon face culling */
    PANVK_VS_VARIANT_POLY_POS,
+   /* Compute shader variant feeding a geometry shader */
+   PANVK_VS_VARIANT_GS_IN,
 #endif
 
    PANVK_VS_VARIANTS,
 };
+
+#if PAN_ARCH >= 10
+enum panvk_gs_variant {
+   /* Hardware vertex shader variant for IDVS rasterization of GS output */
+   PANVK_GS_VARIANT_RAST,
+   /* Lowered compute shader executing the user geometry shader */
+   PANVK_GS_VARIANT_CS,
+
+   PANVK_GS_VARIANTS,
+};
+#endif
 
 enum panvk_fs_variant {
    /* Hardware fragment shader */
@@ -521,6 +585,26 @@ struct panvk_shader {
    uint8_t clip_dist_count;
    uint8_t cull_dist_count;
    uint8_t writes_viewport;
+   uint64_t vs_gs_outputs_mask;
+   struct {
+      uint64_t outputs_mask;
+      uint32_t out_stride_B;
+      uint16_t vertices_out;
+      uint8_t invocations;
+      uint8_t input_prim;
+      uint8_t output_prim;
+      uint8_t reduced_out_prim;
+      uint8_t active_stream_mask;
+      uint8_t writes_prim_id;
+      uint8_t writes_layer;
+      uint8_t writes_psiz;
+      uint8_t pos_slot_off;
+      uint8_t cull_slot_off;
+      uint8_t cull_in_clip_slot;
+      uint8_t vp_slot_off;
+   } gs;
+   uint32_t gs_xfb_copy_count;
+   struct panvk_gs_xfb_copy *gs_xfb_copies;
 #endif
 
    struct panvk_shader_variant variants[];
@@ -531,6 +615,11 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 {
    if (stage == MESA_SHADER_VERTEX)
       return PANVK_VS_VARIANTS;
+
+#if PAN_ARCH >= 10
+   if (stage == MESA_SHADER_GEOMETRY)
+      return PANVK_GS_VARIANTS;
+#endif
 
    if (stage == MESA_SHADER_FRAGMENT)
       return PANVK_FS_VARIANTS;
@@ -543,8 +632,16 @@ static const char *panvk_vs_shader_variant_name[] = {
 #if PAN_ARCH >= 10
    [PANVK_VS_VARIANT_XFB] = "xfb",
    [PANVK_VS_VARIANT_POLY_POS] = "poly_pos",
+   [PANVK_VS_VARIANT_GS_IN] = "gs_in",
 #endif
 };
+
+#if PAN_ARCH >= 10
+static const char *panvk_gs_shader_variant_name[] = {
+   [PANVK_GS_VARIANT_RAST] = "gs_rast",
+   [PANVK_GS_VARIANT_CS] = NULL,
+};
+#endif
 
 static const char *panvk_fs_shader_variant_name[] = {
    [PANVK_FS_VARIANT_HW] = NULL,
@@ -565,6 +662,13 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
       return panvk_vs_shader_variant_name[i];
    }
+
+#if PAN_ARCH >= 10
+   if (shader->vk.stage == MESA_SHADER_GEOMETRY) {
+      assert(i < ARRAY_SIZE(panvk_gs_shader_variant_name));
+      return panvk_gs_shader_variant_name[i];
+   }
+#endif
 
    if (shader->vk.stage == MESA_SHADER_FRAGMENT) {
       assert(i < ARRAY_SIZE(panvk_fs_shader_variant_name));
@@ -615,6 +719,39 @@ panvk_shader_poly_pos_variant(const struct panvk_shader *shader)
 
    const struct panvk_shader_variant *var =
       &shader->variants[PANVK_VS_VARIANT_POLY_POS];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_gs_in_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_VERTEX)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_VS_VARIANT_GS_IN];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_gs_cs_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_GEOMETRY)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_GS_VARIANT_CS];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_gs_rast_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_GEOMETRY)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_GS_VARIANT_RAST];
    return var->bin_size ? var : NULL;
 }
 

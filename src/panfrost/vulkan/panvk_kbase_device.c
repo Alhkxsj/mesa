@@ -476,6 +476,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->textureCompressionASTC_LDR = api12;
       features->occlusionQueryPrecise = api12;
       features->pipelineStatisticsQuery = api14;
+      features->geometryShader = api14;
+      features->shaderTessellationAndGeometryPointSize = api14;
       features->inheritedQueries = api14;
       features->fillModeNonSolid = api14;
       features->depthBounds = api14;
@@ -763,6 +765,11 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
       properties->maxCullDistances = 0;
       properties->maxViewports = 1;
       properties->storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      properties->maxGeometryShaderInvocations = 0;
+      properties->maxGeometryInputComponents = 0;
+      properties->maxGeometryOutputComponents = 0;
+      properties->maxGeometryOutputVertices = 0;
+      properties->maxGeometryTotalOutputComponents = 0;
    }
 
    if (properties->apiVersion < VK_API_VERSION_1_2) {

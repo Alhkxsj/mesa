@@ -191,6 +191,14 @@ struct panvk_device {
    } depth_bounds;
 
    struct {
+      simple_mtx_t lock;
+      struct vk_shader *prep_shader;
+      struct vk_shader *compact_shader;
+      struct vk_shader *xfb_prep_shader;
+      struct vk_shader *xfb_copy_shader;
+   } gs;
+
+   struct {
       struct pandecode_context *decode_ctx;
    } debug;
 

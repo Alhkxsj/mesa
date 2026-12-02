@@ -175,6 +175,15 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->fs.desc = cmdbuf->state.gfx.fs.desc;
    save_ctx->vs.shader = cmdbuf->state.gfx.vs.shader;
    save_ctx->vs.desc = cmdbuf->state.gfx.vs.desc;
+#if PAN_ARCH >= 10
+   save_ctx->gs.shader = cmdbuf->state.gfx.gs.shader;
+   save_ctx->gs.desc = cmdbuf->state.gfx.gs.desc;
+   if (cmdbuf->state.gfx.gs.shader) {
+      cmdbuf->state.gfx.gs.shader = NULL;
+      gfx_state_set_dirty(cmdbuf, GS);
+      gfx_state_set_dirty(cmdbuf, VS);
+   }
+#endif
    save_ctx->vb0 = cmdbuf->state.gfx.vb.bufs[0];
 
    save_ctx->dyn_state.all = cmdbuf->vk.dynamic_graphics_state;
@@ -242,6 +251,13 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.fs.desc = save_ctx->fs.desc;
    cmdbuf->state.gfx.vs.shader = save_ctx->vs.shader;
    cmdbuf->state.gfx.vs.desc = save_ctx->vs.desc;
+#if PAN_ARCH >= 10
+   cmdbuf->state.gfx.gs.shader = save_ctx->gs.shader;
+   cmdbuf->state.gfx.gs.desc = save_ctx->gs.desc;
+   cmdbuf->state.gfx.gs.desc.res_table = 0;
+   gfx_state_set_dirty(cmdbuf, GS);
+   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+#endif
    cmdbuf->state.gfx.vb.bufs[0] = save_ctx->vb0;
 
 #if PAN_ARCH < 9

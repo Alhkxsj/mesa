@@ -419,6 +419,8 @@ test_policy(void)
       .textureCompressionASTC_LDR = true,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = true,
+      .geometryShader = true,
+      .shaderTessellationAndGeometryPointSize = true,
       .inheritedQueries = true,
       .fillModeNonSolid = true,
       .depthBounds = true,
