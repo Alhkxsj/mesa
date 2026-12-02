@@ -6,16 +6,34 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `4d6dc93f169d8b5d3b7a33ca9c2c61b1b8ff44eeb0f85cf1495a5922d176d31c`（22,514,728 bytes，对应提交 `8303587`） |
-| 同期调试版（`-O0`） | `1e54213832afd33174a15deaecc730f438621a714564213d6c12e9461795ebce` |
-| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`45ba337b…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`f80b4007…`）、`dri/libdril_dri.so`（`63127a91…`） |
+| 当前 Pin（`-O3` 性能版） | `345834849c71c512cfb31b76216056434a4d10b94e6ae12b6bee663d48dd6d02`（22,514,808 bytes） |
+| 同期调试版（`-O0`） | `72a1bc56d3ce39491a8e9f6e536b3389d56d460cd3dd42bfe945398d324fec73` |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`45ba337b…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`33d48150…`）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → **`4d6dc93f…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → **`34583484…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`8303587` / `20261203-1`）
+### 当前安装包（`20261203-2`）
+
+本版相对上一版（`4d6dc93f…` / `20261203-1`）的核心增量（**Mali-G925 寄存器上限修复 + 天玑 9400 SLC/PBHA 激活 + 驱动内部 ACE-Lite + X11 Zink `kopper` 去每帧同步几何往返**）：
+
+1. **修复 `num_registers_per_core` 被截断为 0 的 Compute 调度缺陷（`kbase_kmod.c`）**：
+   - 将 `KBASE_GPUPROP_RAW_THREAD_FEATURES`（Mali-G925 实测 `0x10010000`）的掩码由 `& 0xffff`（截断为 `0`）修正为与上游 `panthor_kmod.c` 一致的 `& 0x3fffff`（`65,536` 寄存器/核），修复 `pan_compute_max_thread_count()` 恒返回 `0` 导致所有 Compute dispatch 被钉死在 `wgs_per_task = 1` 的问题（单此一项 Geekbench 6 Horizon Detection 暴涨 **+83.7%**）。
+2. **激活天玑 9400（MT6991）大容量系统级缓存 SLC / PBHA（`kbase_kmod.c`）**：
+   - 核实内核 `mali_mgm_mt6991_r49.ko` 将 `BASE_MEM_GROUP_ID_SET(6)`（`GPU_ONLY_PBHA`）映射至 GPU 页表 PBHA `[62:59]` 位（设备树 `propagate-bits = 0x0f`）；在检测到 `/sys/devices/platform/mgm` 的 Mali-G925 真机上自动对纯 GPU `COHERENT_LOCAL` 显存启用 `group_id = 6`（保留 `PANVK_KBASE_MEM_GROUP=0..15` 覆盖开关），将 `/sys/kernel/ged/hal/gpu_slc_policy` 实测命中率由 `Final HitRate = 28`（`Common_LSC=3`）拉升至 **`Final HitRate = 5,397`（`Common_LSC=4,624`、`Common_TEX=4,617`）**；
+   - 同步在 `kbase_kmod.c` / `kbase_csf.c` / `panvk_priv_bo.c` / `panvk_kbase_timeline.c` 仅对驱动内部 CPU 共享控制流与同步 BO（CSF `ring`、`seqno`、`timeline`、`priv_bo` 命令流/描述符池）启用硬件 ACE-Lite（`BASE_MEM_COHERENT_SYSTEM` + `PAN_KMOD_BO_FLAG_IO_COHERENT`，保留 `PANVK_KBASE_IO_COHERENT=0` 开关），避免用户态大缓冲走慢速 CPU ACP 侦听口的同时将 `cache-submit-bench` 提交延迟从 `11.38 µs` 压至 **`3.62 µs`**（`mismatches=0`）。
+3. **消除 X11 Zink `kopper` 每帧同步 `xcb_get_geometry` 往返（`zink_kopper.h` / `zink_kopper.c`）**：
+   - 稳态 X11 交换链下复用已缓存的 `caps.currentExtent`，仅在 `VK_SUBOPTIMAL_KHR` / `VK_ERROR_OUT_OF_DATE_KHR` / `new_dt` 或 50 ms 兜底窗口内重新查询 `vkGetPhysicalDeviceSurfaceCapabilitiesKHR`，消除每帧阻塞单线程 Termux:X11 的同步几何查询，将 X11 Zink 吞吐直接翻倍并追平 Wayland 档位。
+4. **实测门禁与性能跃升（安装态默认环境，无 `LD_LIBRARY_PATH` / 无 `VK_DRIVER_FILES`）**：
+   - `pan-kmod-host`：**87/87 OK（`-O0` & `-O3` 双构建）**；
+   - **Termux:X11 Zink `glmark2`（GLX 4.6, `mailbox`）**：Score **3,772 → 8,025（+112.8%，`clear` 9,648 / `build` 8,105 / `shading phong` 6,326 FPS，较最初 778 提升 10.3×）**；
+   - **Termux:X11 Zink `glmark2-es2`（EGL 3.2, `mailbox`）**：Score **3,692 → 7,613（+106.2%，`clear` 8,549 / `build` 7,924 / `shading phong` 6,369 FPS，较最初 575 提升 13.2×）**；
+   - **Geekbench 6 Vulkan Compute**：由 `13,364`（`6999944`）→ `13,812`（`6999983`，仅修寄存器）→ **`15,043`（`7000002`，+ MTK SLC `group 6`，Edge Detection 达 29,032 = 闭源 82.3%、Horizon Detection 22,765 = 较基线 +97.5%）**；
+   - **回归与一致性**：`cache-submit-bench 512 64` **`mismatches=0`（`-O3` `submit_us_p50=3.62`）**、`timestamp-queues 64` **64/64 PASS（`-O3` & `-O0`，`failures=0/7`）**、`present-draw-probe 500` **`readback_fail=0/500`**、`resize_oldswapchain_probe` **20/20（0 失败）**、CTS `synchronization.basic` **24/24**、`synchronization2.basic` **18/18**、`api.external.memory.dma_buf` **44/44**（0 Fail）、`vkmark xcb mailbox` `vertex` **20,427** / `shading phong` **10,110 FPS**、`glxinfo -B` **OpenGL 4.6 Core/Compat + GLES 3.2**、`run-acceptance.sh --check` OK。
+
+### 上一版（`4d6dc93f…` / `20261203-1`）已合入的核心增量
 
 本版相对上一版（`f526c982…` / `20261202-13`）的核心增量（**Anland / Wayland 零拷贝闭环修复 + Zink/PanVK/kbase 吞吐压榨**）：
 
