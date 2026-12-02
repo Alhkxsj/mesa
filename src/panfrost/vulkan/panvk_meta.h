@@ -8,6 +8,14 @@
 
 #ifndef PAN_ARCH
 #error "PAN_ARCH must be defined"
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
+struct panvk_cmd_buffer;
+
+void panvk_per_arch(meta_decode_bc_region)(
+   struct panvk_cmd_buffer *cmdbuf, struct panvk_image *image,
+   const VkImageSubresourceLayers *subresource, VkOffset3D offset,
+   VkExtent3D extent);
+#endif
 #endif
 
 #include "panvk_image.h"
@@ -22,6 +30,8 @@ enum panvk_meta_object_key_type {
    PANVK_META_OBJECT_KEY_FB_ZS_PRELOAD_SHADER,
    PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER,
    PANVK_META_OBJECT_KEY_FB_RESOLVE_SHADER,
+   PANVK_META_OBJECT_KEY_BC_DECODE_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_DECODE_PIPELINE,
 };
 
 static inline VkFormat
@@ -188,5 +198,14 @@ VkResult panvk_per_arch(meta_get_copy_desc_job)(
    const struct panvk_descriptor_state *desc_state,
    const struct panvk_shader_desc_state *shader_desc_state,
    uint32_t attrib_buf_idx_offset, struct pan_ptr *job_desc);
+#endif
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
+struct panvk_cmd_buffer;
+
+void panvk_per_arch(meta_decode_bc_region)(
+   struct panvk_cmd_buffer *cmdbuf, struct panvk_image *image,
+   const VkImageSubresourceLayers *subresource, VkOffset3D offset,
+   VkExtent3D extent);
 #endif
 #endif

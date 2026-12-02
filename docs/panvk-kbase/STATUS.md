@@ -6,16 +6,35 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `cea4de4208be56583714e7f95e3ab0c52ffe23669a28b207ee8f97b9d05db5a5`（22,519,664 bytes） |
-| 同期调试版（`-O0`） | `dde179e1d9d93a6bcdde7c3f7f0577cb40880c7c66844ab37c76224fd8cf637c` |
+| 当前 Pin（`-O3` 性能版） | `f7cbe2c26715b0ceebffd74dea5bed3a78d36135d3c5ff0f754eaabb95339720`（22,916,920 bytes） |
+| 同期调试版（`-O0`） | `07ac5a75c2e465c8f24218acd6877d56097a4b132638351597a20249d78ed960` |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`9d100678…`）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → **`cea4de42…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → **`f7cbe2c2…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261203-3`）
+### 当前安装包（`20261203-4`）
+
+本版相对上一版（`cea4de42…` / `20261203-3`）的核心增量（**顺序清单第 3 项：PanVK BC1–BC7 GPU Compute 透明压缩纹理解码，正式解锁 `textureCompressionBC` 与桌面 OpenGL S3TC / RGTC / BPTC**）：
+
+1. **纯 GPU Compute 双平面 BC1–BC7（S3TC / RGTC / BPTC）透明解码架构**：
+   - 新增 [`src/panfrost/vulkan/panvk_bc_decode.comp`](../../src/panfrost/vulkan/panvk_bc_decode.comp)、[`panvk_bc_emu.h`](../../src/panfrost/vulkan/panvk_bc_emu.h)、[`panvk_bc_decode_spv.c`](../../src/panfrost/vulkan/panvk_bc_decode_spv.c) 与 [`panvk_vX_meta_bc_decode.c`](../../src/panfrost/vulkan/panvk_vX_meta_bc_decode.c)，在构建期通过 `glslangValidator` 编译 1D/2D/3D 三套 SPIR-V 并按 10 种格式族（`BC1` / `BC2` / `BC3` / `BC4_{UNORM,SNORM}` / `BC5_{UNORM,SNORM}` / `BC6H_{UFLOAT,SFLOAT}` / `BC7`）通过 `specialization constant` 零分支死码消除；
+   - 采用双平面零拷贝整合方案：**Plane 0** 保留原始线性 BC 压缩块（`vk_meta` 拷贝与 `image_to_buffer` / `BLOCK_TEXEL_VIEW_COMPATIBLE` 块视图零修改且字节精确回环）；**Plane 1** 自动选用 Mali `ARM_16X16_BLOCK_U_INTERLEAVED` 平铺（1D 为线性），由 GPU 计算着色器按整型 storage image（`RGBA8UI` / `R16UI` / `RG16UI` / `RGBA16UI`）位精确写入解码像素（BC4/BC5 16-bit 精度、BC6H 精确 IEEE-754 FP16 位型零非规格化清零、BC1_RGB/BC6H 通过视图 `RGB1` swizzle 兼容 `BC1_RGB↔BC1_RGBA` / `UNORM↔SRGB` 可变视图）；
+   - 在 `panvk_vX_cmd_meta.c`（`CmdCopyMemoryToImageKHR` / `CmdCopyImage2`，含未压缩→BC 4×4 尺寸换算与裁剪）后自动插入计算屏障并派发 GPU 解压；在 `PAN_ARCH >= 10` 硬件无原生 BC 时默认于 `api14` 启用（`PANVK_KBASE_BC_EMULATION=0` / `PANVK_EMULATE_BC=0` 开关与 `< 1.4` 回退自动关闭）。
+2. **实测门禁（`-O0` & `-O3` 双构建 + 默认安装态）**：
+   - `pan-kmod-host`：**87/87 OK × 2（`-O3` & `-O0`）**；
+   - Khronos Vulkan CTS BC1–BC7 实机全绿（**898 Pass / 0 Fail / 0 Warnings**）：
+     - `dEQP-VK.texture.compressed{,_3D}.bc1..bc7`：**192/192（`-O3`）+ 192/192（`-O0`）**（全 16 种格式、2D/3D、POT/NPOT、mip1、图形+计算）；
+     - `dEQP-VK.api.info.format_properties.bc*`：**16/16（`-O0`）**；`dEQP-VK.api.format_features.*bc*`：**16/16（`-O0`）**；
+     - `dEQP-VK.pipeline.monolithic.image_view.view_type.*.format.bc*`：**150/150（`-O0`）**；
+     - `dEQP-VK.image.texel_view_compatible.*bc*`：**21/21（`-O0`）**；
+     - `dEQP-VK.api.copy_and_blit.core.*bc*`：**203/203 + 108/108 专项（`-O0`，含 `blit_image`、1D BC、`r32g32`↔BC 互拷、`image_to_buffer`）**；
+   - **Zink OpenGL 4.6 自动解锁**：暴露 `GL_EXT_texture_compression_s3tc` / `s3tc_srgb`、`GL_ARB_texture_compression_rgtc`、`GL_ARB_texture_compression_bptc`；实机 `zink_bc_probe`（BC1/BC3/BC4/BC7 上传→片段采样→像素读回）**4/4 PASS**；
+   - **策略与回归**：`PANVK_KBASE_BC_EMULATION=0` 与 `PANVK_KBASE_EXPERIMENT=apiVersion1.3` 均正确回退 `textureCompressionBC = false`；`synchronization.basic` **24/24**、`synchronization2.basic` **18/18**、`timestamp-queues 64` 双档 **64/64**、`cache-submit-bench 512 64` `mismatches=0`、`present-draw-probe 500` `0/500`、`run-acceptance.sh --check` OK。
+
+### 上一版（`cea4de42…` / `20261203-3`）已合入的核心增量
 
 本版相对上一版（`34583484…` / `20261203-2`）的核心增量（**系统性回迁 Mesa 上游 2026-10-14 → 2026-12-02 高价值 P0 + P1 + 3A + 3B 全套提交，共计 58 笔上游补丁**）：
 

@@ -1,0 +1,956 @@
+/*
+ * Copyright © 2026 Alhkxsj
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU Compute BC1–BC7 (S3TC / RGTC / BPTC) texture decoder for PanVK.
+ *
+ * Decodes raw 64-bit (RG32UI) or 128-bit (RGBA32UI) BC blocks from Plane 0
+ * into bit-exact uncompressed texels on Plane 1 via integer storage image
+ * writes (RGBA8UI / R16UI / RG16UI / RGBA16UI).
+ *
+ * Compiled with -DBC_DIM=1, -DBC_DIM=2, or -DBC_DIM=3 and specialized per
+ * BC format family via specialization constant BC_FMT (constant_id = 0) so
+ * unused decoders are completely dead-code-eliminated by NIR.
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+#ifndef BC_DIM
+#define BC_DIM 2
+#endif
+
+#if BC_DIM == 1
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform utexture1DArray src_tex;
+layout(set = 0, binding = 1) writeonly uniform uimage1DArray dst_img;
+#elif BC_DIM == 2
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform utexture2DArray src_tex;
+layout(set = 0, binding = 1) writeonly uniform uimage2DArray dst_img;
+#elif BC_DIM == 3
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform utexture3D src_tex;
+layout(set = 0, binding = 1) writeonly uniform uimage3D dst_img;
+#else
+#error "Unsupported BC_DIM"
+#endif
+
+/* Specialization constant selecting the BC decode algorithm */
+const uint BC_FMT_BC1        = 0u;
+const uint BC_FMT_BC2        = 1u;
+const uint BC_FMT_BC3        = 2u;
+const uint BC_FMT_BC4_UNORM  = 3u;
+const uint BC_FMT_BC4_SNORM  = 4u;
+const uint BC_FMT_BC5_UNORM  = 5u;
+const uint BC_FMT_BC5_SNORM  = 6u;
+const uint BC_FMT_BC6H_UFLOAT = 7u;
+const uint BC_FMT_BC6H_SFLOAT = 8u;
+const uint BC_FMT_BC7        = 9u;
+
+layout(constant_id = 0) const uint BC_FMT = 0u;
+
+layout(push_constant) uniform PushConstants {
+   uvec4 dst_offset; /* xyz = destination texel offset (z = 0 for 1D/2D arrays) */
+   uvec4 extent;     /* xyz = destination texel extent (z = layerCount or depth) */
+} pc;
+
+/* -------------------------------------------------------------------------
+ * Shared bit manipulation helpers
+ * ------------------------------------------------------------------------- */
+
+uint get_word(uvec4 blk, uint idx)
+{
+   if (idx == 0u) return blk.x;
+   if (idx == 1u) return blk.y;
+   if (idx == 2u) return blk.z;
+   return blk.w;
+}
+
+uint extract_bits(uvec4 blk, uint offset, uint n_bits)
+{
+   if (n_bits == 0u)
+      return 0u;
+   uint word = offset >> 5u;
+   uint bit = offset & 31u;
+   uint val = get_word(blk, word) >> bit;
+   if (bit + n_bits > 32u)
+      val |= get_word(blk, word + 1u) << (32u - bit);
+   return val & ((1u << n_bits) - 1u);
+}
+
+int sign_extend(int val, uint bits)
+{
+   uint shift = 32u - bits;
+   return (val << int(shift)) >> int(shift);
+}
+
+uint reverse_bits(uint val, uint n_bits)
+{
+   return bitfieldReverse(val) >> (32u - n_bits);
+}
+
+/* -------------------------------------------------------------------------
+ * BC1 / BC2 / BC3 (S3TC / DXT)
+ * ------------------------------------------------------------------------- */
+
+uvec3 rgb565_to_rgb8(uint c)
+{
+   uint r = ((c >> 8u) & 0xf8u) | ((c >> 13u) & 0x7u);
+   uint g = ((c >> 3u) & 0xfcu) | ((c >> 9u) & 0x3u);
+   uint b = ((c << 3u) & 0xf8u) | ((c >> 2u) & 0x7u);
+   return uvec3(r, g, b);
+}
+
+uvec4 decode_bc1_color(uint w0, uint w1, uint texel, bool four_color_always)
+{
+   uint c0 = w0 & 0xffffu;
+   uint c1 = w0 >> 16u;
+   uint code = (w1 >> (texel * 2u)) & 3u;
+
+   uvec3 rgb0 = rgb565_to_rgb8(c0);
+   uvec3 rgb1 = rgb565_to_rgb8(c1);
+
+   if (code == 0u)
+      return uvec4(rgb0, 255u);
+   if (code == 1u)
+      return uvec4(rgb1, 255u);
+
+   if (four_color_always || c0 > c1) {
+      if (code == 2u)
+         return uvec4((rgb0 * 2u + rgb1) / 3u, 255u);
+      return uvec4((rgb0 + rgb1 * 2u) / 3u, 255u);
+   } else {
+      if (code == 2u)
+         return uvec4((rgb0 + rgb1) >> 1u, 255u);
+      /* Transparent black; BC1_RGB views override alpha to 1.0 via swizzle. */
+      return uvec4(0u, 0u, 0u, 0u);
+   }
+}
+
+uint decode_bc3_alpha(uint w0, uint w1, uint texel)
+{
+   uint a0 = w0 & 0xffu;
+   uint a1 = (w0 >> 8u) & 0xffu;
+   uint bit_pos = 16u + texel * 3u;
+   uint code = extract_bits(uvec4(w0, w1, 0u, 0u), bit_pos, 3u);
+
+   if (code == 0u) return a0;
+   if (code == 1u) return a1;
+   if (a0 > a1)
+      return (a0 * (8u - code) + a1 * (code - 1u)) / 7u;
+   if (code < 6u)
+      return (a0 * (6u - code) + a1 * (code - 1u)) / 5u;
+   if (code == 6u)
+      return 0u;
+   return 255u;
+}
+
+uvec4 decode_bc1(uvec4 blk, uint texel)
+{
+   return decode_bc1_color(blk.x, blk.y, texel, false);
+}
+
+uvec4 decode_bc2(uvec4 blk, uint texel)
+{
+   uvec4 rgba = decode_bc1_color(blk.z, blk.w, texel, true);
+   uint a4 = extract_bits(uvec4(blk.x, blk.y, 0u, 0u), texel * 4u, 4u);
+   rgba.a = a4 | (a4 << 4u);
+   return rgba;
+}
+
+uvec4 decode_bc3(uvec4 blk, uint texel)
+{
+   uvec4 rgba = decode_bc1_color(blk.z, blk.w, texel, true);
+   rgba.a = decode_bc3_alpha(blk.x, blk.y, texel);
+   return rgba;
+}
+
+/* -------------------------------------------------------------------------
+ * BC4 / BC5 (RGTC) -> exact 16-bit UNORM / SNORM bit patterns
+ * ------------------------------------------------------------------------- */
+
+uint decode_rgtc_unorm16(uint w0, uint w1, uint texel)
+{
+   uint e0 = w0 & 0xffu;
+   uint e1 = (w0 >> 8u) & 0xffu;
+   uint code = extract_bits(uvec4(w0, w1, 0u, 0u), 16u + texel * 3u, 3u);
+
+   if (code == 0u) return e0 * 257u;
+   if (code == 1u) return e1 * 257u;
+   if (e0 > e1)
+      return ((e0 * (8u - code) + e1 * (code - 1u)) * 257u + 3u) / 7u;
+   if (code < 6u)
+      return ((e0 * (6u - code) + e1 * (code - 1u)) * 257u + 2u) / 5u;
+   if (code == 6u)
+      return 0u;
+   return 65535u;
+}
+
+uint decode_rgtc_snorm16(uint w0, uint w1, uint texel)
+{
+   int e0 = sign_extend(int(w0 & 0xffu), 8u);
+   int e1 = sign_extend(int((w0 >> 8u) & 0xffu), 8u);
+   uint code = extract_bits(uvec4(w0, w1, 0u, 0u), 16u + texel * 3u, 3u);
+
+   int c0 = max(e0, -127);
+   int c1 = max(e1, -127);
+   float f;
+
+   if (code == 0u) {
+      f = float(c0) / 127.0;
+   } else if (code == 1u) {
+      f = float(c1) / 127.0;
+   } else if (e0 > e1) {
+      f = float(c0 * int(8u - code) + c1 * int(code - 1u)) / (7.0 * 127.0);
+   } else if (code < 6u) {
+      f = float(c0 * int(6u - code) + c1 * int(code - 1u)) / (5.0 * 127.0);
+   } else if (code == 6u) {
+      f = -1.0;
+   } else {
+      f = 1.0;
+   }
+
+   int s16 = clamp(int(round(f * 32767.0)), -32767, 32767);
+   return uint(s16) & 0xffffu;
+}
+
+/* -------------------------------------------------------------------------
+ * BPTC Shared Tables (BC6H + BC7)
+ * ------------------------------------------------------------------------- */
+
+const uint PARTITION_TABLE2[64] = uint[64](
+   0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u,
+   0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+   0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u,
+   0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+   0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u,
+   0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+   0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u,
+   0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u,
+   0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u,
+   0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u,
+   0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u,
+   0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u,
+   0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u,
+   0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u,
+   0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u,
+   0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u
+);
+
+const uint PARTITION_TABLE3[64] = uint[64](
+   0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u,
+   0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
+   0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u,
+   0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
+   0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u,
+   0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u,
+   0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u,
+   0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u,
+   0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u,
+   0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u,
+   0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u,
+   0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u,
+   0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u,
+   0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u,
+   0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u,
+   0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u
+);
+
+const uint ANCHOR_2SUBSET[64] = uint[64](
+   15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,
+   15u, 2u, 8u, 2u, 2u, 8u, 8u,15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
+   15u,15u, 6u, 8u, 2u, 8u,15u,15u, 2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
+    6u, 2u, 6u, 8u,15u,15u, 2u, 2u,15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+
+const uint ANCHOR_3SUBSET_1[64] = uint[64](
+    3u, 3u,15u,15u, 8u, 3u,15u,15u, 8u, 8u, 6u, 6u, 6u, 5u, 3u, 3u,
+    3u, 3u, 8u,15u, 3u, 3u, 6u,10u, 5u, 8u, 8u, 6u, 8u, 5u,15u,15u,
+    8u,15u, 3u, 5u, 6u,10u, 8u,15u,15u, 3u,15u, 5u,15u,15u,15u,15u,
+    3u,15u, 5u, 5u, 5u, 8u, 5u,10u, 5u,10u, 8u,13u,15u,12u, 3u, 3u
+);
+
+const uint ANCHOR_3SUBSET_2[64] = uint[64](
+   15u, 8u, 8u, 3u,15u,15u, 3u, 8u,15u,15u,15u,15u,15u,15u,15u, 8u,
+   15u, 8u,15u, 3u,15u, 8u,15u, 8u, 3u,15u, 6u,10u,15u,15u,10u, 8u,
+   15u, 3u,15u,10u,10u, 8u, 9u,10u, 6u,15u, 8u,15u, 3u, 6u, 6u, 8u,
+   15u, 3u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u, 3u,15u,15u, 8u
+);
+
+const int BPTC_WEIGHTS2[4] = int[4](0, 21, 43, 64);
+const int BPTC_WEIGHTS3[8] = int[8](0, 9, 18, 27, 37, 46, 55, 64);
+const int BPTC_WEIGHTS4[16] = int[16](
+   0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64
+);
+
+int bptc_weight(uint index, uint index_bits)
+{
+   if (index_bits == 2u) return BPTC_WEIGHTS2[index];
+   if (index_bits == 3u) return BPTC_WEIGHTS3[index];
+   return BPTC_WEIGHTS4[index];
+}
+
+int bptc_interpolate(int a, int b, uint index, uint index_bits)
+{
+   int w = bptc_weight(index, index_bits);
+   return ((64 - w) * a + w * b + 32) >> 6;
+}
+
+bool bptc_is_anchor(uint n_subsets, uint part, uint texel)
+{
+   if (texel == 0u) return true;
+   if (n_subsets == 2u) return ANCHOR_2SUBSET[part] == texel;
+   if (n_subsets == 3u) return ANCHOR_3SUBSET_1[part] == texel || ANCHOR_3SUBSET_2[part] == texel;
+   return false;
+}
+
+uint bptc_anchors_before(uint n_subsets, uint part, uint texel)
+{
+   if (texel == 0u) return 0u;
+   uint count = 1u;
+   if (n_subsets == 2u) {
+      if (texel > ANCHOR_2SUBSET[part]) count++;
+   } else if (n_subsets == 3u) {
+      if (texel > ANCHOR_3SUBSET_1[part]) count++;
+      if (texel > ANCHOR_3SUBSET_2[part]) count++;
+   }
+   return count;
+}
+
+/* -------------------------------------------------------------------------
+ * BC6H (BPTC RGB UFLOAT / SFLOAT) -> exact IEEE-754 FP16 bit patterns
+ * ------------------------------------------------------------------------- */
+
+int bc6h_unquantize(int val, uint bits, bool is_signed)
+{
+   if (is_signed) {
+      val = sign_extend(val, bits);
+      if (bits >= 16u)
+         return val;
+      if (val == 0)
+         return 0;
+      bool neg = val < 0;
+      if (neg) val = -val;
+      int res;
+      if (val >= (1 << int(bits - 1u)) - 1)
+         res = 0x7fff;
+      else
+         res = ((val << 15) + 0x4000) >> int(bits - 1u);
+      return neg ? -res : res;
+   } else {
+      if (bits >= 15u)
+         return val;
+      if (val == 0)
+         return 0;
+      if (val == (1 << int(bits)) - 1)
+         return 0xffff;
+      return ((val << 15) + 0x4000) >> int(bits - 1u);
+   }
+}
+
+uint bc6h_finish_unquantize(int val, bool is_signed)
+{
+   if (is_signed) {
+      if (val < 0) {
+         uint s = uint((-val * 31) >> 5);
+         if (s == 0u) return 0u;
+         return min(s, 0x7bffu) | 0x8000u;
+      } else {
+         uint s = uint((val * 31) >> 5);
+         return min(s, 0x7bffu);
+      }
+   } else {
+      return min(uint((val * 31) >> 6), 0x7bffu);
+   }
+}
+
+uvec4 decode_bc6h(uvec4 blk, uint texel, bool is_signed)
+{
+   uint b0 = blk.x & 0xffu;
+   uint mode;
+   if ((b0 & 2u) != 0u)
+      mode = (((b0 >> 1u) & 0xeu) | (b0 & 1u)) + 2u;
+   else
+      mode = b0 & 3u;
+
+   /* Reserved modes: 11 (10011), 13 (10111), 15 (11011), 17 (11111) */
+   if (mode == 11u || mode == 13u || mode == 15u || mode == 17u)
+      return uvec4(0u, 0u, 0u, 0x3c00u);
+
+   ivec3 e0 = ivec3(0), e1 = ivec3(0), e2 = ivec3(0), e3 = ivec3(0);
+   bool transformed = true;
+   uint n_part_bits = 5u;
+   uint n_ep_bits = 10u;
+   uint n_idx_bits = 3u;
+   uvec3 delta_bits = uvec3(5u);
+
+   switch (mode) {
+   case 0u: /* 00: 10, delta 5,5,5, 2 subsets */
+      n_ep_bits = 10u; delta_bits = uvec3(5u, 5u, 5u);
+      e2.y |= int(extract_bits(blk, 2u, 1u)) << 4;
+      e2.z |= int(extract_bits(blk, 3u, 1u)) << 4;
+      e3.z |= int(extract_bits(blk, 4u, 1u)) << 4;
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 5u));
+      e3.y |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 5u));
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 5u));
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 5u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 5u));
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 1u: /* 01: 7, delta 6,6,6, 2 subsets */
+      n_ep_bits = 7u; delta_bits = uvec3(6u, 6u, 6u);
+      e2.y |= int(extract_bits(blk, 2u, 1u)) << 5;
+      e3.y |= int(extract_bits(blk, 3u, 1u)) << 4;
+      e3.y |= int(extract_bits(blk, 4u, 1u)) << 5;
+      e0.x  = int(extract_bits(blk, 5u, 7u));
+      e3.z |= int(extract_bits(blk, 12u, 1u));
+      e3.z |= int(extract_bits(blk, 13u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 7u));
+      e2.z |= int(extract_bits(blk, 22u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 23u, 1u)) << 2;
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 7u));
+      e3.z |= int(extract_bits(blk, 32u, 1u)) << 3;
+      e3.z |= int(extract_bits(blk, 33u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 6u));
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 6u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 6u));
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 6u));
+      e3.x  = int(extract_bits(blk, 71u, 6u));
+      break;
+   case 2u: /* 00010: 11, delta 5,4,4, 2 subsets */
+      n_ep_bits = 11u; delta_bits = uvec3(5u, 4u, 4u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 5u));
+      e0.x |= int(extract_bits(blk, 40u, 1u)) << 10;
+      e2.y  = int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 4u));
+      e0.y |= int(extract_bits(blk, 49u, 1u)) << 10;
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y  = int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 4u));
+      e0.z |= int(extract_bits(blk, 59u, 1u)) << 10;
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z  = int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 5u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 5u));
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 3u: /* 00011: 10, direct, 1 subset */
+      transformed = false; n_part_bits = 0u; n_ep_bits = 10u; n_idx_bits = 4u;
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 10u));
+      e1.y  = int(extract_bits(blk, 45u, 10u));
+      e1.z  = int(extract_bits(blk, 55u, 10u));
+      break;
+   case 4u: /* 00110: 11, delta 4,5,4, 2 subsets */
+      n_ep_bits = 11u; delta_bits = uvec3(4u, 5u, 4u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 4u));
+      e0.x |= int(extract_bits(blk, 39u, 1u)) << 10;
+      e3.y |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 5u));
+      e0.y |= int(extract_bits(blk, 50u, 1u)) << 10;
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 4u));
+      e0.z |= int(extract_bits(blk, 59u, 1u)) << 10;
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z  = int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 4u));
+      e3.z |= int(extract_bits(blk, 69u, 1u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 4u));
+      e2.y |= int(extract_bits(blk, 75u, 1u)) << 4;
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 5u: /* 00111: 11, delta 9,9,9, 1 subset */
+      n_part_bits = 0u; n_ep_bits = 11u; n_idx_bits = 4u; delta_bits = uvec3(9u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 9u));
+      e0.x |= int(extract_bits(blk, 44u, 1u)) << 10;
+      e1.y  = int(extract_bits(blk, 45u, 9u));
+      e0.y |= int(extract_bits(blk, 54u, 1u)) << 10;
+      e1.z  = int(extract_bits(blk, 55u, 9u));
+      e0.z |= int(extract_bits(blk, 64u, 1u)) << 10;
+      break;
+   case 6u: /* 01010: 11, delta 4,4,5, 2 subsets */
+      n_ep_bits = 11u; delta_bits = uvec3(4u, 4u, 5u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 4u));
+      e0.x |= int(extract_bits(blk, 39u, 1u)) << 10;
+      e2.z |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y  = int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 4u));
+      e0.y |= int(extract_bits(blk, 49u, 1u)) << 10;
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y  = int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 5u));
+      e0.z |= int(extract_bits(blk, 60u, 1u)) << 10;
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 4u));
+      e3.z |= int(extract_bits(blk, 69u, 1u)) << 1;
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 4u));
+      e3.z |= int(extract_bits(blk, 75u, 1u)) << 4;
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 7u: /* 01011: 12, delta 8,8,8, 1 subset */
+      n_part_bits = 0u; n_ep_bits = 12u; n_idx_bits = 4u; delta_bits = uvec3(8u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 8u));
+      e0.x |= int(reverse_bits(extract_bits(blk, 43u, 2u), 2u)) << 10;
+      e1.y  = int(extract_bits(blk, 45u, 8u));
+      e0.y |= int(reverse_bits(extract_bits(blk, 53u, 2u), 2u)) << 10;
+      e1.z  = int(extract_bits(blk, 55u, 8u));
+      e0.z |= int(reverse_bits(extract_bits(blk, 63u, 2u), 2u)) << 10;
+      break;
+   case 8u: /* 01110: 9, delta 5,5,5, 2 subsets */
+      n_ep_bits = 9u; delta_bits = uvec3(5u, 5u, 5u);
+      e0.x  = int(extract_bits(blk, 5u, 9u));
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 9u));
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 9u));
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 5u));
+      e3.y |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 5u));
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 5u));
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 5u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 5u));
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 9u: /* 01111: 16, delta 4,4,4, 1 subset */
+      n_part_bits = 0u; n_ep_bits = 16u; n_idx_bits = 4u; delta_bits = uvec3(4u);
+      e0.x  = int(extract_bits(blk, 5u, 10u));
+      e0.y  = int(extract_bits(blk, 15u, 10u));
+      e0.z  = int(extract_bits(blk, 25u, 10u));
+      e1.x  = int(extract_bits(blk, 35u, 4u));
+      e0.x |= int(reverse_bits(extract_bits(blk, 39u, 6u), 6u)) << 10;
+      e1.y  = int(extract_bits(blk, 45u, 4u));
+      e0.y |= int(reverse_bits(extract_bits(blk, 49u, 6u), 6u)) << 10;
+      e1.z  = int(extract_bits(blk, 55u, 4u));
+      e0.z |= int(reverse_bits(extract_bits(blk, 59u, 6u), 6u)) << 10;
+      break;
+   case 10u: /* 10010: 8, delta 6,5,5, 2 subsets */
+      n_ep_bits = 8u; delta_bits = uvec3(6u, 5u, 5u);
+      e0.x  = int(extract_bits(blk, 5u, 8u));
+      e3.y |= int(extract_bits(blk, 13u, 1u)) << 4;
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 8u));
+      e3.z |= int(extract_bits(blk, 23u, 1u)) << 2;
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 8u));
+      e3.z |= int(extract_bits(blk, 33u, 1u)) << 3;
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 6u));
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 5u));
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 5u));
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 6u));
+      e3.x  = int(extract_bits(blk, 71u, 6u));
+      break;
+   case 12u: /* 10110: 8, delta 5,6,5, 2 subsets */
+      n_ep_bits = 8u; delta_bits = uvec3(5u, 6u, 5u);
+      e0.x  = int(extract_bits(blk, 5u, 8u));
+      e3.z |= int(extract_bits(blk, 13u, 1u));
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 8u));
+      e2.y |= int(extract_bits(blk, 23u, 1u)) << 5;
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 8u));
+      e3.y |= int(extract_bits(blk, 33u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 5u));
+      e3.y |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 6u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 5u));
+      e3.z |= int(extract_bits(blk, 60u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 5u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 5u));
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 14u: /* 11010: 8, delta 5,5,6, 2 subsets */
+      n_ep_bits = 8u; delta_bits = uvec3(5u, 5u, 6u);
+      e0.x  = int(extract_bits(blk, 5u, 8u));
+      e3.z |= int(extract_bits(blk, 13u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 8u));
+      e2.z |= int(extract_bits(blk, 23u, 1u)) << 5;
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 8u));
+      e3.z |= int(extract_bits(blk, 33u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 5u));
+      e3.y |= int(extract_bits(blk, 40u, 1u)) << 4;
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 5u));
+      e3.z |= int(extract_bits(blk, 50u, 1u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 6u));
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 5u));
+      e3.z |= int(extract_bits(blk, 70u, 1u)) << 2;
+      e3.x  = int(extract_bits(blk, 71u, 5u));
+      e3.z |= int(extract_bits(blk, 76u, 1u)) << 3;
+      break;
+   case 16u: /* 11110: 6, direct, 2 subsets */
+      transformed = false; n_ep_bits = 6u; delta_bits = uvec3(6u);
+      e0.x  = int(extract_bits(blk, 5u, 6u));
+      e3.y |= int(extract_bits(blk, 11u, 1u)) << 4;
+      e3.z |= int(extract_bits(blk, 12u, 1u));
+      e3.z |= int(extract_bits(blk, 13u, 1u)) << 1;
+      e2.z |= int(extract_bits(blk, 14u, 1u)) << 4;
+      e0.y  = int(extract_bits(blk, 15u, 6u));
+      e2.y |= int(extract_bits(blk, 21u, 1u)) << 5;
+      e2.z |= int(extract_bits(blk, 22u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 23u, 1u)) << 2;
+      e2.y |= int(extract_bits(blk, 24u, 1u)) << 4;
+      e0.z  = int(extract_bits(blk, 25u, 6u));
+      e3.y |= int(extract_bits(blk, 31u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 32u, 1u)) << 3;
+      e3.z |= int(extract_bits(blk, 33u, 1u)) << 5;
+      e3.z |= int(extract_bits(blk, 34u, 1u)) << 4;
+      e1.x  = int(extract_bits(blk, 35u, 6u));
+      e2.y |= int(extract_bits(blk, 41u, 4u));
+      e1.y  = int(extract_bits(blk, 45u, 6u));
+      e3.y |= int(extract_bits(blk, 51u, 4u));
+      e1.z  = int(extract_bits(blk, 55u, 6u));
+      e2.z |= int(extract_bits(blk, 61u, 4u));
+      e2.x  = int(extract_bits(blk, 65u, 6u));
+      e3.x  = int(extract_bits(blk, 71u, 6u));
+      break;
+   default:
+      return uvec4(0u, 0u, 0u, 0x3c00u);
+   }
+
+   uint part = 0u;
+   uint n_subsets = 1u;
+   uint subset = 0u;
+   uint idx_base = 65u;
+   if (n_part_bits != 0u) {
+      part = extract_bits(blk, 77u, 5u);
+      n_subsets = 2u;
+      subset = (PARTITION_TABLE2[part] >> (texel * 2u)) & 3u;
+      idx_base = 82u;
+   }
+
+   ivec3 a, b;
+   if (transformed) {
+      int ep_mask = (1 << int(n_ep_bits)) - 1;
+      if (subset == 0u) {
+         a = e0;
+         b = ivec3(
+            (e0.x + sign_extend(e1.x, delta_bits.x)) & ep_mask,
+            (e0.y + sign_extend(e1.y, delta_bits.y)) & ep_mask,
+            (e0.z + sign_extend(e1.z, delta_bits.z)) & ep_mask
+         );
+      } else {
+         a = ivec3(
+            (e0.x + sign_extend(e2.x, delta_bits.x)) & ep_mask,
+            (e0.y + sign_extend(e2.y, delta_bits.y)) & ep_mask,
+            (e0.z + sign_extend(e2.z, delta_bits.z)) & ep_mask
+         );
+         b = ivec3(
+            (e0.x + sign_extend(e3.x, delta_bits.x)) & ep_mask,
+            (e0.y + sign_extend(e3.y, delta_bits.y)) & ep_mask,
+            (e0.z + sign_extend(e3.z, delta_bits.z)) & ep_mask
+         );
+      }
+   } else {
+      a = (subset == 0u) ? e0 : e2;
+      b = (subset == 0u) ? e1 : e3;
+   }
+
+   a = ivec3(
+      bc6h_unquantize(a.x, n_ep_bits, is_signed),
+      bc6h_unquantize(a.y, n_ep_bits, is_signed),
+      bc6h_unquantize(a.z, n_ep_bits, is_signed)
+   );
+   b = ivec3(
+      bc6h_unquantize(b.x, n_ep_bits, is_signed),
+      bc6h_unquantize(b.y, n_ep_bits, is_signed),
+      bc6h_unquantize(b.z, n_ep_bits, is_signed)
+   );
+
+   uint anchors = bptc_anchors_before(n_subsets, part, texel);
+   uint idx_off = idx_base + n_idx_bits * texel - anchors;
+   uint read_bits = n_idx_bits - (bptc_is_anchor(n_subsets, part, texel) ? 1u : 0u);
+   uint index = extract_bits(blk, idx_off, read_bits);
+
+   int rx = bptc_interpolate(a.x, b.x, index, n_idx_bits);
+   int ry = bptc_interpolate(a.y, b.y, index, n_idx_bits);
+   int rz = bptc_interpolate(a.z, b.z, index, n_idx_bits);
+
+   return uvec4(
+      bc6h_finish_unquantize(rx, is_signed),
+      bc6h_finish_unquantize(ry, is_signed),
+      bc6h_finish_unquantize(rz, is_signed),
+      0x3c00u
+   );
+}
+
+/* -------------------------------------------------------------------------
+ * BC7 (BPTC RGBA UNORM / SRGB)
+ * ------------------------------------------------------------------------- */
+
+uint bc7_expand(uint val, uint bits)
+{
+   return (val << (8u - bits)) | (val >> (2u * bits - 8u));
+}
+
+uvec4 decode_bc7(uvec4 blk, uint texel)
+{
+   uint b0 = blk.x & 0xffu;
+   if (b0 == 0u)
+      return uvec4(0u);
+
+   uint mode = uint(findLSB(b0));
+
+   uint n_subsets = 1u;
+   uint n_part_bits = 0u;
+   bool has_rot = false;
+   bool has_idx_sel = false;
+   uint color_bits = 0u;
+   uint alpha_bits = 0u;
+   bool has_ep_pbit = false;
+   bool has_sh_pbit = false;
+   uint idx_bits = 0u;
+   uint idx2_bits = 0u;
+
+   switch (mode) {
+   case 0u: n_subsets = 3u; n_part_bits = 4u; color_bits = 4u; has_ep_pbit = true; idx_bits = 3u; break;
+   case 1u: n_subsets = 2u; n_part_bits = 6u; color_bits = 6u; has_sh_pbit = true; idx_bits = 3u; break;
+   case 2u: n_subsets = 3u; n_part_bits = 6u; color_bits = 5u; idx_bits = 2u; break;
+   case 3u: n_subsets = 2u; n_part_bits = 6u; color_bits = 7u; has_ep_pbit = true; idx_bits = 2u; break;
+   case 4u: has_rot = true; has_idx_sel = true; color_bits = 5u; alpha_bits = 6u; idx_bits = 2u; idx2_bits = 3u; break;
+   case 5u: has_rot = true; color_bits = 7u; alpha_bits = 8u; idx_bits = 2u; idx2_bits = 2u; break;
+   case 6u: color_bits = 7u; alpha_bits = 7u; has_ep_pbit = true; idx_bits = 4u; break;
+   default: n_subsets = 2u; n_part_bits = 6u; color_bits = 5u; alpha_bits = 5u; has_ep_pbit = true; idx_bits = 2u; break;
+   }
+
+   uint off = mode + 1u;
+   uint part = extract_bits(blk, off, n_part_bits);
+   off += n_part_bits;
+
+   uint subset = 0u;
+   if (n_subsets == 2u)
+      subset = (PARTITION_TABLE2[part] >> (texel * 2u)) & 3u;
+   else if (n_subsets == 3u)
+      subset = (PARTITION_TABLE3[part] >> (texel * 2u)) & 3u;
+
+   uint rotation = 0u;
+   if (has_rot) {
+      rotation = extract_bits(blk, off, 2u);
+      off += 2u;
+   }
+
+   uint idx_sel = 0u;
+   if (has_idx_sel) {
+      idx_sel = extract_bits(blk, off, 1u);
+      off += 1u;
+   }
+
+   /* Extract only the 2 endpoints belonging to this pixel's subset. */
+   uint n_ep = n_subsets * 2u;
+   uint ep_idx0 = subset * 2u;
+   uint ep_idx1 = ep_idx0 + 1u;
+
+   uint r_base = off;
+   uint g_base = r_base + n_ep * color_bits;
+   uint b_base = g_base + n_ep * color_bits;
+   uint a_base = b_base + n_ep * color_bits;
+   uint p_base = a_base + n_ep * alpha_bits;
+
+   uvec4 ep0 = uvec4(
+      extract_bits(blk, r_base + ep_idx0 * color_bits, color_bits),
+      extract_bits(blk, g_base + ep_idx0 * color_bits, color_bits),
+      extract_bits(blk, b_base + ep_idx0 * color_bits, color_bits),
+      (alpha_bits > 0u) ? extract_bits(blk, a_base + ep_idx0 * alpha_bits, alpha_bits) : 255u
+   );
+   uvec4 ep1 = uvec4(
+      extract_bits(blk, r_base + ep_idx1 * color_bits, color_bits),
+      extract_bits(blk, g_base + ep_idx1 * color_bits, color_bits),
+      extract_bits(blk, b_base + ep_idx1 * color_bits, color_bits),
+      (alpha_bits > 0u) ? extract_bits(blk, a_base + ep_idx1 * alpha_bits, alpha_bits) : 255u
+   );
+
+   uint p_count = 0u;
+   uint p_extra = 0u;
+   if (has_ep_pbit) {
+      uint p0 = extract_bits(blk, p_base + ep_idx0, 1u);
+      uint p1 = extract_bits(blk, p_base + ep_idx1, 1u);
+      ep0.rgb = (ep0.rgb << 1u) | p0;
+      ep1.rgb = (ep1.rgb << 1u) | p1;
+      if (alpha_bits > 0u) {
+         ep0.a = (ep0.a << 1u) | p0;
+         ep1.a = (ep1.a << 1u) | p1;
+      }
+      p_count = n_ep;
+      p_extra = 1u;
+   } else if (has_sh_pbit) {
+      uint p = extract_bits(blk, p_base + subset, 1u);
+      ep0.rgb = (ep0.rgb << 1u) | p;
+      ep1.rgb = (ep1.rgb << 1u) | p;
+      if (alpha_bits > 0u) {
+         ep0.a = (ep0.a << 1u) | p;
+         ep1.a = (ep1.a << 1u) | p;
+      }
+      p_count = n_subsets;
+      p_extra = 1u;
+   }
+
+   uint c_total = color_bits + p_extra;
+   ep0.rgb = uvec3(
+      bc7_expand(ep0.r, c_total),
+      bc7_expand(ep0.g, c_total),
+      bc7_expand(ep0.b, c_total)
+   );
+   ep1.rgb = uvec3(
+      bc7_expand(ep1.r, c_total),
+      bc7_expand(ep1.g, c_total),
+      bc7_expand(ep1.b, c_total)
+   );
+   if (alpha_bits > 0u) {
+      uint a_total = alpha_bits + p_extra;
+      ep0.a = bc7_expand(ep0.a, a_total);
+      ep1.a = bc7_expand(ep1.a, a_total);
+   }
+
+   uint idx_base = p_base + p_count;
+   uint anchors = bptc_anchors_before(n_subsets, part, texel);
+   bool anchor = bptc_is_anchor(n_subsets, part, texel);
+
+   uint primary_off = idx_base + idx_bits * texel - anchors;
+   uint primary_read = idx_bits - (anchor ? 1u : 0u);
+   uint idx0 = extract_bits(blk, primary_off, primary_read);
+
+   uint idx1 = idx0;
+   if (idx2_bits > 0u) {
+      uint sec_off = idx_base + 16u * idx_bits - n_subsets + idx2_bits * texel - anchors;
+      uint sec_read = idx2_bits - (anchor ? 1u : 0u);
+      idx1 = extract_bits(blk, sec_off, sec_read);
+   }
+
+   uint color_idx = (idx_sel != 0u) ? idx1 : idx0;
+   uint color_idx_bits = (idx_sel != 0u) ? idx2_bits : idx_bits;
+   uint alpha_idx = (idx2_bits > 0u && idx_sel == 0u) ? idx1 : idx0;
+   uint alpha_idx_bits = (idx2_bits > 0u && idx_sel == 0u) ? idx2_bits : idx_bits;
+
+   uvec4 res = uvec4(
+      uint(bptc_interpolate(int(ep0.r), int(ep1.r), color_idx, color_idx_bits)),
+      uint(bptc_interpolate(int(ep0.g), int(ep1.g), color_idx, color_idx_bits)),
+      uint(bptc_interpolate(int(ep0.b), int(ep1.b), color_idx, color_idx_bits)),
+      uint(bptc_interpolate(int(ep0.a), int(ep1.a), alpha_idx, alpha_idx_bits))
+   );
+
+   if (rotation == 1u) {
+      uint t = res.r; res.r = res.a; res.a = t;
+   } else if (rotation == 2u) {
+      uint t = res.g; res.g = res.a; res.a = t;
+   } else if (rotation == 3u) {
+      uint t = res.b; res.b = res.a; res.a = t;
+   }
+
+   return res;
+}
+
+/* -------------------------------------------------------------------------
+ * Entry Point
+ * ------------------------------------------------------------------------- */
+
+void main()
+{
+   uvec3 gid = gl_GlobalInvocationID;
+   if (gid.x >= pc.extent.x || gid.y >= pc.extent.y || gid.z >= pc.extent.z)
+      return;
+
+   uvec3 dst = pc.dst_offset.xyz + gid;
+   uint lx = dst.x & 3u;
+   uint ly = dst.y & 3u;
+   uint texel = ly * 4u + lx;
+
+#if BC_DIM == 1
+   uvec4 blk = texelFetch(src_tex, ivec2(int(dst.x >> 2u), int(dst.z)), 0);
+#elif BC_DIM == 2
+   uvec4 blk = texelFetch(src_tex, ivec3(int(dst.x >> 2u), int(dst.y >> 2u), int(dst.z)), 0);
+#elif BC_DIM == 3
+   uvec4 blk = texelFetch(src_tex, ivec3(int(dst.x >> 2u), int(dst.y >> 2u), int(dst.z)), 0);
+#endif
+
+   uvec4 out_px = uvec4(0u);
+   if (BC_FMT == BC_FMT_BC1) {
+      out_px = decode_bc1(blk, texel);
+   } else if (BC_FMT == BC_FMT_BC2) {
+      out_px = decode_bc2(blk, texel);
+   } else if (BC_FMT == BC_FMT_BC3) {
+      out_px = decode_bc3(blk, texel);
+   } else if (BC_FMT == BC_FMT_BC4_UNORM) {
+      out_px = uvec4(decode_rgtc_unorm16(blk.x, blk.y, texel), 0u, 0u, 65535u);
+   } else if (BC_FMT == BC_FMT_BC4_SNORM) {
+      out_px = uvec4(decode_rgtc_snorm16(blk.x, blk.y, texel), 0u, 0u, 32767u);
+   } else if (BC_FMT == BC_FMT_BC5_UNORM) {
+      out_px = uvec4(decode_rgtc_unorm16(blk.x, blk.y, texel),
+                     decode_rgtc_unorm16(blk.z, blk.w, texel), 0u, 65535u);
+   } else if (BC_FMT == BC_FMT_BC5_SNORM) {
+      out_px = uvec4(decode_rgtc_snorm16(blk.x, blk.y, texel),
+                     decode_rgtc_snorm16(blk.z, blk.w, texel), 0u, 32767u);
+   } else if (BC_FMT == BC_FMT_BC6H_UFLOAT) {
+      out_px = decode_bc6h(blk, texel, false);
+   } else if (BC_FMT == BC_FMT_BC6H_SFLOAT) {
+      out_px = decode_bc6h(blk, texel, true);
+   } else if (BC_FMT == BC_FMT_BC7) {
+      out_px = decode_bc7(blk, texel);
+   }
+
+#if BC_DIM == 1
+   imageStore(dst_img, ivec2(int(dst.x), int(dst.z)), out_px);
+#elif BC_DIM == 2
+   imageStore(dst_img, ivec3(int(dst.x), int(dst.y), int(dst.z)), out_px);
+#elif BC_DIM == 3
+   imageStore(dst_img, ivec3(int(dst.x), int(dst.y), int(dst.z)), out_px);
+#endif
+}

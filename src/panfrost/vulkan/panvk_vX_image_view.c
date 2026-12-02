@@ -15,6 +15,7 @@
 #include "vk_log.h"
 #include "vk_ycbcr_conversion.h"
 
+#include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -410,6 +411,32 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
          .image = &image->planes[1].image,
          .plane_idx = 0,
       };
+   }
+
+   /* Emulated BC formats decode raw blocks (plane 0) into an uncompressed
+    * backing plane (plane 1). Sampled BC views read plane 1 using the
+    * uncompressed emulation format, while block-texel uncompressed views
+    * (e.g. R32G32_UINT / R32G32B32A32_UINT) keep reading plane 0. */
+   if (panvk_image_is_emulated_bc(image) &&
+       panvk_format_is_bc(view->vk.view_format)) {
+      view->pview.planes[0] = (struct pan_image_plane_ref){
+         .image = &image->planes[1].image,
+         .plane_idx = 0,
+      };
+      view->pview.format =
+         vk_format_to_pipe_format(panvk_bc_emulation_format(view->vk.view_format));
+
+      if (panvk_bc_needs_rgb1_swizzle(view->vk.view_format)) {
+         static const unsigned char rgb1[4] = {
+            PIPE_SWIZZLE_X,
+            PIPE_SWIZZLE_Y,
+            PIPE_SWIZZLE_Z,
+            PIPE_SWIZZLE_1,
+         };
+         unsigned char composed[4];
+         util_format_compose_swizzles(rgb1, view->pview.swizzle, composed);
+         memcpy(view->pview.swizzle, composed, sizeof(composed));
+      }
    }
 
    /* We need to patch the view format when the image contains both

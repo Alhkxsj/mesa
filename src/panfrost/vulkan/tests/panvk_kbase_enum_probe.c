@@ -1596,6 +1596,13 @@ run_probe(const char *library, bool live, bool csf_mode, bool memory_mode, bool 
                   features.shaderResourceMinLod &&
                   features.variableMultisampleRate);
             optional -= 13;
+#ifdef PANVK_HAS_BC_EMU
+            if (!getenv("PANVK_KBASE_BC_EMULATION") ||
+                strcmp(getenv("PANVK_KBASE_BC_EMULATION"), "0") != 0) {
+               CHECK(features.textureCompressionBC);
+               optional -= 1;
+            }
+#endif
          }
          uint32_t family_count = 0;
          GetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);

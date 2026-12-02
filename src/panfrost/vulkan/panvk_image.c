@@ -16,6 +16,7 @@
 #include "pan_props.h"
 
 #include "panvk_android.h"
+#include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
@@ -83,6 +84,9 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
 static unsigned
 get_plane_count(struct panvk_image *image)
 {
+   if (panvk_image_is_emulated_bc(image))
+      return 2;
+
    bool combined_ds = vk_format_aspects(image->vk.format) ==
                       (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 
@@ -145,6 +149,10 @@ select_plane_pfmt(struct panvk_image *image, uint64_t mod, unsigned plane)
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(image->vk.base.device->physical);
    unsigned arch = pan_arch(phys_dev->kmod.dev->props.gpu_id);
+   if (panvk_image_is_emulated_bc(image) && plane == 1)
+      return vk_format_to_pipe_format(
+         panvk_bc_emulation_format(image->vk.format));
+
    if (panvk_image_is_planar_depth_stencil(image)) {
       return plane > 0 ? select_stencil_plane_pfmt(image)
                        : select_depth_plane_pfmt(image, mod);
@@ -260,7 +268,9 @@ panvk_image_can_use_mod(struct panvk_image *image,
       .nr_slices = image->vk.mip_levels,
    };
 
-   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+   const uint8_t test_planes =
+      panvk_image_is_emulated_bc(image) ? 1 : image->plane_count;
+   for (uint8_t plane = 0; plane < test_planes; plane++) {
       iprops.format = select_plane_pfmt(image, mod, plane);
       iprops.extent_px = (struct pan_image_extent){
          .width = vk_format_get_plane_width(image->vk.format, plane,
@@ -482,13 +492,35 @@ panvk_image_init_layouts(struct panvk_image *image,
       };
    } else {
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+         uint64_t plane_mod = image->vk.drm_format_mod;
+         const struct pan_mod_handler *plane_mod_handler = mod_handler;
          const enum pipe_format pfmt =
-            select_plane_pfmt(image, image->vk.drm_format_mod, plane);
+            select_plane_pfmt(image, plane_mod, plane);
+
+         /* Plane 1 of an emulated BC image holds GPU-decoded uncompressed
+          * texels and is always viewed with its native uncompressed format, so
+          * use U-interleaved tiling whenever the hardware supports it. */
+         if (panvk_image_is_emulated_bc(image) && plane == 1 &&
+             image->vk.image_type != VK_IMAGE_TYPE_1D && !PANVK_DEBUG(LINEAR)) {
+            struct pan_image_props test_props =
+               get_pan_image_props(&image->vk, pfmt, plane, false);
+            test_props.modifier = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+            struct pan_image_usage test_usage = {
+               .bind = PAN_BIND_SAMPLER_VIEW | PAN_BIND_STORAGE_IMAGE,
+            };
+            if (pan_image_test_props(&phys_dev->kmod.dev->props, &test_props,
+                                     &test_usage) != PAN_MOD_NOT_SUPPORTED) {
+               plane_mod = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+               plane_mod_handler = pan_mod_get_handler(arch, plane_mod);
+            }
+         }
+
          image->planes[plane].image = (struct pan_image){
             .props =
                get_pan_image_props(&image->vk, pfmt, plane, should_checksum),
-            .mod_handler = mod_handler,
+            .mod_handler = plane_mod_handler,
          };
+         image->planes[plane].image.props.modifier = plane_mod;
       }
    }
 
@@ -580,6 +612,12 @@ panvk_image_pre_mod_select_meta_adjustments(struct panvk_image *image)
       image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
    }
+
+   if (panvk_image_is_emulated_bc(image)) {
+      image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   }
 }
 
 static void
@@ -594,6 +632,9 @@ panvk_image_post_mod_select_meta_adjustments(struct panvk_image *image)
        !drm_is_afbc(image->vk.drm_format_mod)) {
       image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
    }
+
+   if (panvk_image_is_emulated_bc(image))
+      image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 }
 
 static uint64_t

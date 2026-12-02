@@ -27,6 +27,7 @@
 #include "vk_physical_device.h"
 #include "vk_util.h"
 
+#include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -912,6 +913,10 @@ format_is_supported(struct panvk_physical_device *physical_device,
    /* Compressed formats (ID < 32) are optional. We need to check against
     * the supported formats reported by the GPU. */
    if (util_format_is_compressed(pfmt)) {
+      if (panvk_pipe_format_is_bc(pfmt) &&
+          panvk_physical_device_emulates_bc(physical_device))
+         return true;
+
       uint32_t supported_compr_fmts =
          pan_query_compressed_formats(&physical_device->kmod.dev->props);
 
@@ -981,7 +986,9 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
    if (fmt.bind & PAN_BIND_DEPTH_STENCIL)
       features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   if (features != 0)
+   if (features != 0 &&
+       !(panvk_format_is_bc(format) &&
+         panvk_physical_device_emulates_bc(physical_device)))
       features |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
 
    return features;
@@ -1180,17 +1187,24 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
 {
    VK_FROM_HANDLE(panvk_physical_device, physical_device, physicalDevice);
 
+   const bool emulated_bc =
+      panvk_format_is_bc(format) &&
+      panvk_physical_device_emulates_bc(physical_device);
+
    VkFormatFeatureFlags2 tex =
       get_image_format_features(physical_device, format);
+   VkFormatFeatureFlags2 linear_tex = emulated_bc ? 0 : tex;
    VkFormatFeatureFlags2 buffer =
       get_buffer_format_features(physical_device, format);
 
    VkFormatFeatureFlags tex_legacy = vk_format_features2_to_features(tex);
+   VkFormatFeatureFlags linear_tex_legacy =
+      vk_format_features2_to_features(linear_tex);
    VkFormatFeatureFlags buffer_legacy =
       vk_format_features2_to_features(buffer);
 
    pFormatProperties->formatProperties = (VkFormatProperties){
-      .linearTilingFeatures = tex_legacy,
+      .linearTilingFeatures = linear_tex_legacy,
       .optimalTilingFeatures = tex_legacy,
       .bufferFeatures = buffer_legacy,
    };
@@ -1198,7 +1212,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    VkFormatProperties3 *formatProperties3 =
       vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
    if (formatProperties3) {
-      formatProperties3->linearTilingFeatures = tex;
+      formatProperties3->linearTilingFeatures = linear_tex;
       formatProperties3->optimalTilingFeatures = tex;
       formatProperties3->bufferFeatures = buffer;
    }
@@ -1214,7 +1228,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list->pDrmFormatModifierProperties,
                               &list->drmFormatModifierCount);
 
-      if (tex &&
+      if (tex && !emulated_bc &&
           physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
@@ -1249,7 +1263,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list2->pDrmFormatModifierProperties,
                               &list2->drmFormatModifierCount);
 
-      if (tex &&
+      if (tex && !emulated_bc &&
           physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
@@ -1312,6 +1326,22 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
    VkImageUsageFlags all_usage = info->usage | stencil_usage;
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(info->format);
+
+   const bool emulated_bc =
+      panvk_format_is_bc(info->format) &&
+      panvk_physical_device_emulates_bc(physical_device);
+
+   if (emulated_bc) {
+      if (info->tiling != VK_IMAGE_TILING_OPTIMAL)
+         goto unsupported;
+      if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+         goto unsupported;
+      if (all_usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                       VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+         goto unsupported;
+   }
 
    if (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
       if (!physical_device->vk.supported_features.sparseBinding)

@@ -80,6 +80,26 @@ panvk_deps = []
 panvk_flags = []
 panvk_per_arch_libs = []
 
+if prog_glslang.found()
+  panvk_flags += '-DPANVK_HAS_BC_EMU=1'
+  panvk_bc_spv_headers = []
+  foreach dim : ['1', '2', '3']
+    panvk_bc_spv_headers += custom_target(
+      'panvk_bc_decode_@0@d_spv.h'.format(dim),
+      input : files('panvk_bc_decode.comp'),
+      output : 'panvk_bc_decode_@0@d_spv.h'.format(dim),
+      command : [
+        prog_glslang, '-V', '-S', 'comp', '-x', '-DBC_DIM=@0@'.format(dim),
+        '-o', '@OUTPUT@', '@INPUT@',
+        glslang_quiet, glslang_depfile,
+      ],
+      depfile : 'panvk_bc_decode_@0@d_spv.h.d'.format(dim),
+    )
+  endforeach
+  libpanvk_files += files('panvk_bc_decode_spv.c')
+  libpanvk_files += panvk_bc_spv_headers
+endif
+
 bifrost_archs = [6, 7]
 bifrost_inc_dir = ['bifrost']
 bifrost_files = [
@@ -135,6 +155,7 @@ common_per_arch_files = [
   'panvk_vX_cmd_draw.c',
   'panvk_vX_cmd_frame_shaders.c',
   'panvk_vX_cmd_meta.c',
+  'panvk_vX_meta_bc_decode.c',
   'panvk_vX_cmd_push_constant.c',
   'panvk_vX_descriptor_buffer.c',
   'panvk_vX_descriptor_set.c',
@@ -423,7 +444,7 @@ if with_tests and panfrost_kmds.contains('kbase')
     include_directories: [inc_include, inc_src, inc_panfrost, include_directories('csf')],
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
                    idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
-    c_args: [no_override_init_args, '-UNDEBUG', '-DPAN_ARCH=13',
+    c_args: [no_override_init_args, panvk_flags, '-UNDEBUG', '-DPAN_ARCH=13',
              '-ffunction-sections', '-fdata-sections'],
     link_args: [ld_args_gc_sections, '-Wl,--wrap=open', '-Wl,--wrap=open64',
                 '-Wl,--wrap=close'],
@@ -459,7 +480,7 @@ if with_tests and panfrost_kmds.contains('kbase')
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
                    idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
     link_with: [libpanfrost_lib, libpanfrost_shared],
-    c_args: [no_override_init_args, '-UNDEBUG', '-DPAN_ARCH=13',
+    c_args: [no_override_init_args, panvk_flags, '-UNDEBUG', '-DPAN_ARCH=13',
              '-DPANVK_KBASE_TIMELINE_TEST_USE_REAL_KMOD_FLUSH',
              '-ffunction-sections', '-fdata-sections'],
     link_args: [ld_args_gc_sections, '-Wl,--wrap=panvk_kbase_open_device',
@@ -509,7 +530,7 @@ if with_tests and panfrost_kmds.contains('kbase')
       files('tests/panvk_kbase_enum_probe.c', 'tests/panvk_kbase_icd_guard.c'),
       include_directories: [inc_include, inc_src, inc_panfrost],
       dependencies: [idep_mesautil, dep_dl, dep_thread],
-      c_args: [no_override_init_args, '-UNDEBUG', '-U_FILE_OFFSET_BITS'],
+      c_args: [no_override_init_args, panvk_flags, '-UNDEBUG', '-U_FILE_OFFSET_BITS'],
       link_args: ['-Wl,--export-dynamic'],
     )
     test('panvk_kbase_enum_probe_cpu', kbase_enum_probe,

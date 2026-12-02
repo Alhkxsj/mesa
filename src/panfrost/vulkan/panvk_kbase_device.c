@@ -462,7 +462,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->fragmentStoresAndAtomics =
          api12 || kbase_experiment("fragmentStoresAndAtomics");
       /* Batch 3: core 1.0 rendering & compression features (G925 HW native;
-       * BC remains false because G925 hardware reports BC=0). */
+       * BC1–BC7 is emulated on GPU compute under api14 when HW lacks BC). */
       features->fullDrawIndexUint32 = api12;
       features->imageCubeArray = api12;
       features->sampleRateShading = api12;
@@ -475,6 +475,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->alphaToOne = api14;
       features->textureCompressionETC2 = api12;
       features->textureCompressionASTC_LDR = api12;
+      features->textureCompressionBC = api14 && panvk_kbase_bc_emu_enabled();
       features->occlusionQueryPrecise = api12;
       features->pipelineStatisticsQuery = api14;
       features->geometryShader = api14;
@@ -740,6 +741,26 @@ panvk_kbase_physical_device_setup(struct panvk_physical_device *device)
          props->timestamp_frequency ? 1e9 / props->timestamp_frequency : 0;
       props->gpu_can_query_timestamp = props->timestamp_frequency != 0;
    }
+}
+
+bool
+panvk_kbase_bc_emu_enabled(void)
+{
+#ifndef PANVK_HAS_BC_EMU
+   return false;
+#else
+   if (kbase_experiment("apiVersion1.0") ||
+       kbase_experiment("apiVersion1.1") ||
+       kbase_experiment("apiVersion1.2") ||
+       kbase_experiment("apiVersion1.3"))
+      return false;
+
+   const char *env = getenv("PANVK_KBASE_BC_EMULATION");
+   if (env && !strcmp(env, "0"))
+      return false;
+
+   return true;
+#endif
 }
 
 void
