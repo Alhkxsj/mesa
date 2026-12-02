@@ -6,15 +6,32 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-9`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-10`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `01860bed5d73c2aca7d07bb414778d591a25d0f368dc53a1647b71d019d333a1`（21,106,136 bytes，对应提交 `27f6854`） |
-| 同期调试版（`-O0`） | `a5df65f00fcca0791f7a5127c9290eafe137ec5cc1ea7f99a0ecc18011d950d5`（129,000,080 bytes） |
+| 当前 Pin（`-O3` 性能版） | `cbc0a43ffd59e6f929d4e2d31f4ed6af8e25b6556a2946cc79d6b64ef6fdeb4b`（21,105,784 bytes，对应提交 `738cb46`） |
+| 同期调试版（`-O0`） | `5ccd660a8e151d54fb20b283e7e70281a760491aa484ba4ea9d26d1874473a8e` |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → **`01860bed…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → **`cbc0a43f…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`27f6854` / `20261202-9`）
+### 当前安装包（`738cb46` / `20261202-10`）
+
+本版相对上一版（`01860bed…` / `20261202-9`）的核心增量（**Zink / Timeline / kbase / WSI 性能与高吞吐环回优化**）：
+
+1. **Timeline 信号/等待与 kbase CSF 热路径重构（`738cb46`）**：
+   - 将 `panvk_kbase_timeline.c` 中每次提交的 `calloc + thrd_create + thrd_detach` 与每次等待的 `eventfd2 + ppoll + close` 替换为按设备懒启动的常驻单一 watcher 线程 + watch 节点复用池 + 渐进退避 condvar（`50–500 µs`）及 `timeline_wait()` 直接 payload 自旋快路径（`clone3` `996 → 12`、`madvise` `996 → 0`、`eventfd2` `491 → 0`）；
+   - 追踪 `last_signal_queue`，同队列有序 timeline 信号免发冗余前值 `SYNC_WAIT64` 与每帧 `KBASE_IOCTL_CS_EVENT_SIGNAL`（`ioctl` 总数下降 **69%**：`930 → 290/s`）；将有序 `timeline_signals` 直接融合到末波 `COMPUTE` 条目尾部并把 `kbase_flush_caches()` 提至批量循环外，独立 noop `signal_entry` 跳过前置缓存冲刷；
+   - `kbase_csf_wait()` 改为无锁原子读 `published_target`（消除与 `kbase_csf_submit()` 的 `ctx->lock` 竞争）与 `50–1000 µs` 渐进 `ppoll` 退避，并在多页 CSF 环形缓冲上保留 1 页余量（4 KB），修复高频提交环回时的硬件 `CS_FATAL (0x40)`；
+   - `wsi/x11` 移除非 IO 一致性 kbase 交换链上冗余的第二次 `DMA_BUF_IOCTL_SYNC`（`END|READ`，单帧 sync 从 ~950 µs 降至 ~150–250 µs），并为 kbase `IMMEDIATE`/`MAILBOX` 分配 4 缓冲 + 单帧在途 X11 节流与最新帧替换。
+   - **实测门禁（`-O0` Debug & 安装态 `-O3` 双构建）**：
+     - `pan-kmod-host`：**87/87 OK（debug + opt）**；
+     - `dEQP-VK.synchronization.basic.*`：**24/24 supported Pass（0 Fail）**（含 65,536 次高频环回的 `timeline_semaphore.chain`）；
+     - `dEQP-VK.synchronization2.basic.*`：**18/18 supported Pass（0 Fail）**；
+     - `dEQP-VK.synchronization{,2}.timeline_semaphore.device_host.write_*`：**329/329 + 329/329 supported Pass（0 Fail）**；
+     - `timestamp-queues 64`：**64/64 PASS（`failures=0/7`）**；`present-draw-probe 2000`：**`readback_fail=0/2000`**；`run-acceptance.sh --check` OK；
+     - **实机性能定位结论**：原生 Vulkan `vkmark 640×480` 达 **22,613 FPS（0.044 ms/帧）**；Zink 在 **1920×1080 Full HD** 下 `build`/`shading phong` **776 FPS**、`jellyfish` **683 FPS**、`shadow` **580 FPS**；`glmark2 640×480` 在 Termux:X11 上约 **900–1,040 FPS** 的剩余固定上限经 `strace`/`perf` 实证来自 `libGLX_mesa` 每帧同步 `XGetGeometry` 往返阻塞单线程 Termux:X11，以及内核 `mcu_shader_pwroff_timeout_ns=10000`（10 µs）在 `glFinish()` 间隔触发的硬件 MCU 下电唤醒代价——接入原生 Wayland WSI（无 `XGetGeometry` 与 X11 像素拷贝）将直接绕开该 X11 瓶颈。
+
+### 上一版（`01860bed…` / `20261202-9`）已合入的核心特性
 
 本版相对上一版（`85599ddf…` / `20261202-8`）的核心增量（**路线 B 收尾**）：
 
