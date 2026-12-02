@@ -1,20 +1,41 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-02）
+# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-03）
 
 ## 1. 当前交付身份
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261202-13`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `f526c98224651a845e9feda3ae2b4f829f387a1581e973aa6eca3e056f3037d0`（22,514,528 bytes，对应提交 `53cd67d`） |
-| 同期调试版（`-O0`） | `af74742b33c4f76d52df681e9f5f2da9bbc8cf0d6b4d532b63771e13555e6cfd` |
+| 当前 Pin（`-O3` 性能版） | `4d6dc93f169d8b5d3b7a33ca9c2c61b1b8ff44eeb0f85cf1495a5922d176d31c`（22,514,728 bytes，对应提交 `8303587`） |
+| 同期调试版（`-O0`） | `1e54213832afd33174a15deaecc730f438621a714564213d6c12e9461795ebce` |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`45ba337b…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`f80b4007…`）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → **`f526c982…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → **`4d6dc93f…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`53cd67d` / `20261202-13`）
+### 当前安装包（`8303587` / `20261203-1`）
+
+本版相对上一版（`f526c982…` / `20261202-13`）的核心增量（**Anland / Wayland 零拷贝闭环修复 + Zink/PanVK/kbase 吞吐压榨**）：
+
+1. **修复 DRM-less Wayland / X11 EGL `kopper` 零拷贝路径（`8303587`）**：
+   - 修复 `src/egl/drivers/dri2/platform_wayland.c` 与 `egl_dri2.c` 在无 DRM render node（Mali kbase / Anland）环境下初始化失败后清零 `Options.Zink` 并静默退回 `wl_shm` CPU 拷像素（~480 FPS）的上游缺陷：对 `dri2_dpy->kopper && dri2_dpy->fd_render_gpu < 0` 允许走无 DRM fd 的 `dri2_setup_device(disp, true)` 并保留 `Options.Zink` 走 `dri2_wl_kopper_display_vtbl`（`VK_KHR_wayland_surface` + `zwp_linux_dmabuf_v1` 零拷贝，自动协商 ARM AFBC 16×16 YTR SP / U-interleaved / LINEAR）；
+   - 补齐 `dri2_wl_kopper_display_vtbl` 遗漏的 `.swap_interval = dri2_wl_swap_interval`，使 Wayland EGL `eglSwapInterval(0)` 正确切换 Vulkan swapchain 呈现模式；
+   - 修复 `src/egl/drivers/dri2/platform_x11.c` 在 `dri3_x11_connect` 之前尚未调用 `dri2_detect_swrast_kopper` 及 `fd_render_gpu < 0` 导致无 DRM render node 时 X11 EGL 回退 `swrast` 的缺陷。
+2. **消除 Zink / PanVK / kbase / WSI 吞吐瓶颈（`8303587`）**：
+   - **Wayland KCPU sync_file fence 默认直通**：`panvk_wsi.c` 解耦全局 X11 `PANVK_KBASE_DRI3=raw` 与 `panvk_wsi_kcpu_fences_enabled()`，使 Wayland 在默认系统环境下自动通过 `KCPU sync_file` + `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 移交 GPU 完成同步，彻底消除每帧主线程同步 `WaitForFences`；
+   - **消除 Zink `kopper` 双重限流与 `zfq0` futex 乒乓**：`src/gallium/frontends/dri/kopper.c` 对真实 Vulkan swapchain 窗口（`drawable->is_window`）使用 `__DRI2_NOTHROTTLE_SWAPBUFFER`，交由 Vulkan WSI 的 `vkAcquireNextImageKHR` + `swapchain->fences[image_index]` 执行自然 N 帧流水线限流（消除 1 帧 `throttle_fence` 锁死与 GPU 降频）；`src/gallium/drivers/zink/zink_screen.c` 对 `VK_DRIVER_ID_MESA_PANVK` 默认关闭 `threaded_submit`（除非显式设置 `GALLIUM_THREAD`），消除 13 µs doorbell 提交被丢给 `zfq0` 带来的 ~500 µs futex 往返；
+   - **压缩 `kbase_csf_wait` 与 `timeline_watcher` CPU 开销**：`kbase_csf.c` 新增 `abs_timeout_ns == 0 && !diag` 无锁/零 `clock_gettime`/零 `getenv` 极速轮询路径，并在阻塞自旋中每 16 次迭代采样一次时钟；`panvk_kbase_timeline.c` 在 ARM64 用户态缓存维护下对 `timeline_read_payload` 直接内联 `dc civac + dsb sy`，并将 `panvk:tlwatch` 改为本地无锁 `pending` 轮询 + 仅在存在真实阻塞等待者或跨队列 GPU 等待时短自旋（消除无等待者时 46.9% Cortex-X4 大核空转与 `seqno_map` 缓存行争用）。
+   - **实测门禁与性能跃升（安装态默认环境，无 `LD_LIBRARY_PATH` / 无 `VK_DRIVER_FILES` / 无额外 hack）**：
+     - `pan-kmod-host`：**87/87 OK（debug + opt 双构建）**；
+     - `dEQP-VK.synchronization.basic.*` **24/24**、`synchronization2.basic.*` **18/18**、`synchronization{,2}.timeline_semaphore.device_host.write_*` **329/329 + 329/329**（`-O0` & `-O3`，0 Fail）；
+     - **Anland 合成器侧（`SURFACELESS_MESA` + Zink + PanVK）**：67 种 dma-buf 格式 + 全部 8 种 Mali modifiers（含 10-bit `AB30`）；外部 `/dev/dma_heap/system` dma-buf 导入 FBO 渲染（65,536/65,536 PASS）、客户端导出→合成器采样→Android Surface 双跳零拷贝（65,536/65,536 PASS）、`EGL_ANDROID_native_fence_sync` 导出/导入（PASS）；
+     - **Wayland 零拷贝（`800×600`）**：`clear` 从 **480.7 → 8,737–12,635 FPS（最高 26.3×）**，`phong`（5,000 三角形）从 **432.4 → 7,036–8,980 FPS（最高 20.8×）**，`dmabuf=100% / shm=0`（自动协商 AFBC `0x800000000000051`，合成器 EGL 采样像素 `0xffbf8040` 精确匹配）；GPU 频率由 404 MHz 拉升至 **1,326–1,430 MHz**；标准 `weston --backend=headless` 496.5 FPS PASS；
+     - **Termux:X11 Zink `glmark2`（`mailbox`）**：GLX 4.6 Score **778 → 3,772（4.85×，`build` 3,331 / `clear` 4,024 / `shading phong` 3,964 FPS）**；EGL 3.2 `glmark2-es2` Score **575 → 3,692（6.42×，`build` 3,300 / `clear` 3,924 / `shading phong` 3,857 FPS）**；
+     - **回归**：`timestamp-queues 64` **64/64 PASS（`failures=0/7`）**、`present-draw-probe 2000` **`readback_fail=0/2000`**、`vkmark xcb mailbox` **16,809 分（`cube` 16,932 / `clear` 16,687 FPS）**、`glxinfo -B` **OpenGL 4.6 Core/Compat + GLES 3.2**、`run-acceptance.sh --check` OK。
+
+### 上一版（`f526c982…` / `20261202-13`）已合入的核心特性
 
 本版相对上一版（`c495ab3b…` / `20261202-12`）的核心增量（**路线 A 第二阶段收尾：`tessellationShader` 完整落地，Zink 正式解锁桌面 OpenGL 4.6 与 OpenGL ES 3.2**）：
 
