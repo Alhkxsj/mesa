@@ -9,7 +9,7 @@
 | 顺序 | 事项 | 当前状态 | 已完成部分 | 尚未完成 / 必须补齐的残留项 |
 |---:|---|---|---|---|
 | **1** | **Anland 真机接入 + Wayland 零拷贝闭环** | **部分完成（缺真机实测）** | 驱动侧 `VK_KHR_wayland_surface` + `VK_EXT_image_drm_format_modifier` + DRM-less EGL `kopper` 零拷贝 + KCPU `sync_file` 已全部落地；自建 Wayland 合成器（`8,737–12,635 FPS`，AFBC 零拷贝）与 `SURFACELESS_MESA` + `/dev/dma_heap/system`（65,536/65,536 PASS）及 `anland-mali-mtk.patch` 原生库编译链接已验通 | **必须补齐**：① 将 `/home/zl/github/anland-mali-mtk.patch` 打入 Anland 仓库并完成 Android Consumer Gradle APK 构建安装；② 在 Android 端启动 Anland，使 `/run/display.sock`（当前仍为 0 字节占位文件）成为真实 UNIX socket；③ 在真实 Anland 合成器 + 桌面（Mutter/KWin 等）下端到端实测显示、AFBC/modifier 协商、窗口缩放、屏幕旋转重连与真实 Zink/Vulkan 帧率 |
-| **2** | **Zink + PanVK / Compute 帧率与带宽压榨** | **进行中（图形已突破，Compute 待深挖）** | Wayland 零拷贝 `8,737–12,635 FPS`；Termux:X11 Zink `glmark2` **778 → 8,025（+931%）**、`glmark2-es2` **575 → 7,613**；修复 G925 `num_registers_per_core` + 激活天玑 9400 SLC (`group 6`, 命中率 `28 → 5,397`) + 驱动内部 ACE-Lite（提交延迟 `11.38 → 3.62 µs`）；Geekbench 6 Vulkan Compute **13,364 → 15,043（SLC 单测）/ 14,751（终态组合 `7000032`）** | **必须补齐**：① 拉齐 Geekbench 6 Vulkan Compute 与闭源 25,913 的剩余差距（优先合入下方上游 Compute/编译器优化 `a0d59380`、`1fe05a79`、`aa0c6515`，并核查 WLS cmdbuf 复用、Valhall `ls` 访存优化及内部 ACE-Lite 在大算力场景下的轻微波动）；② 在真机 Anland 跑通后复测真实桌面与 Zink `glmark2` 满载分数 |
+| **2** | **Zink + PanVK / Compute 帧率与带宽压榨** | **进行中（上游 58 笔已全合，Compute 再刷新纪录）** | Wayland 零拷贝 `8,737–12,635 FPS`；Termux:X11 Zink `glmark2` **778 → 8,025**、`glmark2-es2` **575 → 7,613**；修复 G925 `num_registers_per_core` + 天玑 9400 SLC (`group 6`, 命中率 `28 → 5,397`) + 驱动内部 ACE-Lite + 上游 P0/P1/3A/3B 全套（58 笔，含 `pan_compute_max_threads_per_core` 2048、CSE 访存向量化、`fpow`→`fmul`、`VK_EXT_descriptor_buffer`、`GL_KHR_shader_subgroup`、`maxUniformBufferRange=2GiB`）；Geekbench 6 Vulkan Compute **13,364 → 15,195（`7000075`，Feature +13.1% / Particle 39,489）**，终态 `20261203-3` 已上传 `7000140` | **必须补齐**：① 若需继续逼近闭源 25,913，深入分析 Valhall `ls` 周期瓶颈、cmdbuf WLS 复用与 shader ISA 调优；② 在真机 Anland 跑通后复测真实桌面与 Zink `glmark2` 满载分数 |
 | **3** | **真实重负载兼容与性能（DXVK / Wine / 模拟器 / 桌面 GL）+ BC1–BC7 透明软解** | **待启动** | Vulkan 1.4（85/86 提升扩展）+ OpenGL 4.6 / GLES 3.2 已就绪 | ① 实测 DXVK / Box64+Wine / 模拟器 / Blender 等真实重负载；② 实现 Mali-G925 硬件缺失的 **BC1–BC7（S3TC/RGTC/BPTC）GPU Compute 透明解码**（图像视图/采样/拷贝全链路） |
 | **4** | **光栅化剩余 4 项核心特性** | **待启动** | 非实心多边形、`shaderClipDistance`、`shaderCullDistance`、`multiViewport`、`geometryShader`、`tessellationShader` 已全绿 | 补齐 `smoothLines` 与 `stippled*Lines`×3（当前剩余 15 项可推进核心特性中最易收口部分） |
 | **5** | **`bufferDeviceAddressCaptureReplay`** | **待启动** | 已确认 MTK kbase 1.30 拒绝 `SAME_VA` `mmap(MAP_FIXED_NOREPLACE)` | 查核 MTK kbase 1.30 `FIXED_VA` 区间是否放行；若内核支持则实现固定 GPU VA 复现（服务 RenderDoc 等抓帧回放） |
@@ -17,7 +17,7 @@
 
 ### 伴随追踪的已知缺口（与 [STATUS.md §4](STATUS.md) 同步）
 
-- [ ] `helperInvocation` 边缘问题（Stage B 遗留 — 上游已有 `763ae2af` / `4be8828e` 修复，待引入验证）
+- [x] `helperInvocation` 边缘问题：`763ae2af` / `4be8828e` 已于 `1415459` 回迁，`dEQP-VK.draw.renderpass.shader_invocation.*` **3/3 Pass**（如遇新边缘用例再复查）
 - [ ] SPIR-V 巨常量编译耗时
 - [ ] ASTC 3D 原生块（硬件位可见，Vulkan 3D 块用例当前 NSUP）
 - [ ] `vertexPipelineStoresAndAtomics`（确认 Mali-G925 256 连续顶点组硬件重试边界，与闭源及上游保持默认关闭 + opt-in）
@@ -35,7 +35,7 @@
 2. **默认开启的完整 `geometryShader` + `tessellationShader` + GS/TES XFB + `multiViewport` + `shaderCullDistance` + `fillModeNonSolid`**（上游于 11-17 刚合入 `abb197d7`，GS 仍隐藏在 driconf 后面，尚未落地我们这套已通过 534/534 CTS 的 Tessellation）。
 3. **DRM-less Wayland / X11 EGL `kopper` 零拷贝与 X11 `kopper` 几何查询缓存**（解决无 DRM render node 环境下的 Zink 零拷贝与 Termux:X11 吞吐）。
 
-### B. 极高收益 — 强烈建议立即借鉴 / Cherry-pick（直接命中 Compute 与 Zink 痛点）
+### B. 极高收益 — 已全部回迁并验收通过 `[DONE]`（`20261203-3`：`a9de461` + `1415459`）
 
 | 优先级 | 上游提交 | 日期 | 内容与实测/预期收益 | 改动规模 |
 |---:|---|---|---|---|
@@ -50,7 +50,7 @@
 | **P1** | `76419839` `panvk: Increase maxUniformBufferRange for v9+` | 2026-11-05 | Valhall v9+ `maxUniformBufferRange` 从 1 MiB 提升至 **2 GiB**（显著改善 DXVK / 大 UBO 应用兼容） | 极小（+8/-3 行） |
 | **P1** | `9c988b2d` + `e3b2cefc` + `ea40598a` + `555d65ac` + `bf472102` + `13ebbc00` | 2026-11-02 ~ 11-27 | 一组小而精的编译器/正确性补丁：FP16 `write_imageh`、8-bit extract、Valhall swizzle 越界读、可变工作组 `load_num_subgroups`、屏障去 helper、空 texel buffer 除零 | 极小 |
 
-### C. 中长期高价值特性（按需引入，改动量中～大）
+### C. 第 3 梯队高价值特性 — 除 `kraid` 外已全部回迁并验收通过 `[DONE]`（`20261203-3`：`482a343` + `04f1d8c` + `0420d14`）
 
 | 上游系列 | 日期 | 价值评估 |
 |---|---|---|

@@ -6,16 +6,44 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `345834849c71c512cfb31b76216056434a4d10b94e6ae12b6bee663d48dd6d02`（22,514,808 bytes） |
-| 同期调试版（`-O0`） | `72a1bc56d3ce39491a8e9f6e536b3389d56d460cd3dd42bfe945398d324fec73` |
-| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`45ba337b…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`33d48150…`）、`dri/libdril_dri.so`（`63127a91…`） |
+| 当前 Pin（`-O3` 性能版） | `cea4de4208be56583714e7f95e3ab0c52ffe23669a28b207ee8f97b9d05db5a5`（22,519,664 bytes） |
+| 同期调试版（`-O0`） | `dde179e1d9d93a6bcdde7c3f7f0577cb40880c7c66844ab37c76224fd8cf637c` |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`9d100678…`）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → **`34583484…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → **`cea4de42…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261203-2`）
+### 当前安装包（`20261203-3`）
+
+本版相对上一版（`34583484…` / `20261203-2`）的核心增量（**系统性回迁 Mesa 上游 2026-10-14 → 2026-12-02 高价值 P0 + P1 + 3A + 3B 全套提交，共计 58 笔上游补丁**）：
+
+1. **上游 P0 Compute 性能三件套（`a9de461`：`a0d59380`、`1fe05a79`、`aa0c6515`）**：
+   - 将 `pan_compute_max_thread_count` 升级为 `pan_compute_max_threads_per_core`（移除对 Valhall 核级线程数的 1024 `max_threads_per_wg` 误截断，恢复 2048 线程/核占用率）；
+   - 在 `bifrost_postprocess_nir` 中于 `nir_opt_load_store_vectorize` 之前运行 `nir_opt_cse`，恢复跨标量地址计算的 UBO/SSBO 向量化合并；
+   - 在 `bifrost_nir_algebraic.py` 中将小常量（5/6）及 2 的幂次（8..64）`fpow` 展开为 `fmul` 链，压低 SFU/CVT 负载（同时提升 `vkmark shading phong` 至 **10,758 FPS**）。
+   - **独立实测 Geekbench 6 Vulkan Compute（`7000075`）**：总分创新高 **15,195**（较基线 `13,364` **+13.7%**），Feature Matching **4,699 → 5,313（+13.1%）**、Particle Physics **36,919 → 39,489（+7.0%）**、Background Blur **7,204**、Horizon Detection **22,836** 全部刷新纪录；终态组合版（`20261203-3`）已上传 `7000140`。
+2. **上游 P1 Zink + PanVK 稳定性与能力修复包（`1415459`，24 笔上游提交）**：
+   - **Zink**：无 `shaderFloat64` 的 Mali-G925 正式解锁 **`GL_KHR_shader_subgroup`**（`44989e5a`、`b26645ea`）；合并 flush 内存屏障（`608a6321`）、修复 suballocated BO 按整块 slab 计入 batch 压力（`23f2d102`）、修复单采样错误 resolve（`0e9e1086`）、修复 `kopper` 交换链尺寸与跨上下文过期索引（`c1997d08`、`c2179435`）；
+   - **PanVK / 编译器 / AFBC / Tiler OOM**：修复 `bi_helper_invocations.c` 非 SSA bitset 越界（`763ae2af`、`4be8828e`）、AFBC 10-bit YUV 128 字节 superblock 对齐（`681b4df9`）、`maxUniformBufferRange` 从 1 MiB 提升至 **2 GiB**（`76419839`）、CSF Tiler OOM 独立 `oom_final_fbds` 保护与 `copy_fbd` 缺 flush 修复（`141f953e` 等 7 笔，并同步完成 kbase 队列 `panvk_kbase_compute_queue.inc` 分配/绑定/释放适配），以及 6 笔编译器/空描述符正确性修复（`9c988b2d`、`e3b2cefc`、`ea40598a`、`555d65ac`、`bf472102`、`13ebbc00`）。
+3. **上游第 3 梯队高价值特性（`482a343`、`04f1d8c`、`0420d14`，31 笔上游提交）**：
+   - **WSI/EGL 稳定与泄漏修复**（`3b4bc36e`、`cce5fbbd`、`2016921b`、`6a4e9948`、`3d2a7e8a`）；
+   - **硬件打包 YUV422 采样**（`ce1d8992`、`8a971b01`，支持 `G8B8_G8R8` / `B8G8_R8G8`）；
+   - **宽 FP16 Cooperative Matrix (`MMUL.v2f16`) 原生子矩阵选择器建模**（`2a5a7141` + `4bc43557..4be9918e`）；
+   - **完整 `VK_EXT_descriptor_buffer` + 紧致 CombinedImageSampler / IUB 打包**（`63454ef4..e233d9a0` + kbase `api14` 白名单与单测放行，设备扩展增至 **188** 个）。
+4. **实测门禁（`-O0` & `-O3` 双构建 + 默认安装态）**：
+   - 全量宿主单测：**123/123 OK**（含双档 `pan-kmod-host` **87/87** + 新增 `cs_builder_tests` 与 `test-layout`）；
+   - 真机基础探针：`cache-submit-bench 512 64` **`mismatches=0`（`submit_us_p50=4.38`）**、`timestamp-queues 64` **64/64 PASS（`-O3` & `-O0`，`failures=0/7`）**、`present-draw-probe 500` **`readback_fail=0/500`**、`resize_oldswapchain_probe` **20/20（0 失败）**；
+   - 新特性 Khronos CTS（0 Fail / 0 Warnings）：
+     - `dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.{basic,single,push_descriptor,embedded_imm_samplers}.*`：**354/354 supported Pass**（含 `basic` `-O3`/`-O0` 双过）；
+     - `dEQP-VK.compute.pipeline.cooperative_matrix.khr_r.subgroupscope.matrixmuladd.*.buffer.rowmajor.linear`：**4/4 supported Pass**（`float16_float32` / `float32_float32` / `sint8_sint32` / `uint8_uint32`）；
+     - `dEQP-VK.ycbcr.format.g8b8g8r8_422_unorm.*`：**12/12 supported Pass**；
+     - `dEQP-VK.draw.renderpass.shader_invocation.*`：**3/3 Pass**；
+     - 回归：`synchronization.basic` **24/24**、`synchronization2.basic` **18/18**、`api.external.memory.dma_buf` **44/44**；
+   - 安装态默认环境：`vulkaninfo` 确认 `VK_EXT_descriptor_buffer` 与 `maxUniformBufferRange = 2147483648`；`glxinfo` 确认 OpenGL 4.6 Core/Compat + GLES 3.2 + **`GL_KHR_shader_subgroup`**；`vkmark xcb mailbox` 5 场景 **Score 18,944**（`shading phong` **10,758 FPS**）；Termux:X11 `glmark2` **6,633** / `glmark2-es2` **6,905**；`run-acceptance.sh --check` OK。
+
+### 上一版（`34583484…` / `20261203-2`）已合入的核心增量
 
 本版相对上一版（`4d6dc93f…` / `20261203-1`）的核心增量（**Mali-G925 寄存器上限修复 + 天玑 9400 SLC/PBHA 激活 + 驱动内部 ACE-Lite + X11 Zink `kopper` 去每帧同步几何往返**）：
 
