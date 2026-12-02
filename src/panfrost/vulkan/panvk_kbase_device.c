@@ -353,6 +353,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->EXT_robustness2 = api14 || kbase_experiment("nullDescriptor");
       extensions->EXT_mutable_descriptor_type = api14;
       extensions->VALVE_mutable_descriptor_type = api14;
+      extensions->EXT_descriptor_buffer = api14;
       extensions->EXT_depth_bias_control = api14;
       extensions->EXT_depth_clamp_control = api14;
       extensions->EXT_depth_clip_control = api14;
@@ -708,6 +709,9 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderCoreBuiltins = api14;
       features->schedulingControls = api14;
       features->shaderIntegerFunctions2 = api14;
+      features->descriptorBuffer = api14;
+      features->descriptorBufferPushDescriptors = api14;
+      features->descriptorBufferImageLayoutIgnored = api14;
 
       if (wsi_enabled) {
          features->presentId = api13;
