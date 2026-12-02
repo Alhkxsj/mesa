@@ -161,6 +161,7 @@ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
    state_cpu->base = dev->poly_heap.buffer->addr.dev;
    state_cpu->bottom = 0;
    state_cpu->size = PANVK_POLY_HEAP_SIZE;
+   panvk_priv_mem_flush(dev->poly_heap.state, 0, sizeof(struct poly_heap));
 
    return VK_SUCCESS;
 }

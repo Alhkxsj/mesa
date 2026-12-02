@@ -1131,8 +1131,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    memcpy(next_targets, queue->kbase.targets, sizeof(next_targets));
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct panvk_cmd_buffer *cmdbuf = container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
-      if (cmdbuf->state.uses_poly_heap ||
-          (cmdbuf->state.contains_timestamp_queries && kbase_ts_query_reject()))
+      if (cmdbuf->state.contains_timestamp_queries && kbase_ts_query_reject())
          return VK_ERROR_FEATURE_NOT_PRESENT;
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
          struct cs_builder *b = panvk_get_cs_builder(cmdbuf, j);

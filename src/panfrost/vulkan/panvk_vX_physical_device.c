@@ -328,7 +328,7 @@ panvk_per_arch(get_physical_device_features)(
       .imageCubeArray = true,
       .independentBlend = true,
       .geometryShader = PAN_ARCH >= 10,
-      .tessellationShader = false,
+      .tessellationShader = PAN_ARCH >= 10,
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
@@ -554,10 +554,10 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = true,
-      .extendedDynamicState2PatchControlPoints = false,
+      .extendedDynamicState2PatchControlPoints = PAN_ARCH >= 10,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .extendedDynamicState3TessellationDomainOrigin = false,
+      .extendedDynamicState3TessellationDomainOrigin = PAN_ARCH >= 10,
       .extendedDynamicState3DepthClampEnable = true,
       .extendedDynamicState3PolygonMode = PAN_ARCH >= 10,
       .extendedDynamicState3RasterizationSamples = true,
@@ -950,15 +950,15 @@ panvk_per_arch(get_physical_device_properties)(
       .maxVertexInputBindingStride = MESA_VK_MAX_VERTEX_BINDING_STRIDE,
       /* 32 vec4 varyings. */
       .maxVertexOutputComponents = 128,
-      /* Tesselation shaders not supported. */
-      .maxTessellationGenerationLevel = 0,
-      .maxTessellationPatchSize = 0,
-      .maxTessellationControlPerVertexInputComponents = 0,
-      .maxTessellationControlPerVertexOutputComponents = 0,
-      .maxTessellationControlPerPatchOutputComponents = 0,
-      .maxTessellationControlTotalOutputComponents = 0,
-      .maxTessellationEvaluationInputComponents = 0,
-      .maxTessellationEvaluationOutputComponents = 0,
+      /* Tessellation shaders emulated via compute + poly tessellator on CSF (v10+). */
+      .maxTessellationGenerationLevel = PAN_ARCH >= 10 ? 64 : 0,
+      .maxTessellationPatchSize = PAN_ARCH >= 10 ? 32 : 0,
+      .maxTessellationControlPerVertexInputComponents = PAN_ARCH >= 10 ? 128 : 0,
+      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH >= 10 ? 128 : 0,
+      .maxTessellationControlPerPatchOutputComponents = PAN_ARCH >= 10 ? 120 : 0,
+      .maxTessellationControlTotalOutputComponents = PAN_ARCH >= 10 ? 4096 : 0,
+      .maxTessellationEvaluationInputComponents = PAN_ARCH >= 10 ? 128 : 0,
+      .maxTessellationEvaluationOutputComponents = PAN_ARCH >= 10 ? 128 : 0,
       /* Geometry shaders emulated via compute frontend on CSF (v10+). */
       .maxGeometryShaderInvocations = PAN_ARCH >= 10 ? 32 : 0,
       .maxGeometryInputComponents = PAN_ARCH >= 10 ? 128 : 0,

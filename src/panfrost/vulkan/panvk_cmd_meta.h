@@ -66,6 +66,16 @@ struct panvk_cmd_meta_graphics_save_ctx {
    struct {
       const struct panvk_shader *shader;
       struct panvk_shader_desc_state desc;
+   } tcs;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+   } tes;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
    } gs;
 #endif
 

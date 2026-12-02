@@ -477,6 +477,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->occlusionQueryPrecise = api12;
       features->pipelineStatisticsQuery = api14;
       features->geometryShader = api14;
+      features->tessellationShader = api14;
       features->shaderTessellationAndGeometryPointSize = api14;
       features->inheritedQueries = api14;
       features->fillModeNonSolid = api14;
@@ -582,6 +583,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->extendedDynamicState = api13;
       features->extendedDynamicState2 = api13;
       features->extendedDynamicState2LogicOp = api13;
+      features->extendedDynamicState2PatchControlPoints = api14;
       features->vertexInputDynamicState = api13;
       features->formatA4R4G4B4 = api13;
       features->formatA4B4G4R4 = api13;
@@ -618,6 +620,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->maintenance11 = api14;
       features->internallySynchronizedQueues = api14;
 
+      features->extendedDynamicState3TessellationDomainOrigin = api14;
       features->extendedDynamicState3DepthClampEnable = api14;
       features->extendedDynamicState3PolygonMode = api14;
       features->extendedDynamicState3RasterizationSamples = api14;

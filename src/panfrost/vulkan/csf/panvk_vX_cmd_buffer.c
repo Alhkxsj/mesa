@@ -805,14 +805,14 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf)
    if (cmdbuf->state.uses_poly_heap)
       return VK_SUCCESS;
 
+   VkResult result = panvk_per_arch(device_init_poly_heap)(dev);
+   if (result != VK_SUCCESS)
+      return result;
+
    if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       cmdbuf->state.uses_poly_heap = true;
       return VK_SUCCESS;
    }
-
-   VkResult result = panvk_per_arch(device_init_poly_heap)(dev);
-   if (result != VK_SUCCESS)
-      return result;
 
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 

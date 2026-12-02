@@ -384,22 +384,10 @@ main(int argc, const char **argv)
          NIR_PASS(_, s, nir_remove_dead_variables,
                   nir_var_function_temp | nir_var_shader_temp, NULL);
 
-         /* We assign explicit types early so that the optimizer can take
-          * advantage of that information and hopefully get rid of some of our
-          * memcpys.
-          */
-         NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
-                  nir_var_shader_temp | nir_var_function_temp |
-                     nir_var_mem_shared | nir_var_mem_global,
-                  glsl_get_cl_type_size_align);
-
          optimize(s);
 
          NIR_PASS(_, s, nir_remove_dead_variables, nir_var_all, NULL);
 
-         /* Lower again, this time after dead-variables to get more compact
-          * variable layouts.
-          */
          NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
                   nir_var_shader_temp | nir_var_function_temp |
                      nir_var_mem_shared | nir_var_mem_global |

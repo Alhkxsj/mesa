@@ -100,7 +100,7 @@ struct panvk_gs_exec_params {
    uint32_t view_index;          /* offset 72 */
    uint32_t in_verts_per_prim;   /* offset 76 */
    uint32_t verts_per_inst;      /* offset 80 */
-   uint32_t _pad;                /* offset 84 */
+   uint32_t tess_prim_id_mode;   /* offset 84: 1=in_prim_idx_addr points to panlib_tess_params */
 };
 static_assert(sizeof(struct panvk_gs_exec_params) == 88,
               "struct panvk_gs_exec_params layout mismatch");
@@ -557,6 +557,15 @@ enum panvk_gs_variant {
 
    PANVK_GS_VARIANTS,
 };
+
+enum panvk_tes_variant {
+   /* Hardware vertex shader variant for direct IDVS rasterization of TES */
+   PANVK_TES_VARIANT_HW,
+   /* Lowered compute shader variant feeding GS / XFB / non-solid poly */
+   PANVK_TES_VARIANT_CS,
+
+   PANVK_TES_VARIANTS,
+};
 #endif
 
 enum panvk_fs_variant {
@@ -603,6 +612,27 @@ struct panvk_shader {
       uint8_t cull_in_clip_slot;
       uint8_t vp_slot_off;
    } gs;
+   struct {
+      uint64_t per_vertex_outputs_mask;
+      uint32_t nr_patch_outputs;
+      uint32_t out_stride_el;
+      uint8_t vertices_out;
+      uint8_t _pad[3];
+   } tcs;
+   struct {
+      uint64_t outputs_mask;
+      uint32_t out_stride_B;
+      uint8_t primitive_mode;
+      uint8_t spacing;
+      uint8_t ccw;
+      uint8_t point_mode;
+      uint8_t reduced_out_prim;
+      uint8_t pos_slot_off;
+      uint8_t cull_slot_off;
+      uint8_t cull_in_clip_slot;
+      uint8_t vp_slot_off;
+      uint8_t _pad[3];
+   } tes;
    uint32_t gs_xfb_copy_count;
    struct panvk_gs_xfb_copy *gs_xfb_copies;
 #endif
@@ -619,6 +649,8 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 #if PAN_ARCH >= 10
    if (stage == MESA_SHADER_GEOMETRY)
       return PANVK_GS_VARIANTS;
+   if (stage == MESA_SHADER_TESS_EVAL)
+      return PANVK_TES_VARIANTS;
 #endif
 
    if (stage == MESA_SHADER_FRAGMENT)
@@ -640,6 +672,11 @@ static const char *panvk_vs_shader_variant_name[] = {
 static const char *panvk_gs_shader_variant_name[] = {
    [PANVK_GS_VARIANT_RAST] = "gs_rast",
    [PANVK_GS_VARIANT_CS] = NULL,
+};
+
+static const char *panvk_tes_shader_variant_name[] = {
+   [PANVK_TES_VARIANT_HW] = NULL,
+   [PANVK_TES_VARIANT_CS] = "tes_cs",
 };
 #endif
 
@@ -667,6 +704,10 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
    if (shader->vk.stage == MESA_SHADER_GEOMETRY) {
       assert(i < ARRAY_SIZE(panvk_gs_shader_variant_name));
       return panvk_gs_shader_variant_name[i];
+   }
+   if (shader->vk.stage == MESA_SHADER_TESS_EVAL) {
+      assert(i < ARRAY_SIZE(panvk_tes_shader_variant_name));
+      return panvk_tes_shader_variant_name[i];
    }
 #endif
 
@@ -752,6 +793,38 @@ panvk_shader_gs_rast_variant(const struct panvk_shader *shader)
 
    const struct panvk_shader_variant *var =
       &shader->variants[PANVK_GS_VARIANT_RAST];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_tcs_cs_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_TESS_CTRL)
+      return NULL;
+
+   const struct panvk_shader_variant *var = &shader->variants[0];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_tes_hw_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_TESS_EVAL)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_TES_VARIANT_HW];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_tes_cs_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_TESS_EVAL)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_TES_VARIANT_CS];
    return var->bin_size ? var : NULL;
 }
 
