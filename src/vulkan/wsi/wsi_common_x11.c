@@ -335,10 +335,10 @@ wsi_x11_connection_create(struct wsi_device *wsi_dev,
 
       ver_cookie = xcb_present_query_version(conn, 1, 4);
       ver_reply = xcb_present_query_version_reply(conn, ver_cookie, NULL);
-      has_present_v1_2 =
-        (ver_reply->major_version > 1 || ver_reply->minor_version >= 2);
-      has_present_v1_4 =
-        (ver_reply->major_version > 1 || ver_reply->minor_version >= 4);
+      has_present_v1_2 = ver_reply != NULL &&
+         (ver_reply->major_version > 1 || ver_reply->minor_version >= 2);
+      has_present_v1_4 = ver_reply != NULL &&
+         (ver_reply->major_version > 1 || ver_reply->minor_version >= 4);
       free(ver_reply);
    }
 #endif
@@ -350,7 +350,7 @@ wsi_x11_connection_create(struct wsi_device *wsi_dev,
 
       ver_cookie = xcb_xfixes_query_version(conn, 6, 0);
       ver_reply = xcb_xfixes_query_version_reply(conn, ver_cookie, NULL);
-      wsi_conn->has_xfixes = (ver_reply->major_version >= 2);
+      wsi_conn->has_xfixes = ver_reply != NULL && (ver_reply->major_version >= 2);
       free(ver_reply);
    }
 
@@ -1669,7 +1669,11 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
 
       assert(!chain->base.image_info.explicit_sync);
       for (unsigned i = 0; i < chain->base.image_count; i++) {
-         if (chain->images[i].pixmap == idle->pixmap) {
+         /* Match both client pixmap and our fence so we handle disconnects
+          * correctly
+          */
+         if (chain->images[i].pixmap == idle->pixmap &&
+             chain->images[i].sync_fence == idle->idle_fence) {
             chain->sent_image_count--;
             assert(chain->sent_image_count >= 0);
             wsi_queue_push(&chain->acquire_queue, i);
