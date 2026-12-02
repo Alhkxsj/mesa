@@ -146,6 +146,26 @@ struct panvk_cs_occlusion_query {
    uint64_t syncobj;
 };
 
+enum panvk_pipeline_stat {
+   PANVK_PIPELINE_STAT_IA_VERTICES,
+   PANVK_PIPELINE_STAT_IA_PRIMITIVES,
+   PANVK_PIPELINE_STAT_VS_INVOCATIONS,
+   PANVK_PIPELINE_STAT_CLIPPING_INVOCATIONS,
+   PANVK_PIPELINE_STAT_CLIPPING_PRIMITIVES,
+   PANVK_PIPELINE_STAT_FS_INVOCATIONS,
+   PANVK_PIPELINE_STAT_CS_INVOCATIONS,
+   PANVK_PIPELINE_STAT_COUNT,
+};
+
+struct panvk_pipeline_stats_state {
+   bool active;
+   bool inherited;
+   uint32_t active_count;
+   uint32_t meta_depth;
+   VkQueryPipelineStatisticFlags mask;
+   uint64_t addrs[PANVK_PIPELINE_STAT_COUNT];
+};
+
 struct panvk_cs_subqueue_context {
    uint64_t syncobjs;
 #if PAN_ARCH == 10
@@ -207,6 +227,10 @@ struct panvk_cs_subqueue_context {
     * secondaries at each draw/dispatch.
     */
    uint32_t cond_render_flag;
+
+   /* Active pipeline statistics report GPU addresses propagated from primary
+    * to inherited secondary command buffers (0 if a statistic is inactive). */
+   uint64_t pipeline_stat_addrs[PANVK_PIPELINE_STAT_COUNT];
 } __attribute__((aligned(64)));
 
 struct panvk_cache_flush_info {
@@ -593,8 +617,47 @@ struct panvk_cmd_buffer {
       uint32_t event_capacity;
 
       struct panvk_cond_render_state cond_render;
+      struct panvk_pipeline_stats_state pipeline_stats;
    } state;
 };
+
+static inline void
+panvk_cs_add_u64_const(struct cs_builder *b, struct cs_index val,
+                       uint64_t delta, struct cs_index scratch64)
+{
+   if (delta == 0)
+      return;
+
+   if (delta <= INT32_MAX) {
+      cs_add_imm64(b, val, val, (int32_t)delta);
+      return;
+   }
+
+#if PAN_ARCH >= 13
+   cs_move64_to(b, scratch64, delta);
+   cs_add64(b, val, val, scratch64);
+#else
+   uint32_t lo = (uint32_t)delta;
+   uint32_t hi = (uint32_t)(delta >> 32);
+
+   if (lo > INT32_MAX) {
+      cs_add_imm64(b, val, val, INT32_MAX);
+      cs_add_imm64(b, val, val, (int32_t)(lo - INT32_MAX));
+   } else if (lo) {
+      cs_add_imm64(b, val, val, (int32_t)lo);
+   }
+
+   if (hi) {
+      struct cs_index val_hi = cs_extract32(b, val, 1);
+      if (hi > INT32_MAX) {
+         cs_add_imm32(b, val_hi, val_hi, INT32_MAX);
+         cs_add_imm32(b, val_hi, val_hi, (int32_t)(hi - INT32_MAX));
+      } else {
+         cs_add_imm32(b, val_hi, val_hi, (int32_t)hi);
+      }
+   }
+#endif
+}
 
 VK_DEFINE_HANDLE_CASTS(panvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)

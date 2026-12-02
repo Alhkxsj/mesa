@@ -101,6 +101,7 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.pipeline_stats.meta_depth++;
 #endif
 
 #if PAN_ARCH >= 10
@@ -144,6 +145,7 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 10
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
+   cmdbuf->state.pipeline_stats.meta_depth--;
 #endif
    compute_state_set_dirty(cmdbuf, CS);
    compute_state_set_dirty(cmdbuf, DESC_STATE);
@@ -191,6 +193,7 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.pipeline_stats.meta_depth++;
 #endif
 
 #if PAN_ARCH >= 10
@@ -270,6 +273,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 10
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
+   cmdbuf->state.pipeline_stats.meta_depth--;
 #endif
 }
 

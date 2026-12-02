@@ -75,6 +75,11 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       reports_per_query = 2;
       break;
    }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      reports_per_query =
+         MAX2(1u, util_bitcount(pCreateInfo->pipelineStatistics));
+      break;
+   }
 #endif
    default:
       UNREACHABLE("Unsupported query type");
@@ -294,6 +299,16 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
             if (write_results) {
                cpu_write_query_result(dst, 0, flags, src[0].value);
                cpu_write_query_result(dst, 1, flags, src[1].value);
+            }
+            break;
+         }
+         case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+            uint32_t stat_count = util_bitcount(pool->vk.pipeline_statistics);
+            avail_idx = stat_count;
+            if (write_results) {
+               for (uint32_t s = 0; s < stat_count; s++)
+                  cpu_write_query_result(dst, s, flags,
+                                         available ? src[s].value : 0);
             }
             break;
          }

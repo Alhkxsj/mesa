@@ -474,6 +474,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->textureCompressionETC2 = api12;
       features->textureCompressionASTC_LDR = api12;
       features->occlusionQueryPrecise = api12;
+      features->pipelineStatisticsQuery = api14;
       features->inheritedQueries = api14;
       features->fillModeNonSolid = api14;
       features->depthBounds = api14;

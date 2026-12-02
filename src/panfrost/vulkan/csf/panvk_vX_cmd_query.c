@@ -730,6 +730,349 @@ panvk_cmd_end_prims_generated_query(
                  cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
 }
 
+static int
+panvk_vk_pipeline_stat_bit_to_slot(uint32_t bit)
+{
+   switch (BITFIELD_BIT(bit)) {
+   case VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT:
+      return PANVK_PIPELINE_STAT_IA_VERTICES;
+   case VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT:
+      return PANVK_PIPELINE_STAT_IA_PRIMITIVES;
+   case VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT:
+      return PANVK_PIPELINE_STAT_VS_INVOCATIONS;
+   case VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT:
+      return PANVK_PIPELINE_STAT_CLIPPING_INVOCATIONS;
+   case VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT:
+      return PANVK_PIPELINE_STAT_CLIPPING_PRIMITIVES;
+   case VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT:
+      return PANVK_PIPELINE_STAT_FS_INVOCATIONS;
+   case VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT:
+      return PANVK_PIPELINE_STAT_CS_INVOCATIONS;
+   default:
+      return -1;
+   }
+}
+
+static void
+panvk_cmd_reset_pipeline_stats_queries(struct panvk_cmd_buffer *cmd,
+                                       struct panvk_query_pool *pool,
+                                       uint32_t first_query,
+                                       uint32_t query_count)
+{
+   const bool has_fs =
+      (pool->vk.pipeline_statistics &
+       VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   const bool has_non_fs =
+      (pool->vk.pipeline_statistics &
+       ~VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   const enum panvk_subqueue_id subqueue =
+      has_fs ? PANVK_SUBQUEUE_FRAGMENT : PANVK_SUBQUEUE_COMPUTE;
+   struct cs_builder *b = panvk_get_cs_builder(cmd, subqueue);
+
+   cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
+
+   struct cs_index addr = cs_scratch_reg64(b, 16);
+   struct cs_index zero_regs = cs_scratch_reg_tuple(b, 0, 16);
+
+   for (uint32_t i = 0; i < zero_regs.size; i += 2)
+      cs_move64_to(b, cs_scratch_reg64(b, i), 0);
+
+   cs_move64_to(b, addr, panvk_query_available_dev_addr(pool, first_query));
+   reset_queries_batch(b, addr, zero_regs, query_count);
+
+   cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, first_query));
+   reset_queries_batch(b, addr, zero_regs,
+                       query_count * pool->reports_per_query);
+
+   cs_flush_stores(b);
+
+   struct cs_index flush_id = cs_scratch_reg32(b, 0);
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+                   MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
+                   cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+   cs_wait_slot(b, SB_ID(IMM_FLUSH));
+
+   if (has_fs && has_non_fs) {
+      struct panvk_cs_deps deps = {0};
+      deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask = SB_MASK(LS);
+      deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
+         BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
+      panvk_per_arch(emit_barrier)(cmd, deps);
+   }
+}
+
+static void
+panvk_cmd_begin_pipeline_stats_query(struct panvk_cmd_buffer *cmd,
+                                     struct panvk_query_pool *pool,
+                                     uint32_t query,
+                                     VkQueryControlFlags flags)
+{
+   const uint32_t n_views =
+      MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+   const VkQueryPipelineStatisticFlags stat_mask = pool->vk.pipeline_statistics;
+   const uint32_t stat_count = util_bitcount(stat_mask);
+   const bool has_fs =
+      (stat_mask & VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
+
+   cmd->state.pipeline_stats.active_count++;
+   cmd->state.pipeline_stats.active = true;
+   cmd->state.pipeline_stats.inherited = false;
+   cmd->state.pipeline_stats.mask |= stat_mask;
+
+   int fs_report_idx = -1;
+   uint32_t report_idx = 0;
+   u_foreach_bit(bit, stat_mask) {
+      int slot = panvk_vk_pipeline_stat_bit_to_slot(bit);
+      if (slot >= 0) {
+         cmd->state.pipeline_stats.addrs[slot] =
+            report_addr + report_idx * sizeof(struct panvk_query_report);
+         if (slot == PANVK_PIPELINE_STAT_FS_INVOCATIONS)
+            fs_report_idx = report_idx;
+      }
+      report_idx++;
+   }
+
+   /* Zero non-FS slots on COMPUTE so they are serialized with IA/VS/Clip/CS
+    * updates, and zero the FS slot on FRAGMENT so it is serialized with
+    * RUN_FRAGMENT atomic increments. */
+   if (stat_count > (has_fs ? 1u : 0u)) {
+      struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+      struct cs_index addr = cs_scratch_reg64(b, 0);
+      struct cs_index zero = cs_scratch_reg64(b, 2);
+      cs_move64_to(b, zero, 0);
+
+      for (uint32_t v = 0; v < n_views; v++) {
+         cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, query + v));
+         for (uint32_t s = 0; s < stat_count; s++) {
+            if ((int)s == fs_report_idx)
+               continue;
+            cs_store64(b, zero, addr, s * sizeof(struct panvk_query_report));
+         }
+      }
+      cs_flush_stores(b);
+   }
+
+   if (fs_report_idx >= 0) {
+      struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_FRAGMENT);
+      struct cs_index addr = cs_scratch_reg64(b, 0);
+      struct cs_index zero = cs_scratch_reg64(b, 2);
+      cs_move64_to(b, zero, 0);
+
+      for (uint32_t v = 0; v < n_views; v++) {
+         cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, query + v));
+         cs_store64(b, zero, addr,
+                    fs_report_idx * sizeof(struct panvk_query_report));
+      }
+      cs_flush_stores(b);
+
+      gfx_state_set_dirty(cmd, FS);
+      gfx_state_set_dirty(cmd, FS_PUSH_UNIFORMS);
+   }
+}
+
+static void
+panvk_cmd_end_pipeline_stats_query(struct panvk_cmd_buffer *cmd,
+                                   struct panvk_query_pool *pool,
+                                   uint32_t query)
+{
+   struct panvk_device *dev = to_panvk_device(cmd->vk.base.device);
+   const VkQueryPipelineStatisticFlags stat_mask = pool->vk.pipeline_statistics;
+   const bool has_fs =
+      (stat_mask & VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   const bool has_non_fs =
+      (stat_mask & ~VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   const uint32_t n_views =
+      MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+   const bool defer_to_rp =
+      has_fs && (cmd->state.gfx.render.fbds.gpu || inherits_render_ctx(cmd));
+
+   if (cmd->state.pipeline_stats.active_count > 0)
+      cmd->state.pipeline_stats.active_count--;
+   cmd->state.pipeline_stats.active = cmd->state.pipeline_stats.active_count > 0;
+   cmd->state.pipeline_stats.mask &= ~stat_mask;
+   u_foreach_bit(bit, stat_mask) {
+      int slot = panvk_vk_pipeline_stat_bit_to_slot(bit);
+      if (slot >= 0)
+         cmd->state.pipeline_stats.addrs[slot] = 0;
+   }
+
+   if (has_fs) {
+      gfx_state_set_dirty(cmd, FS);
+      gfx_state_set_dirty(cmd, FS_PUSH_UNIFORMS);
+   }
+
+   if (has_fs && has_non_fs) {
+      struct panvk_cs_deps deps = {0};
+      deps.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask =
+         dev->csf.sb.all_iters_mask | SB_MASK(LS);
+      deps.src[PANVK_SUBQUEUE_COMPUTE].cache_flush =
+         (struct panvk_cache_flush_info){
+            .l2 = MALI_CS_FLUSH_MODE_CLEAN,
+            .lsc = MALI_CS_FLUSH_MODE_CLEAN,
+            .others = MALI_CS_OTHER_FLUSH_MODE_NONE,
+         };
+      deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask =
+         BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+      panvk_per_arch(emit_barrier)(cmd, deps);
+   }
+
+   if (defer_to_rp) {
+      struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_FRAGMENT);
+      for (uint32_t v = 0; v < n_views; v++) {
+         struct pan_ptr node_mem = panvk_cmd_alloc_dev_mem(
+            cmd, desc, sizeof(struct panvk_cs_occlusion_query), 8);
+         if (!node_mem.gpu) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+
+         cmd->state.gfx.render.oq.chain = node_mem.gpu;
+         struct panvk_cs_occlusion_query *node = node_mem.cpu;
+         *node = (struct panvk_cs_occlusion_query){
+            .node = {.next = 0},
+            .syncobj = panvk_query_available_dev_addr(pool, query + v),
+         };
+
+         struct cs_index node_ptr = cs_scratch_reg64(b, 0);
+         cs_move64_to(b, node_ptr, node_mem.gpu);
+         cs_single_link_list_add_tail(
+            b, cs_subqueue_ctx_reg(b),
+            offsetof(struct panvk_cs_subqueue_context, render.oq_chain),
+            node_ptr, offsetof(struct panvk_cs_occlusion_query, node),
+            cs_scratch_reg_tuple(b, 10, 4));
+      }
+      return;
+   }
+
+   const enum panvk_subqueue_id subqueue =
+      has_fs ? PANVK_SUBQUEUE_FRAGMENT : PANVK_SUBQUEUE_COMPUTE;
+   struct cs_builder *b = panvk_get_cs_builder(cmd, subqueue);
+   struct cs_index query_syncobj = cs_scratch_reg64(b, 0);
+   struct cs_index val = cs_scratch_reg32(b, 2);
+
+   uint32_t flush_wait_mask = dev->csf.sb.all_iters_mask;
+   if (!has_fs)
+      flush_wait_mask |= SB_MASK(LS);
+
+   cs_move32_to(b, val, 0);
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+                   MALI_CS_OTHER_FLUSH_MODE_NONE, val,
+                   cs_defer(flush_wait_mask, SB_ID(DEFERRED_FLUSH)));
+
+   cs_move32_to(b, val, 1);
+   for (uint32_t v = 0; v < n_views; v++) {
+      cs_move64_to(b, query_syncobj,
+                   panvk_query_available_dev_addr(pool, query + v));
+      cs_sync32_set(b, true, panvk_cs_signal_scope(cmd), val, query_syncobj,
+                    cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+   }
+}
+
+static void
+copy_pipeline_stats_values(struct cs_builder *b, struct cs_index res_addr,
+                           struct cs_index dst_addr, struct cs_index val,
+                           uint32_t stat_count, VkQueryResultFlags flags)
+{
+   for (uint32_t s = 0; s < stat_count; s++) {
+      cs_load64_to(b, val, res_addr, s * sizeof(struct panvk_query_report));
+      cs_flush_loads(b);
+      if (flags & VK_QUERY_RESULT_64_BIT)
+         cs_store64(b, val, dst_addr, s * sizeof(uint64_t));
+      else
+         cs_store32(b, cs_extract32(b, val, 0), dst_addr, s * sizeof(uint32_t));
+   }
+}
+
+static void
+panvk_copy_pipeline_stats_query_results(struct panvk_cmd_buffer *cmd,
+                                        struct panvk_query_pool *pool,
+                                        uint32_t first_query,
+                                        uint32_t query_count,
+                                        uint64_t dst_buffer_addr,
+                                        VkDeviceSize stride,
+                                        VkQueryResultFlags flags)
+{
+   const bool has_fs =
+      (pool->vk.pipeline_statistics &
+       VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+   const uint32_t stat_count = util_bitcount(pool->vk.pipeline_statistics);
+   const enum panvk_subqueue_id subqueue =
+      has_fs ? PANVK_SUBQUEUE_FRAGMENT : PANVK_SUBQUEUE_COMPUTE;
+   struct cs_builder *b = panvk_get_cs_builder(cmd, subqueue);
+
+   if (flags & VK_QUERY_RESULT_WAIT_BIT)
+      cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
+
+   struct cs_index dst_addr = cs_scratch_reg64(b, 0);
+   struct cs_index res_addr = cs_scratch_reg64(b, 2);
+   struct cs_index avail_addr = cs_scratch_reg64(b, 4);
+   struct cs_index val = cs_scratch_reg64(b, 6);
+   struct cs_index avail = cs_scratch_reg64(b, 8);
+   struct cs_index counter = cs_scratch_reg32(b, 10);
+   struct cs_index zero32 = cs_scratch_reg32(b, 11);
+
+   cs_move64_to(b, dst_addr, dst_buffer_addr);
+   cs_move64_to(b, res_addr, panvk_query_report_dev_addr(pool, first_query));
+   cs_move64_to(b, avail_addr, panvk_query_available_dev_addr(pool, first_query));
+   cs_move32_to(b, counter, query_count);
+   cs_move32_to(b, zero32, 0);
+
+   cs_while(b, MALI_CS_CONDITION_GREATER, counter) {
+      if (flags & VK_QUERY_RESULT_WAIT_BIT) {
+         cs_sync32_wait(b, false, MALI_CS_CONDITION_GREATER, zero32, avail_addr);
+      }
+
+      bool need_avail =
+         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ||
+         !(flags & VK_QUERY_RESULT_WAIT_BIT);
+      if (need_avail) {
+         cs_load32_to(b, cs_extract32(b, avail, 0), avail_addr, 0);
+         cs_move32_to(b, cs_extract32(b, avail, 1), 0);
+         cs_flush_loads(b);
+      }
+
+      if (flags & VK_QUERY_RESULT_WAIT_BIT) {
+         copy_pipeline_stats_values(b, res_addr, dst_addr, val, stat_count,
+                                    flags);
+      } else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
+         cs_if(b, MALI_CS_CONDITION_NEQUAL, cs_extract32(b, avail, 0)) {
+            copy_pipeline_stats_values(b, res_addr, dst_addr, val, stat_count,
+                                       flags);
+         } cs_else(b) {
+            cs_move64_to(b, val, 0);
+            for (uint32_t s = 0; s < stat_count; s++) {
+               if (flags & VK_QUERY_RESULT_64_BIT)
+                  cs_store64(b, val, dst_addr, s * sizeof(uint64_t));
+               else
+                  cs_store32(b, cs_extract32(b, val, 0), dst_addr,
+                             s * sizeof(uint32_t));
+            }
+         }
+      } else {
+         cs_if(b, MALI_CS_CONDITION_NEQUAL, cs_extract32(b, avail, 0)) {
+            copy_pipeline_stats_values(b, res_addr, dst_addr, val, stat_count,
+                                       flags);
+         }
+      }
+
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         if (flags & VK_QUERY_RESULT_64_BIT)
+            cs_store64(b, avail, dst_addr, stat_count * sizeof(uint64_t));
+         else
+            cs_store32(b, cs_extract32(b, avail, 0), dst_addr,
+                       stat_count * sizeof(uint32_t));
+      }
+      cs_flush_stores(b);
+
+      cs_add_imm32(b, counter, counter, -1);
+      cs_add_imm64(b, dst_addr, dst_addr, stride);
+      cs_add_imm64(b, res_addr, res_addr, pool->query_stride);
+      cs_add_imm64(b, avail_addr, avail_addr,
+                   sizeof(struct panvk_query_available_obj));
+   }
+}
+
 static void
 panvk_copy_xfb_query_results(struct panvk_cmd_buffer *cmd,
                              struct panvk_query_pool *pool,
@@ -847,6 +1190,10 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
       panvk_cmd_reset_timestamp_queries(cmd, pool, firstQuery, queryCount);
       break;
    }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      panvk_cmd_reset_pipeline_stats_queries(cmd, pool, firstQuery, queryCount);
+      break;
+   }
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -876,6 +1223,10 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       panvk_cmd_begin_xfb_query(cmd, pool, query, flags);
       break;
    }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      panvk_cmd_begin_pipeline_stats_query(cmd, pool, query, flags);
+      break;
+   }
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -902,6 +1253,10 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
       panvk_cmd_end_xfb_query(cmd, pool, query);
+      break;
+   }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      panvk_cmd_end_pipeline_stats_query(cmd, pool, query);
       break;
    }
    default:
@@ -948,6 +1303,11 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    case VK_QUERY_TYPE_TIMESTAMP: {
       panvk_copy_timestamp_query_results(cmd, pool, firstQuery, queryCount,
                                          dst_buffer_addr, stride, flags);
+      break;
+   }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      panvk_copy_pipeline_stats_query_results(cmd, pool, firstQuery, queryCount,
+                                              dst_buffer_addr, stride, flags);
       break;
    }
 #endif

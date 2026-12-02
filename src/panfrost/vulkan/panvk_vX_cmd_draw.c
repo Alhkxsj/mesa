@@ -979,6 +979,13 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
       set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds[1],
                      ds->depth.bounds_test.max);
    }
+
+   uint64_t fs_stat_addr =
+      (cmdbuf->state.gfx.fs.stats_active &&
+       !cmdbuf->state.pipeline_stats.inherited)
+         ? cmdbuf->state.pipeline_stats.addrs[PANVK_PIPELINE_STAT_FS_INVOCATIONS]
+         : 0;
+   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.stat_invocations_ptr, fs_stat_addr);
 #endif
 
    const struct panvk_shader_variant *vs =

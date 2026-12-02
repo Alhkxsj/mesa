@@ -2204,6 +2204,38 @@ panvk_nir_lower_depth_bounds_fs(nir_shader *nir)
 
    return nir_progress(true, impl, nir_metadata_none);
 }
+
+static bool
+panvk_nir_lower_fs_statistics(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *active = nir_inot(&b, nir_is_helper_invocation(&b, 1));
+   nir_if *nif_active = nir_push_if(&b, active);
+   {
+      nir_def *ballot = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_def *count = nir_bit_count(&b, ballot);
+      nir_def *elected = nir_elect(&b, 1);
+
+      nir_if *nif_elect = nir_push_if(&b, elected);
+      {
+         nir_def *addr = load_sysval(&b, graphics, 64, fs.stat_invocations_ptr);
+         nir_if *nif_addr = nir_push_if(&b, nir_ine_imm(&b, addr, 0));
+         {
+            nir_global_atomic(&b, 64, addr, nir_u2u64(&b, count),
+                              .atomic_op = nir_atomic_op_iadd);
+         }
+         nir_pop_if(&b, nif_addr);
+      }
+      nir_pop_if(&b, nif_elect);
+   }
+   nir_pop_if(&b, nif_active);
+
+   nir->info.writes_memory = true;
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
 #endif
 
 static VkResult
@@ -2520,8 +2552,12 @@ panvk_compile_shader(struct panvk_device *dev,
          !state || !state->ds ||
          state->ds->depth.bounds_test.enable ||
          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
+      const bool needs_stats =
+         dev->vk.enabled_features.pipelineStatisticsQuery;
       nir_shader *db_nir =
          needs_depth_bounds ? nir_shader_clone(NULL, info->nir) : NULL;
+      nir_shader *stats_nir =
+         needs_stats ? nir_shader_clone(NULL, info->nir) : NULL;
 #endif
 
       if (state && state->ms && state->ms->sample_shading_enable)
@@ -2586,6 +2622,7 @@ panvk_compile_shader(struct panvk_device *dev,
       if (result != VK_SUCCESS) {
 #if PAN_ARCH >= 10
          ralloc_free(db_nir);
+         ralloc_free(stats_nir);
 #endif
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          return result;
@@ -2609,6 +2646,11 @@ panvk_compile_shader(struct panvk_device *dev,
 
          if (state && state->ms && state->ms->sample_shading_enable)
             db_nir->info.fs.uses_sample_shading = true;
+
+         /* Insert statistics counter first so depth_bounds and clip_fs
+          * prepend their demote_if checks ahead of it. */
+         if (needs_stats)
+            NIR_PASS(_, db_nir, panvk_nir_lower_fs_statistics);
 
          NIR_PASS(_, db_nir, panvk_nir_lower_depth_bounds_fs);
 
@@ -2654,6 +2696,68 @@ panvk_compile_shader(struct panvk_device *dev,
                     db_nir->num_inputs);
          }
          ralloc_free(db_nir);
+         if (result != VK_SUCCESS) {
+            ralloc_free(stats_nir);
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return result;
+         }
+      }
+
+      if (needs_stats) {
+         struct panvk_shader_variant *stats_variant =
+            &shader->variants[PANVK_FS_VARIANT_STATISTICS];
+         struct panvk_shader_desc_info stats_desc_info = {0};
+
+         if (state && state->ms && state->ms->sample_shading_enable)
+            stats_nir->info.fs.uses_sample_shading = true;
+
+         /* Insert statistics counter before clip_fs so clip_fs prepends its
+          * demote_if check ahead of it. */
+         NIR_PASS(_, stats_nir, panvk_nir_lower_fs_statistics);
+
+         NIR_PASS(_, stats_nir, panvk_per_arch(nir_lower_input_attachment_loads),
+                  state, &stats_variant->fs.input_attachment_read);
+
+         NIR_PASS(_, stats_nir, panvk_nir_lower_tile_image,
+                  &stats_variant->fs.tile_image_color_read,
+                  &stats_variant->fs.tile_image_z_read,
+                  &stats_variant->fs.tile_image_s_read);
+
+         {
+            uint8_t clip_dist_mask = 0;
+            if (vs_clip_dist_count >= 0) {
+               clip_dist_mask = BITFIELD_MASK(MIN2(vs_clip_dist_count, 8));
+            } else if (vs_varying_layout) {
+               clip_dist_mask = varying_layout_clip_dist_mask(vs_varying_layout);
+            } else if (stats_nir->info.clip_distance_array_size > 0) {
+               clip_dist_mask =
+                  BITFIELD_MASK(MIN2(stats_nir->info.clip_distance_array_size, 8));
+            }
+            if (clip_dist_mask)
+               NIR_PASS(_, stats_nir, panvk_nir_lower_clip_fs, clip_dist_mask);
+         }
+
+         nir_assign_io_var_locations(stats_nir, nir_var_shader_in);
+
+         panvk_lower_nir(dev, stats_nir, info->set_layout_count,
+                         info->set_layouts, info->robustness, state,
+                         &stats_desc_info, false);
+
+         nir_assign_io_var_locations(stats_nir, nir_var_shader_out);
+         panvk_lower_nir_io(stats_nir);
+         NIR_PASS(_, stats_nir, panvk_nir_lower_viewport_index_fs);
+         NIR_PASS(_, stats_nir, pan_nir_lower_fs_outputs, false, 0);
+
+         stats_variant->own_bin = true;
+         result = panvk_compile_nir(dev, stats_nir, info->flags, &inputs, state,
+                                    noperspective_varyings, &shader->desc_info,
+                                    stats_variant);
+         if (result == VK_SUCCESS && stats_variant->info.bifrost.uses_ld_var) {
+            shader->desc_info.fs_varying_attr_desc_count =
+               MAX2(shader->desc_info.fs_varying_attr_desc_count,
+                    stats_nir->num_inputs);
+         }
+         ralloc_free(stats_nir);
          if (result != VK_SUCCESS) {
             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
             return result;

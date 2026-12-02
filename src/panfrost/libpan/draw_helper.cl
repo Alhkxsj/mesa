@@ -71,6 +71,149 @@ panlib_update_prims_generated_query_indirect(
    }
 }
 
+static inline void
+panlib_add_pipeline_stat(uint64_t addr, uint64_t delta)
+{
+   if (addr && delta)
+      *((global uint64_t *)(uintptr_t)addr) += delta;
+}
+
+KERNEL(1)
+panlib_update_pipeline_stats_indirect(
+   global const uint64_t *stat_addrs, global uint32_t *draw_count_buffer,
+   uint32_t max_draw_count, uint32_t cmd_stride, constant uint32_t *cmd,
+   uint32_t view_count, uint32_t prim_u32, uint32_t rasterizer_discard)
+{
+   enum mesa_prim prim = (enum mesa_prim)prim_u32;
+   uint32_t draw_count = draw_count_buffer ?
+      min(*draw_count_buffer, max_draw_count) : max_draw_count;
+
+   uint64_t total_verts = 0;
+   uint64_t total_prims = 0;
+
+   for (uint32_t draw_id = 0; draw_id < draw_count; draw_id++) {
+      uint64_t vertex_count = cmd[0];
+      uint64_t instance_count = cmd[1];
+      uint64_t prims_per_instance =
+         u_decomposed_prims_for_vertices(prim, (uint32_t)vertex_count);
+
+      total_verts += vertex_count * instance_count * view_count;
+      total_prims += prims_per_instance * instance_count * view_count;
+
+      cmd = (constant uint32_t *)((uintptr_t)cmd + cmd_stride);
+   }
+
+   panlib_add_pipeline_stat(stat_addrs[0], total_verts);
+   panlib_add_pipeline_stat(stat_addrs[1], total_prims);
+   panlib_add_pipeline_stat(stat_addrs[2], total_verts);
+   if (!rasterizer_discard) {
+      panlib_add_pipeline_stat(stat_addrs[3], total_prims);
+      panlib_add_pipeline_stat(stat_addrs[4], total_prims);
+   }
+}
+
+KERNEL(SUBGROUP_SIZE * SUBGROUP_SIZE)
+panlib_update_pipeline_stats_restart(
+   global const uint64_t *stat_addrs, uint64_t index_buffer,
+   uint32_t index_buffer_size_el, global uint32_t *draw_count_buffer,
+   uint32_t max_draw_count, uint32_t cmd_stride,
+   constant VkDrawIndexedIndirectCommand *cmd, uint32_t direct_index_count,
+   uint32_t direct_instance_count, uint32_t direct_first_index,
+   uint32_t view_count, uint32_t prim_u32, uint32_t index_bytes,
+   uint32_t rasterizer_discard)
+{
+   assert(get_sub_group_size() == SUBGROUP_SIZE);
+
+   enum mesa_prim prim = (enum mesa_prim)prim_u32;
+   uint32_t restart_index = index_bytes == 4 ? 0xffffffffu :
+                            (1u << (index_bytes * 8)) - 1u;
+   uint32_t tid = cl_local_id.x;
+
+   uint32_t draw_count = cmd
+      ? (draw_count_buffer ? min(*draw_count_buffer, max_draw_count)
+                           : max_draw_count)
+      : 1u;
+
+   POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, SUBGROUP_SIZE * SUBGROUP_SIZE);
+
+   uint64_t total_verts = 0;
+   uint64_t total_prims = 0;
+
+   for (uint32_t draw_id = 0; draw_id < draw_count; draw_id++) {
+      uint32_t count = direct_index_count;
+      uint32_t instance_count = direct_instance_count;
+      uint32_t first_index = direct_first_index;
+
+      if (cmd) {
+         constant VkDrawIndexedIndirectCommand *cur =
+            (constant VkDrawIndexedIndirectCommand *)
+               ((uintptr_t)cmd + cmd_stride * draw_id);
+         count = cur->indexCount;
+         instance_count = cur->instanceCount;
+         first_index = cur->firstIndex;
+      }
+
+      uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
+         index_buffer, index_buffer_size_el, first_index, index_bytes));
+      uint32_t in_range_el =
+         poly_index_buffer_range_el(index_buffer_size_el, first_index);
+
+      uint32_t out_verts = 0;
+      uint32_t out_prims = 0;
+      uint32_t needle = 0;
+
+      while (needle < count) {
+         uint32_t next_restart = needle;
+         for (;;) {
+            uint32_t idx = next_restart + tid;
+            bool restart =
+               idx >= count ||
+               poly_load_index(in_ptr, in_range_el, idx, index_bytes) ==
+                  restart_index;
+
+            uint32_t next_offs = poly_work_group_first_true(restart, scratch);
+
+            next_restart += next_offs;
+            if (next_offs < cl_local_size.x)
+               break;
+         }
+
+         uint32_t subcount = next_restart - needle;
+         out_verts += subcount;
+         out_prims += u_decomposed_prims_for_vertices(prim, subcount);
+         needle = next_restart + 1;
+      }
+
+      total_verts += (uint64_t)out_verts * instance_count * view_count;
+      total_prims += (uint64_t)out_prims * instance_count * view_count;
+   }
+
+   if (tid == 0) {
+      panlib_add_pipeline_stat(stat_addrs[0], total_verts);
+      panlib_add_pipeline_stat(stat_addrs[1], total_prims);
+      panlib_add_pipeline_stat(stat_addrs[2], total_verts);
+      if (!rasterizer_discard) {
+         panlib_add_pipeline_stat(stat_addrs[3], total_prims);
+         panlib_add_pipeline_stat(stat_addrs[4], total_prims);
+      }
+   }
+}
+
+KERNEL(1)
+panlib_update_pipeline_stats_dispatch_indirect(
+   global const uint64_t *stat_addr_ptr, constant uint32_t *cmd,
+   uint32_t local_size_total)
+{
+   uint64_t stat_addr = *stat_addr_ptr;
+   if (!stat_addr)
+      return;
+
+   uint64_t groups = (uint64_t)cmd[0] * (uint64_t)cmd[1] * (uint64_t)cmd[2];
+   uint64_t invocations = groups * (uint64_t)local_size_total;
+   if (invocations)
+      *((global uint64_t *)(uintptr_t)stat_addr) += invocations;
+}
+
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

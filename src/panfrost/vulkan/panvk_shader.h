@@ -204,6 +204,7 @@ struct panvk_graphics_sysvals {
       aligned_u64 blend_descs[MAX_RTS];
 #if PAN_ARCH >= 10
       float depth_bounds[2];
+      aligned_u64 stat_invocations_ptr;
 #endif
    } fs;
 
@@ -500,6 +501,8 @@ enum panvk_fs_variant {
 #if PAN_ARCH >= 10
    /* Fragment shader variant with depth bounds test via tilebuffer depth load */
    PANVK_FS_VARIANT_DEPTH_BOUNDS,
+   /* Fragment shader variant with pipeline statistics invocation counter */
+   PANVK_FS_VARIANT_STATISTICS,
 #endif
 
    PANVK_FS_VARIANTS,
@@ -547,6 +550,7 @@ static const char *panvk_fs_shader_variant_name[] = {
    [PANVK_FS_VARIANT_HW] = NULL,
 #if PAN_ARCH >= 10
    [PANVK_FS_VARIANT_DEPTH_BOUNDS] = "depth_bounds",
+   [PANVK_FS_VARIANT_STATISTICS] = "statistics",
 #endif
 };
 
@@ -622,6 +626,17 @@ panvk_shader_depth_bounds_variant(const struct panvk_shader *shader)
 
    const struct panvk_shader_variant *var =
       &shader->variants[PANVK_FS_VARIANT_DEPTH_BOUNDS];
+   return var->bin_size ? var : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_statistics_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_FRAGMENT)
+      return NULL;
+
+   const struct panvk_shader_variant *var =
+      &shader->variants[PANVK_FS_VARIANT_STATISTICS];
    return var->bin_size ? var : NULL;
 }
 

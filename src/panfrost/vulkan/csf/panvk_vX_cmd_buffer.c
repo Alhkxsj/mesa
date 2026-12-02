@@ -1071,6 +1071,13 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
          cmdbuf->state.gfx.occlusion_query.inherited = true;
          cmdbuf->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
       }
+
+      if (pBeginInfo->pInheritanceInfo &&
+          pBeginInfo->pInheritanceInfo->pipelineStatistics) {
+         cmdbuf->state.pipeline_stats.inherited = true;
+         cmdbuf->state.pipeline_stats.mask =
+            pBeginInfo->pInheritanceInfo->pipelineStatistics;
+      }
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
@@ -1195,6 +1202,45 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          }
       }
 
+      if (secondary->state.pipeline_stats.inherited &&
+          !primary->state.pipeline_stats.inherited) {
+         struct cs_builder *sec_comp =
+            panvk_get_cs_builder(secondary, PANVK_SUBQUEUE_COMPUTE);
+         if (!cs_is_empty(sec_comp)) {
+            struct cs_builder *prim_comp =
+               panvk_get_cs_builder(primary, PANVK_SUBQUEUE_COMPUTE);
+            struct cs_index addr_reg = cs_scratch_reg64(prim_comp, 0);
+            for (uint32_t s = 0; s < PANVK_PIPELINE_STAT_COUNT; s++) {
+               uint64_t addr = primary->state.pipeline_stats.active
+                                  ? primary->state.pipeline_stats.addrs[s]
+                                  : 0;
+               cs_move64_to(prim_comp, addr_reg, addr);
+               cs_store64(prim_comp, addr_reg, cs_subqueue_ctx_reg(prim_comp),
+                          offsetof(struct panvk_cs_subqueue_context,
+                                   pipeline_stat_addrs[s]));
+            }
+            cs_flush_stores(prim_comp);
+         }
+
+         struct cs_builder *sec_vt =
+            panvk_get_cs_builder(secondary, PANVK_SUBQUEUE_VERTEX_TILER);
+         if (!cs_is_empty(sec_vt)) {
+            struct cs_builder *prim_vt =
+               panvk_get_cs_builder(primary, PANVK_SUBQUEUE_VERTEX_TILER);
+            struct cs_index addr_reg = cs_scratch_reg64(prim_vt, 0);
+            uint64_t fs_addr =
+               primary->state.pipeline_stats.active
+                  ? primary->state.pipeline_stats
+                       .addrs[PANVK_PIPELINE_STAT_FS_INVOCATIONS]
+                  : 0;
+            cs_move64_to(prim_vt, addr_reg, fs_addr);
+            cs_store64(prim_vt, addr_reg, cs_subqueue_ctx_reg(prim_vt),
+                       offsetof(struct panvk_cs_subqueue_context,
+                                pipeline_stat_addrs[PANVK_PIPELINE_STAT_FS_INVOCATIONS]));
+            cs_flush_stores(prim_vt);
+         }
+      }
+
       for (uint32_t j = 0; j < ARRAY_SIZE(primary->state.cs); j++) {
          struct cs_builder *sec_b = panvk_get_cs_builder(secondary, j);
          assert(cs_is_valid(sec_b));
@@ -1241,6 +1287,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
        * it without beginning a new query of its own. */
       if (secondary->state.gfx.render.oq.last)
          primary->state.gfx.render.oq = secondary->state.gfx.render.oq;
+      else if (secondary->state.gfx.render.oq.chain)
+         primary->state.gfx.render.oq.chain = secondary->state.gfx.render.oq.chain;
 
       /* If the render context we passed to the secondary command buffer got
        * invalidated, reset the FB/tiler descs and treat things as if we

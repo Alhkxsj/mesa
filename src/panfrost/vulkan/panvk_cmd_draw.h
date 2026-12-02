@@ -183,6 +183,9 @@ struct panvk_cmd_graphics_state {
       uint64_t blend_descs[MAX_RTS];
       uint64_t push_uniforms;
       bool required;
+#if PAN_ARCH >= 10
+      bool stats_active;
+#endif
 #if PAN_ARCH < 9
       uint64_t rsd;
 #endif
@@ -351,6 +354,11 @@ fs_required(const struct panvk_cmd_graphics_state *state,
 
    if (!fs_info)
       return false;
+
+#if PAN_ARCH >= 10
+   if (state->fs.stats_active)
+      return true;
+#endif
 
    /* If we generally have side effects */
    if (fs_info->fs.sidefx)

@@ -417,6 +417,7 @@ test_policy(void)
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = true,
       .occlusionQueryPrecise = true,
+      .pipelineStatisticsQuery = true,
       .inheritedQueries = true,
       .fillModeNonSolid = true,
       .depthBounds = true,

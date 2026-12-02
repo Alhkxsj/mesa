@@ -17,6 +17,7 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
 #include "panvk_cmd_meta.h"
+#include "panvk_cmd_precomp.h"
 #include "panvk_cmd_push_constant.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
@@ -331,6 +332,95 @@ panvk_per_arch(cmd_dispatch_shader)(
 }
 
 static void
+update_pipeline_stats_dispatch(struct panvk_cmd_buffer *cmdbuf,
+                               const struct panvk_shader_variant *cs,
+                               const struct panvk_dispatch_info *info)
+{
+   const struct panvk_pipeline_stats_state *ps = &cmdbuf->state.pipeline_stats;
+   if (ps->meta_depth > 0)
+      return;
+
+   if (!(ps->mask & VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT))
+      return;
+
+   struct cs_builder *b =
+      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   const uint32_t local_size_total =
+      cs->cs.local_size.x * cs->cs.local_size.y * cs->cs.local_size.z;
+   const bool indirect = info->indirect.buffer_dev_addr != 0;
+
+   struct pan_ptr addr_mem = {0};
+   if (indirect) {
+      addr_mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(uint64_t), 8);
+      if (!addr_mem.gpu) {
+         vk_command_buffer_set_error(&cmdbuf->vk,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      if (!ps->inherited)
+         *((uint64_t *)addr_mem.cpu) =
+            ps->addrs[PANVK_PIPELINE_STAT_CS_INVOCATIONS];
+   }
+
+   panvk_cond_render(cmdbuf, b) {
+      if (indirect) {
+         if (ps->inherited) {
+            struct cs_index dst = cs_scratch_reg64(b, 0);
+            struct cs_index tmp = cs_scratch_reg64(b, 2);
+            cs_move64_to(b, dst, addr_mem.gpu);
+            cs_load64_to(
+               b, tmp, cs_subqueue_ctx_reg(b),
+               offsetof(struct panvk_cs_subqueue_context,
+                        pipeline_stat_addrs[PANVK_PIPELINE_STAT_CS_INVOCATIONS]));
+            cs_store64(b, tmp, dst, 0);
+            cs_flush_stores(b);
+         }
+
+         struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+         struct panlib_update_pipeline_stats_dispatch_indirect_args args = {
+            .stat_addr_ptr = addr_mem.gpu,
+            .cmd = info->indirect.buffer_dev_addr,
+            .local_size_total = local_size_total,
+         };
+         panlib_update_pipeline_stats_dispatch_indirect_struct(
+            &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
+      } else {
+         uint64_t groups = (uint64_t)info->direct.wg_count.x *
+                           (uint64_t)info->direct.wg_count.y *
+                           (uint64_t)info->direct.wg_count.z;
+         uint64_t invocations = groups * (uint64_t)local_size_total;
+         if (invocations == 0)
+            continue;
+
+         struct cs_index addr = cs_scratch_reg64(b, 0);
+         struct cs_index val = cs_scratch_reg64(b, 2);
+         struct cs_index scratch = cs_scratch_reg64(b, 4);
+
+         if (ps->inherited) {
+            cs_load64_to(
+               b, addr, cs_subqueue_ctx_reg(b),
+               offsetof(struct panvk_cs_subqueue_context,
+                        pipeline_stat_addrs[PANVK_PIPELINE_STAT_CS_INVOCATIONS]));
+            cs_if(b, MALI_CS_CONDITION_NEQUAL, addr) {
+               cs_load64_to(b, val, addr, 0);
+               cs_flush_loads(b);
+               panvk_cs_add_u64_const(b, val, invocations, scratch);
+               cs_store64(b, val, addr, 0);
+            }
+         } else if (ps->addrs[PANVK_PIPELINE_STAT_CS_INVOCATIONS]) {
+            cs_move64_to(b, addr,
+                         ps->addrs[PANVK_PIPELINE_STAT_CS_INVOCATIONS]);
+            cs_load64_to(b, val, addr, 0);
+            cs_flush_loads(b);
+            panvk_cs_add_u64_const(b, val, invocations, scratch);
+            cs_store64(b, val, addr, 0);
+         }
+         cs_flush_stores(b);
+      }
+   }
+}
+
+static void
 cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
    const struct panvk_shader_variant *cs =
@@ -405,6 +495,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    panvk_per_arch(cmd_dispatch_shader)(cmdbuf, cs, cs_desc_state,
                                        cmdbuf->state.compute.push_uniforms,
                                        tsd, info);
+   update_pipeline_stats_dispatch(cmdbuf, cs, info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
