@@ -1,0 +1,61 @@
+# PanVK kbase 持久化顺序路线图与上游对比清单（2026-12-03）
+
+> **交接硬规则**：本项目按严格顺序推进，**任何跨会话交接都不得遗漏本文件内未标 `[DONE]` 的事项**；每完成一项须在此更新状态与实测数据，并同步到 [STATUS.md](STATUS.md)。
+
+---
+
+## 一、严格顺序路线图（继承自会话 `8b9ba5c9` 并持续更新）
+
+| 顺序 | 事项 | 当前状态 | 已完成部分 | 尚未完成 / 必须补齐的残留项 |
+|---:|---|---|---|---|
+| **1** | **Anland 真机接入 + Wayland 零拷贝闭环** | **部分完成（缺真机实测）** | 驱动侧 `VK_KHR_wayland_surface` + `VK_EXT_image_drm_format_modifier` + DRM-less EGL `kopper` 零拷贝 + KCPU `sync_file` 已全部落地；自建 Wayland 合成器（`8,737–12,635 FPS`，AFBC 零拷贝）与 `SURFACELESS_MESA` + `/dev/dma_heap/system`（65,536/65,536 PASS）及 `anland-mali-mtk.patch` 原生库编译链接已验通 | **必须补齐**：① 将 `/home/zl/github/anland-mali-mtk.patch` 打入 Anland 仓库并完成 Android Consumer Gradle APK 构建安装；② 在 Android 端启动 Anland，使 `/run/display.sock`（当前仍为 0 字节占位文件）成为真实 UNIX socket；③ 在真实 Anland 合成器 + 桌面（Mutter/KWin 等）下端到端实测显示、AFBC/modifier 协商、窗口缩放、屏幕旋转重连与真实 Zink/Vulkan 帧率 |
+| **2** | **Zink + PanVK / Compute 帧率与带宽压榨** | **进行中（图形已突破，Compute 待深挖）** | Wayland 零拷贝 `8,737–12,635 FPS`；Termux:X11 Zink `glmark2` **778 → 8,025（+931%）**、`glmark2-es2` **575 → 7,613**；修复 G925 `num_registers_per_core` + 激活天玑 9400 SLC (`group 6`, 命中率 `28 → 5,397`) + 驱动内部 ACE-Lite（提交延迟 `11.38 → 3.62 µs`）；Geekbench 6 Vulkan Compute **13,364 → 15,043（SLC 单测）/ 14,751（终态组合 `7000032`）** | **必须补齐**：① 拉齐 Geekbench 6 Vulkan Compute 与闭源 25,913 的剩余差距（优先合入下方上游 Compute/编译器优化 `a0d59380`、`1fe05a79`、`aa0c6515`，并核查 WLS cmdbuf 复用、Valhall `ls` 访存优化及内部 ACE-Lite 在大算力场景下的轻微波动）；② 在真机 Anland 跑通后复测真实桌面与 Zink `glmark2` 满载分数 |
+| **3** | **真实重负载兼容与性能（DXVK / Wine / 模拟器 / 桌面 GL）+ BC1–BC7 透明软解** | **待启动** | Vulkan 1.4（85/86 提升扩展）+ OpenGL 4.6 / GLES 3.2 已就绪 | ① 实测 DXVK / Box64+Wine / 模拟器 / Blender 等真实重负载；② 实现 Mali-G925 硬件缺失的 **BC1–BC7（S3TC/RGTC/BPTC）GPU Compute 透明解码**（图像视图/采样/拷贝全链路） |
+| **4** | **光栅化剩余 4 项核心特性** | **待启动** | 非实心多边形、`shaderClipDistance`、`shaderCullDistance`、`multiViewport`、`geometryShader`、`tessellationShader` 已全绿 | 补齐 `smoothLines` 与 `stippled*Lines`×3（当前剩余 15 项可推进核心特性中最易收口部分） |
+| **5** | **`bufferDeviceAddressCaptureReplay`** | **待启动** | 已确认 MTK kbase 1.30 拒绝 `SAME_VA` `mmap(MAP_FIXED_NOREPLACE)` | 查核 MTK kbase 1.30 `FIXED_VA` 区间是否放行；若内核支持则实现固定 GPU VA 复现（服务 RenderDoc 等抓帧回放） |
+| **6** | **Sparse Binding / Residency（10 项核心特性）** | **待启动（低优先级）** | — | 先调研 MTK kbase 1.30 是否开放稀疏页表/局部绑定 ioctl，仅在内核具备真实硬件页表能力时推进 |
+
+### 伴随追踪的已知缺口（与 [STATUS.md §4](STATUS.md) 同步）
+
+- [ ] `helperInvocation` 边缘问题（Stage B 遗留 — 上游已有 `763ae2af` / `4be8828e` 修复，待引入验证）
+- [ ] SPIR-V 巨常量编译耗时
+- [ ] ASTC 3D 原生块（硬件位可见，Vulkan 3D 块用例当前 NSUP）
+- [ ] `vertexPipelineStoresAndAtomics`（确认 Mali-G925 256 连续顶点组硬件重试边界，与闭源及上游保持默认关闭 + opt-in）
+
+---
+
+## 二、Mesa 上游增量对比与借鉴清单（2026-10-14 → 2026-12-02）
+
+- **我们的上游分叉基线**：`e54b94fd`（2026-10-14，Mesa `26.3.0-devel`）
+- **上游最新快照**：`be9c2e25`（2026-12-02，约 1.5 个月增量：`src/panfrost/` 237 笔、Zink ~45 笔、WSI/EGL ~45 笔）
+
+### A. 我们已领先上游的能力（无需照搬，注意合并冲突）
+
+1. **`mali_kbase` CSF 完整用户态后端 + 天玑 9400 SLC (`group 6`) + 驱动内部 ACE-Lite**（上游仅支持 DRM `panthor`）。
+2. **默认开启的完整 `geometryShader` + `tessellationShader` + GS/TES XFB + `multiViewport` + `shaderCullDistance` + `fillModeNonSolid`**（上游于 11-17 刚合入 `abb197d7`，GS 仍隐藏在 driconf 后面，尚未落地我们这套已通过 534/534 CTS 的 Tessellation）。
+3. **DRM-less Wayland / X11 EGL `kopper` 零拷贝与 X11 `kopper` 几何查询缓存**（解决无 DRM render node 环境下的 Zink 零拷贝与 Termux:X11 吞吐）。
+
+### B. 极高收益 — 强烈建议立即借鉴 / Cherry-pick（直接命中 Compute 与 Zink 痛点）
+
+| 优先级 | 上游提交 | 日期 | 内容与实测/预期收益 | 改动规模 |
+|---:|---|---|---|---|
+| **P0** | `a0d59380` `pan: Remove workgroup limits from the max_threads computation` | 2026-12-01 | 去掉 `pan_compute_max_thread_count()` 中错误的 `max_threads_per_wg`（1024）截断，恢复 Valhall 真实核级线程占用率（2048），**上游实测 Compute 吞吐直接暴涨 +32% ~ +46.6%**（`fp16-vec4` +46.58%、`fp32-vec4` +43.42%、`int8-dotprod` +38.02%），直击 Geekbench 6 Compute 差距 | 极小（6 文件，+17/-12 行） |
+| **P0** | `1fe05a79` `pan/bi: Run CSE before load_store_vectorize` | 2026-11-17 | 在 `opt_load_store_vectorize` 前跑 CSE，把被拆散的 16 个标量 `@load_ubo` 合并回 4 条 `32x4` 向量化加载，直击 Geekbench 6 Compute 的 **`ls` 周期瓶颈** | 极小（1 文件，+6 行） |
+| **P0** | `aa0c6515` `pan/bi: Rewrite small-constants and power-of-two fpows into fmul chains` | 2026-11-17 | 将小常量/2的幂次 `fpow` 展开为 `fmul` 链，shader-db 实测 SFU -28.05%、CVT -19.22%、0 hurt | 极小（1 文件，+22 行） |
+| **P1** | `44989e5a` + `b26645ea` `zink: enable subgroups even if shaderFloat64 is not exposed` | 2026-10-31 | Mali-G925 无原生 FP64，之前 Zink 因此屏蔽了 OpenGL subgroups；引入后可解锁 `GL_KHR_shader_subgroup`（并修复 shuffle 操作数符号） | 极小 |
+| **P1** | `608a6321` + `23f2d102` + `0e9e1086` + `c1997d08` + `c2179435`（Zink 热路径与 kopper 修复） | 2026-10-30 ~ 11-18 | 合并 flush 内存屏障为单次调用、修复 suballocated BO 按整块 slab 计入 batch 压力导致的提前 flush、修复 `kopper` 交换链尺寸/过期索引与单采样无效 resolve | 小 |
+| **P1** | `763ae2af` + `4be8828e` `bi_helper_invocations.c` OOB 修复 | 2026-11-30 | 修复 `bi_helper_invocations.c` 非 SSA 源/目的越界读写 bitset，直接呼应我们 Stage B 遗留的 `helperInvocation` 追踪项 | 极小（+8/-5 行） |
+| **P1** | `141f953e` + `0a65740a` + `75217eab` + `c1584b1b` + `d1f8f92f`（CSF Tiler OOM FBD 保护） | 2026-11-10 ~ 11-27 | 修复 Tiler OOM 覆写普通 FBD 导致非 simultaneous cmdbuf 重提交 GPU 缺页，补齐 `copy_fbd` 后缺失 flush 与 VRS/multiview 复制 | 中小（~60 行） |
+| **P1** | `681b4df9` `panfrost: round up AFBC superblock payload sizes to 128 bytes` | 2026-11-29 | 修复 10-bit YUV 等格式 AFBC superblock payload 未按 128 字节对齐问题（利好 Anland/媒体解码零拷贝） | 小 |
+| **P1** | `76419839` `panvk: Increase maxUniformBufferRange for v9+` | 2026-11-05 | Valhall v9+ `maxUniformBufferRange` 从 1 MiB 提升至 **2 GiB**（显著改善 DXVK / 大 UBO 应用兼容） | 极小（+8/-3 行） |
+| **P1** | `9c988b2d` + `e3b2cefc` + `ea40598a` + `555d65ac` + `bf472102` + `13ebbc00` | 2026-11-02 ~ 11-27 | 一组小而精的编译器/正确性补丁：FP16 `write_imageh`、8-bit extract、Valhall swizzle 越界读、可变工作组 `load_num_subgroups`、屏障去 helper、空 texel buffer 除零 | 极小 |
+
+### C. 中长期高价值特性（按需引入，改动量中～大）
+
+| 上游系列 | 日期 | 价值评估 |
+|---|---|---|
+| `e233d9a0` + `19494292` + `dd2a0b5b` 等：**`VK_EXT_descriptor_buffer` + 紧密 CombinedImageSampler / IUB 打包** | 2026-11-24 ~ 11-27 | 对未来 **Zink / DXVK / VKD3D** 降低描述符更新 CPU 开销非常有用（但涉及描述符布局重构，需整组同步） |
+| `4be9918e..4bc43557`：**宽 FP16 Cooperative Matrix (`MMUL.v2f16`)** | 2026-12-02 | 对 Vulkan 矩阵/AI 推理负载（llama.cpp Vulkan 等）有显著加成 |
+| `8a971b01` + `ce1d8992`：**v9–v13 硬件打包 YUV422 采样** | 2026-10-23 | 利好视频播放器/Anland 硬件视频零拷贝 |
+| `3b4bc36e` + `c5b7cb79` + `cce5fbbd` + `2016921b` + `f2f42046`：**WSI X11/Wayland 稳定性与内存泄漏修复** | 2026-10-20 ~ 11-09 | `wsi_common_x11` 空指针保护、独立 Present 事件连接、复用 pixmap IdleNotify、Wayland dmabuf feedback 泄漏、surfaceless 无效 fd 保护 |
+| **`kraid`（Rust 版新一代 Valhall 编译器）** | 持续演进 | 上游正加速迭代（11 月仍在大量修 RA/FAU/legalize/function，尚非默认替代 Bifrost）；保持观望，暂不急于切入 |

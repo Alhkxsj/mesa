@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [顺序路线图与上游对比](ROADMAP.md)
 
 # PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-03）
 
@@ -30,7 +30,7 @@
    - `pan-kmod-host`：**87/87 OK（`-O0` & `-O3` 双构建）**；
    - **Termux:X11 Zink `glmark2`（GLX 4.6, `mailbox`）**：Score **3,772 → 8,025（+112.8%，`clear` 9,648 / `build` 8,105 / `shading phong` 6,326 FPS，较最初 778 提升 10.3×）**；
    - **Termux:X11 Zink `glmark2-es2`（EGL 3.2, `mailbox`）**：Score **3,692 → 7,613（+106.2%，`clear` 8,549 / `build` 7,924 / `shading phong` 6,369 FPS，较最初 575 提升 13.2×）**；
-   - **Geekbench 6 Vulkan Compute**：由 `13,364`（`6999944`）→ `13,812`（`6999983`，仅修寄存器）→ **`15,043`（`7000002`，+ MTK SLC `group 6`，Edge Detection 达 29,032 = 闭源 82.3%、Horizon Detection 22,765 = 较基线 +97.5%）**；
+   - **Geekbench 6 Vulkan Compute**：由 `13,364`（`6999944`）→ `13,812`（`6999983`，仅修寄存器）→ **`15,043`（`7000002`，+ MTK SLC `group 6`，Edge Detection 达 29,032 = 闭源 82.3%、Horizon Detection 22,765 = 较基线 +97.5%）** / 终态组合默认环境 **`14,751`（`7000032`，Background Blur 7,033 / Feature Matching 4,699 / Stereo Matching 33,993 / Particle Physics 36,919 创本机新高）**；
    - **回归与一致性**：`cache-submit-bench 512 64` **`mismatches=0`（`-O3` `submit_us_p50=3.62`）**、`timestamp-queues 64` **64/64 PASS（`-O3` & `-O0`，`failures=0/7`）**、`present-draw-probe 500` **`readback_fail=0/500`**、`resize_oldswapchain_probe` **20/20（0 失败）**、CTS `synchronization.basic` **24/24**、`synchronization2.basic` **18/18**、`api.external.memory.dma_buf` **44/44**（0 Fail）、`vkmark xcb mailbox` `vertex` **20,427** / `shading phong` **10,110 FPS**、`glxinfo -B` **OpenGL 4.6 Core/Compat + GLES 3.2**、`run-acceptance.sh --check` OK。
 
 ### 上一版（`4d6dc93f…` / `20261203-1`）已合入的核心增量
@@ -314,4 +314,4 @@
    - 真机定位确认主要重复执行根因为渲染中途 `TILER_OOM` 触发 CSF 固件挂起并重试顶点批；在显式开启该 opt-in 特性时预分配 `initial_chunks=32`（64 MiB）后，全量 `dEQP-VK.glsl.atomic_operations.*vert*` 达到 **66/66 Pass（0 Fail）**，全量 `dEQP-VK.memory_model.*.vert*` 从历史 ~100 Fail 提升至 **637/640 Pass（99.5%）**。
    - 进一步将初始分块拉到 `64`（128 MiB）复测 4 轮（288 例）后，仍在 `atomic_atomic.atomicrmw.*.vert` 观察到 1 例 **256 连续顶点**失败（287/288 = 99.65%），说明 Mali-G925 硬件仍存在极低概率的 256 顶点组抢占/重试边界，无法通过纯软件堆预分配做到 100% 保证。与闭源 r49p1、上游 PanVK 保持一致：**默认关闭，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` opt-in**。
 2. **Zink OpenGL/GLES 版本达成**：当前 Zink 在默认安装态已完整解锁 **OpenGL 4.6（Core + Compatibility，GLSL 4.60）与 OpenGL ES 3.2（GLSL ES 3.20）**，基础 Zink 要求零缺失告警，路线 A（`geometryShader` + `tessellationShader`）全部收尾。
-3. **其余追踪项**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时，以及 ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP）。
+3. **其余追踪项与持久化顺序待办**：Stage B 历史记录的 `helperInvocation` 边缘问题、SPIR-V 巨常量编译耗时、ASTC 3D 原生块（硬件位可见但 Vulkan 3D 块用例当前仍 NSUP），以及 **Anland 真机 APK 端到端实测、后续 1→6 顺序推进与 Mesa 上游增量对比清单**，均持久化登记于 [ROADMAP.md](ROADMAP.md)（跨会话不得遗忘）。
