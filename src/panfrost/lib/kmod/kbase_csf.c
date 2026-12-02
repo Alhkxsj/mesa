@@ -1511,6 +1511,45 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       }
    }
 
+   const bool diag = csf_diag();
+   if (abs_timeout_ns == 0 && !diag) {
+      if (ctx_is_lost(ctx)) {
+         errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                    ECANCELED : EIO;
+         return -1;
+      }
+      bool complete = true;
+      for (uint32_t i = 0; i < count; i++) {
+         struct kbase_csf_queue *q = queues[i];
+         if (queue_check_live(q))
+            return -1;
+         if (!targets[i])
+            continue;
+         uint64_t published =
+            atomic_load_explicit(&q->published_target, memory_order_acquire);
+         if (targets[i] > published) {
+            errno = EINVAL;
+            return -1;
+         }
+         cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+         uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
+         uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+         if (error) {
+            ctx_mark_lost(ctx);
+            errno = EIO;
+            return -1;
+         }
+         if (seqno < targets[i])
+            complete = false;
+      }
+      if (ctx_is_lost(ctx)) {
+         errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                    ECANCELED : EIO;
+         return -1;
+      }
+      return complete ? 1 : 0;
+   }
+
    uint64_t start_ns = monotonic_ns();
    uint64_t last_kick = start_ns;
    uint64_t last_seen[CSF_MAX_PUBLISH] = {0};
@@ -1519,8 +1558,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    do {                                                                       \
       int _ret = (value);                                                     \
       int _error = errno;                                                     \
-      diag_wait(queues, targets, last_seen, first_done_ns, count, _ret,      \
-                start_ns, abs_timeout_ns, _error);                          \
+      if (unlikely(diag))                                                     \
+         diag_wait(queues, targets, last_seen, first_done_ns, count, _ret,   \
+                   start_ns, abs_timeout_ns, _error);                         \
       return _ret;                                                            \
    } while (0)
    uint64_t rekick_ns = 500000000ull;
@@ -1572,7 +1612,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          if (seqno < targets[i])
             complete = false;
          last_seen[i] = seqno;
-         if (seqno >= targets[i] && !first_done_ns[i])
+         if (unlikely(diag) && seqno >= targets[i] && !first_done_ns[i])
             first_done_ns[i] = monotonic_ns();
       }
       if (ctx_is_lost(ctx)) {
@@ -1588,6 +1628,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
        * 300-1000 us of scheduler wakeup latency.  seqno_map remains valid for
        * the lifetime of the caller's queue reference. */
       uint64_t now = monotonic_ns();
+      uint32_t spin_iter = 0;
       while (now && now < spin_until && now < abs_timeout_ns) {
          if (ctx_is_lost(ctx)) {
             errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
@@ -1614,7 +1655,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             last_seen[i] = seqno;
             if (seqno < targets[i])
                spin_complete = false;
-            else if (!first_done_ns[i])
+            else if (unlikely(diag) && !first_done_ns[i])
                first_done_ns[i] = monotonic_ns();
          }
          if (spin_complete)
@@ -1622,13 +1663,16 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
 #if defined(__aarch64__)
          __asm__ volatile("yield" ::: "memory");
 #endif
-         now = monotonic_ns();
+         if ((++spin_iter & 15u) == 0)
+            now = monotonic_ns();
       }
 
       if (!now) {
          errno = EIO;
          WAIT_RETURN(-1);
       }
+      if (now >= abs_timeout_ns)
+         WAIT_RETURN(0);
       /* Re-kick periodically.  A kick can race with an in-flight group
        * suspend and get dropped, and the queue then sits with published work
        * the firmware never resumes.  Only the queues still short of their
@@ -1664,8 +1708,6 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          }
          last_kick = now;
       }
-      if (now >= abs_timeout_ns)
-         WAIT_RETURN(0);
 
       uint64_t remaining = abs_timeout_ns - now;
       uint64_t slice = MIN2(remaining, poll_slice_ns);

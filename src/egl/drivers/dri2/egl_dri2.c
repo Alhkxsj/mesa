@@ -926,6 +926,19 @@ dri2_initialize(_EGLDisplay *disp)
       break;
    case _EGL_PLATFORM_WAYLAND:
       ret = dri2_initialize_wayland(disp);
+      if (!ret && disp->Options.Zink && !disp->Options.ForceSoftware &&
+          !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false)) {
+         /* DRM-less Wayland (e.g. Mali kbase / Anland without a DRM render
+          * node): cleanly tear down the failed DRM attempt and retry through
+          * the swrast display path while preserving Options.Zink so kopper
+          * uses Vulkan WSI (VK_KHR_wayland_surface + zwp_linux_dmabuf_v1)
+          * zero-copy presentation on the hardware Vulkan device. */
+         dri2_display_destroy(disp);
+         dri2_dpy = dri2_display_create(disp);
+         if (!dri2_dpy)
+            return EGL_FALSE;
+         ret = dri2_initialize_wayland_swrast(disp);
+      }
       break;
    case _EGL_PLATFORM_ANDROID:
       ret = dri2_initialize_android(disp);

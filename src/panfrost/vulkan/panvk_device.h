@@ -107,6 +107,7 @@ struct panvk_device {
       thrd_t timeline_watch_thread;
       bool timeline_watch_running;
       bool timeline_watch_stop;
+      bool timeline_watch_idle;
 
       simple_mtx_t event_lock;
       struct list_head event_queues;

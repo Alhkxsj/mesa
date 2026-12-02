@@ -1092,7 +1092,8 @@ platform_x11_finalize(_EGLDisplay *disp, bool force_zink)
    if (!dri2_create_screen(disp))
       return false;
 
-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink)) {
+   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink ||
+                                dri2_dpy->fd_render_gpu < 0)) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       return false;
    }
@@ -1232,6 +1233,8 @@ dri2_initialize_x11(_EGLDisplay *disp)
       return EGL_FALSE;
 #endif
 
+   dri2_detect_swrast_kopper(disp);
+
 #ifdef HAVE_LIBDRM
    /* If LIBGL_KOPPER_DRI2 is enabled, skip the X11 render device checks.
     * We're going to enable Zink anyway.
@@ -1245,8 +1248,6 @@ dri2_initialize_x11(_EGLDisplay *disp)
          return EGL_FALSE;
    }
 #endif
-
-   dri2_detect_swrast_kopper(disp);
 
    if (dri2_dpy->kopper)
       return dri2_initialize_x11_kopper(disp, force_zink);

@@ -473,7 +473,8 @@ kopperSwapBuffers(struct dri_drawable *drawable, uint32_t flush_flags, int nrect
 
    dri_flush(ctx, drawable,
              __DRI2_FLUSH_DRAWABLE | flush_flags,
-             __DRI2_THROTTLE_SWAPBUFFER);
+             drawable->is_window ? __DRI2_NOTHROTTLE_SWAPBUFFER
+                                 : __DRI2_THROTTLE_SWAPBUFFER);
 
    struct pipe_box stack_boxes[64];
    if (nrects > ARRAY_SIZE(stack_boxes))

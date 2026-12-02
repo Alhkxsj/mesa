@@ -534,6 +534,8 @@ dri2_teardown_drm(struct dri2_egl_display *dri2_dpy)
 #ifdef HAVE_WAYLAND_PLATFORM
 EGLBoolean
 dri2_initialize_wayland(_EGLDisplay *disp);
+EGLBoolean
+dri2_initialize_wayland_swrast(_EGLDisplay *disp);
 void
 dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy);
 bool
@@ -541,6 +543,11 @@ dri2_wl_is_format_supported(void *user_data, uint32_t format);
 #else
 static inline EGLBoolean
 dri2_initialize_wayland(_EGLDisplay *disp)
+{
+   return _eglError(EGL_NOT_INITIALIZED, "Wayland platform not built");
+}
+static inline EGLBoolean
+dri2_initialize_wayland_swrast(_EGLDisplay *disp)
 {
    return _eglError(EGL_NOT_INITIALIZED, "Wayland platform not built");
 }

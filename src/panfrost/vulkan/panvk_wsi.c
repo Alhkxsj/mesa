@@ -180,15 +180,18 @@ panvk_kbase_sync_export_sync_file_kcpu(
 }
 
 static bool
-panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device,
-                              bool raw_fd_dri3)
+panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device)
 {
-   /* Default on for non-raw native kbase WSI (uAPI >= 1.30): exports the
-    * submitted image fence via KCPU sync_file and attaches it to the dma-buf,
-    * falling back to WaitForFences on the same fence if export/attach fails.
-    * Set PANVK_KBASE_WSI_KCPU_FENCES=0 to force CPU wait before present. */
+   /* Default on for native kbase WSI (uAPI >= 1.30): exports the submitted
+    * image fence via KCPU sync_file and attaches it to the dma-buf on WSI
+    * platforms without an async present thread (e.g. Wayland), falling back
+    * to WaitForFences on the same fence if export/attach fails.  X11 sets
+    * async_present_fence_wait and manages its own fence waits regardless of
+    * PANVK_KBASE_DRI3=raw, so global Termux:X11 env vars do not disable
+    * Wayland KCPU fences.  Set PANVK_KBASE_WSI_KCPU_FENCES=0 to force CPU
+    * wait before present. */
    const char *option = getenv("PANVK_KBASE_WSI_KCPU_FENCES");
-   return !raw_fd_dri3 && (!option || strcmp(option, "0")) &&
+   return (!option || strcmp(option, "0")) &&
           panvk_physical_device_uses_kbase(physical_device) &&
           panvk_kbase_sync_type.export_sync_file &&
           pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
@@ -197,8 +200,7 @@ panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device,
 #else
 static bool
 panvk_wsi_kcpu_fences_enabled(
-   UNUSED struct panvk_physical_device *physical_device,
-   UNUSED bool raw_fd_dri3)
+   UNUSED struct panvk_physical_device *physical_device)
 {
    return false;
 }
@@ -256,7 +258,7 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
        (dri3_option &&
         (!strcmp(dri3_option, "raw") || !strcmp(dri3_option, "termux"))));
    const bool kcpu_fences =
-       !sw_device && panvk_wsi_kcpu_fences_enabled(physical_device, raw_fd_dri3);
+       !sw_device && panvk_wsi_kcpu_fences_enabled(physical_device);
    const char *idle_fence_option = getenv("PANVK_KBASE_DRI3_IDLE_FENCE");
    const bool no_present_idle_fence =
       !sw_device && !raw_fd_dri3 &&

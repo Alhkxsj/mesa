@@ -3632,6 +3632,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    setup_renderdoc(screen);
+   /* PanVK kbase vkQueueSubmit is a ~13 us userspace doorbell write; offloading
+    * it to the zfq thread adds hundreds of microseconds of futex ping-pong on
+    * synchronous Wayland/X11 kopper presents.  Default to direct submit unless
+    * GALLIUM_THREAD is explicitly requested. */
+   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK &&
+       !os_get_option("GALLIUM_THREAD"))
+      screen->threaded_submit = false;
    if (screen->threaded_submit && !util_queue_init(&screen->flush_queue, "zfq", 8, 1, UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("zink: Failed to create flush queue.\n");
