@@ -901,7 +901,7 @@ zink_end_batch(struct zink_context *ctx)
 
    /* this is swapchain presentation semaphore handling */
    if (ctx->swapchain) {
-      if (zink_kopper_acquired(ctx->swapchain->obj->dt, ctx->swapchain->obj->dt_idx) && !ctx->swapchain->obj->present) {
+      if (zink_kopper_acquired(ctx->swapchain->obj->dt, zink_kopper_get_dt_idx(ctx->swapchain)) && !ctx->swapchain->obj->present) {
          bs->present = zink_kopper_present(screen, ctx->swapchain);
          bs->swapchain = ctx->swapchain;
       }
@@ -1089,7 +1089,7 @@ batch_reference_resource_move_internal(struct zink_batch_state *bs, struct zink_
    bs->buffer_indices_hashlist[hash] = idx & 0x7fff;
    bs->last_added_obj = res->obj;
    if (!(res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE)) {
-      bs->resource_size += res->obj->size;
+      bs->resource_size += bo->base.size;
    } else {
       /* Sparse backing pages are not directly referenced by the batch as
        * there can be a lot of them.

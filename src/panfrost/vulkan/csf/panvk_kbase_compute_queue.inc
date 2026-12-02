@@ -536,6 +536,7 @@ kbase_compute_cleanup(struct panvk_gpu_queue *queue)
    queue->render_desc_ringbuf.addr.host = NULL;
    panvk_pool_free_mem(&queue->tiler_heap.desc);
    panvk_pool_free_mem(&queue->tiler_heap.oom_fbd);
+   panvk_pool_free_mem(&queue->tiler_heap.oom_final_fbds);
    if (queue->kbase.init_stream) {
       panvk_priv_bo_unref(queue->kbase.init_stream);
       queue->kbase.init_stream = NULL;
@@ -756,6 +757,12 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
          panvk_pool_alloc_mem(&dev->mempools.rw, oom_alloc);
       if (!panvk_priv_mem_check_alloc(queue->tiler_heap.oom_fbd))
          return panvk_catch_indirect_alloc_failure(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+      oom_alloc.size *= MAX_FRAMEBUFFER_LAYERS;
+      queue->tiler_heap.oom_final_fbds =
+         panvk_pool_alloc_mem(&dev->mempools.rw, oom_alloc);
+      if (!panvk_priv_mem_check_alloc(queue->tiler_heap.oom_final_fbds))
+         return panvk_catch_indirect_alloc_failure(VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    queue->kbase.hide_retire_enabled = kbase_experiment_enabled("heapHideRetire");
    struct panvk_pool_alloc_info alloc = {
@@ -833,6 +840,8 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
              * contract as the panthor path). */
             ctx->tiler_oom_ctx.ir_scratch_fbd_ptr =
                panvk_priv_mem_dev_addr(queue->tiler_heap.oom_fbd);
+            ctx->tiler_oom_ctx.ir_final_fbds =
+               panvk_priv_mem_dev_addr(queue->tiler_heap.oom_final_fbds);
          }
       }
       struct cs_builder_conf conf = {.nr_registers = csif->cs_reg_count,
