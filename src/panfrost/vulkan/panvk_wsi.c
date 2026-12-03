@@ -191,11 +191,15 @@ panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device)
     * Wayland KCPU fences.  Set PANVK_KBASE_WSI_KCPU_FENCES=0 to force CPU
     * wait before present. */
    const char *option = getenv("PANVK_KBASE_WSI_KCPU_FENCES");
+   const bool force_on = option && !strcmp(option, "1");
    return (!option || strcmp(option, "0")) &&
           panvk_physical_device_uses_kbase(physical_device) &&
           panvk_kbase_sync_type.export_sync_file &&
-          pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
-                                           1, 30);
+          (pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
+                                            1, 30) ||
+           (force_on &&
+            pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
+                                             1, 18)));
 }
 #else
 static bool

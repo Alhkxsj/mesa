@@ -354,7 +354,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       long v = strtol(mem_group_env, NULL, 0);
       dev->gpu_mem_group = (v >= 0 && v <= 15) ? (uint8_t)v : 0;
    } else if (is_csf &&
-              pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
+              (pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) ||
+               pan_prod_id(props.gpu_id) == PAN_PROD_ID(12, 8, 0)) &&
               access("/sys/devices/platform/mgm", F_OK) == 0) {
       dev->gpu_mem_group = 6;
    } else {
@@ -858,9 +859,13 @@ kbase_kmod_is_csf(const struct pan_kmod_dev *dev)
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
+   const uint32_t prod_id = pan_prod_id(dev->props.gpu_id);
+   const bool supported_gpu =
+      prod_id == PAN_PROD_ID(13, 8, 0) ||
+      prod_id == PAN_PROD_ID(12, 8, 0);
    return kbase_kmod_is_csf(dev) &&
-          dev->driver.version.major == 1 && dev->driver.version.minor == 30 &&
-          pan_prod_id(dev->props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
+          dev->driver.version.major == 1 && dev->driver.version.minor >= 18 &&
+          supported_gpu &&
           dev->props.gpu_variant == 4 &&
           util_bitcount64(dev->props.shader_present) == 12 &&
           (dev->props.gpu_features & (1ull << 2)) &&
