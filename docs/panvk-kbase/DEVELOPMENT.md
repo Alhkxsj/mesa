@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Termux](TERMUX.md)
 
 # 开发规范、测试与发布流程
 
@@ -20,6 +20,8 @@
 ## 2. 日常开发与测试流程
 
 ### 2.1 编译与宿主单元测试
+
+> Termux 原生构建见 [TERMUX.md](TERMUX.md)。
 
 ```bash
 # 编译双构建并跑 132 项宿主单元测试（自动清洗环境，不受 /etc/profile.d 影响）

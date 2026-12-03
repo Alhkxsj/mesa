@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Termux](TERMUX.md)
 
 # PanVK kbase
 
@@ -14,7 +14,8 @@ conformant implementation.
 ## Requirements
 
 - Mali GPU with a kbase CSF kernel driver and `/dev/mali0`
-- Linux arm64 userspace; the tested environment is a Debian chroot
+- Linux arm64 userspace; tested on a Debian chroot and on **Termux native
+  (bionic)**, see [TERMUX.md](TERMUX.md)
 - A C compiler, `meson`, `ninja`, `python3`, `pkg-config`, and the
   Python modules `mako` and `yaml`
 - X11 development headers for the default `x11` platform
@@ -48,6 +49,11 @@ Other profiles and targets:
 The script configures Mesa with `-Dplatforms=x11`, the `kbase` and
 `panthor` panfrost KMDs, and the `panfrost` Vulkan driver. Extra Meson
 options can be passed with `--meson-arg`.
+
+## Termux
+
+Builds and runs on Termux (bionic) without a chroot. See
+[TERMUX.md](TERMUX.md).
 
 ## Install
 
@@ -100,6 +106,7 @@ conformance statement.
 - [DEVELOPMENT.md](DEVELOPMENT.md): build, test, package, troubleshooting
 - [LICENSING.md](LICENSING.md): MIT terms and file-header policy
 - [README.zh-CN.md](README.zh-CN.md): Chinese entry point
+- [TERMUX.md](TERMUX.md): native bionic build (Termux, no chroot)
 
 `ARCHITECTURE.md`, `DEVELOPMENT.md`, and `STATUS.md` are currently
 written in Chinese. This page is the English entry point and summarizes

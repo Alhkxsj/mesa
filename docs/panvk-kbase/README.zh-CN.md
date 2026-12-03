@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Termux](TERMUX.md)
 
 # PanVK kbase
 
@@ -16,14 +16,14 @@ Debian arm64 chroot。这个实现不构成 Khronos 一致性认证。
 | GPU | Mali-G925-Immortalis MC12 |
 | SoC | MT6991 / Dimensity 9400+ |
 | 内核接口 | `mali_kbase` CSF，`/dev/mali0`，UAPI 1.30 |
-| 用户态 | Debian arm64 chroot |
+| 用户态 | Debian arm64 chroot 或 Termux 原生（bionic） |
 | 显示 | X11 / Termux:X11 DRI3 |
 | 不在范围 | Android AHB / Gralloc / SurfaceFlinger |
 
 ## 依赖
 
 - 带 kbase CSF 内核驱动和 `/dev/mali0` 的 Mali GPU
-- Linux arm64 用户态；当前验证环境是 Debian chroot
+- Linux arm64 用户态；已在 Debian chroot 和 **Termux 原生（bionic）** 验证，后者见 [TERMUX.md](TERMUX.md)
 - C 编译器、`meson`、`ninja`、`python3`、`pkg-config`
 - Python 模块 `mako` 和 `yaml`
 - 默认 `x11` 平台需要的 X11 开发头文件
@@ -63,6 +63,10 @@ Debian arm64 chroot。这个实现不构成 Khronos 一致性认证。
 
 如果同级存在 `../mesa-port-builds/`，脚本会复用它；否则写入
 `./build/`。可以用 `--build-root` 或 `PANVK_BUILD_ROOT` 覆盖。
+
+## Termux
+
+无需 chroot，可在 Termux（bionic）上构建运行。见 [TERMUX.md](TERMUX.md)。
 
 ## 安装
 
@@ -112,6 +116,7 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
 - [DEVELOPMENT.md](DEVELOPMENT.md)：构建、测试、打包和常见问题
 - [LICENSING.md](LICENSING.md)：MIT 条款和文件头规则
 - [README.md](README.md)：英文入口
+- [TERMUX.md](TERMUX.md)：Termux 原生（bionic）构建，无需 chroot
 
 ## 许可证
 

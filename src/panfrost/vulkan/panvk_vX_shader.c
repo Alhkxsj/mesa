@@ -9,6 +9,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+/* [termux-bionic] clang treats _Alignof(expression) as a GNU extension and
+ * Mesa's warning set escalates it to an error on this toolchain. The construct
+ * is intentional upstream; keep it, silence the diagnostic locally. */
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wgnu-alignof-expression"
+#endif
+
 #include "genxml/gen_macros.h"
 
 #include "panvk_cmd_buffer.h"

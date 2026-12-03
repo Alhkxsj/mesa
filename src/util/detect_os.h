@@ -24,7 +24,13 @@
  * Android defines __linux__, so DETECT_OS_LINUX and DETECT_OS_POSIX will
  * also be defined.
  */
-#if defined(__ANDROID__)
+/*
+ * [termux-bionic] Termux is a bionic userspace with a plain Linux syscall
+ * surface: it has neither liblog, nor AOSP libsync / cutils / gralloc.
+ * Build with -DMESA_DETECT_OS_NO_ANDROID so the portable Linux paths are used
+ * instead of the AOSP-only ones.
+ */
+#if defined(__ANDROID__) && !defined(MESA_DETECT_OS_NO_ANDROID)
 #define DETECT_OS_ANDROID 1
 #endif
 

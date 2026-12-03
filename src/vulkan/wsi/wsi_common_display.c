@@ -61,6 +61,22 @@
 #include <poll.h>
 #include <stdbool.h>
 #include <math.h>
+
+/* [termux-bionic] Android's bionic libc does not implement the pthread
+ * cancellation API (pthread_cancel / pthread_setcanceltype are absent from
+ * <pthread.h> and libc.so). This direct-display WSI helper uses it to tear
+ * down its event thread, a path that is never taken on Termux/X11. Provide
+ * local no-op shims so the file still builds and links. */
+#if defined(__BIONIC__)
+#include <pthread.h>
+#ifndef PTHREAD_CANCEL_ASYNCHRONOUS
+#define PTHREAD_CANCEL_ASYNCHRONOUS 1
+#endif
+static inline int pthread_cancel(pthread_t __t) { (void)__t; return 0; }
+static inline int pthread_setcanceltype(int __type, int *__old) {
+   (void)__type; (void)__old; return 0;
+}
+#endif
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #ifdef HAVE_LIBUDEV
