@@ -475,6 +475,9 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->alphaToOne = api14;
       features->textureCompressionETC2 = api12;
       features->textureCompressionASTC_LDR = api12;
+      const char *force_bc = getenv("PANVK_FORCE_BC");
+      features->textureCompressionBC =
+         api12 && force_bc && force_bc[0] && strcmp(force_bc, "0") != 0;
       features->occlusionQueryPrecise = api12;
       features->pipelineStatisticsQuery = api14;
       features->geometryShader = api14;
