@@ -27,6 +27,9 @@ struct pan_model;
 struct pan_blendable_format;
 struct pan_format;
 struct panvk_instance;
+#ifdef HAVE_PAN_KMOD_KBASE
+struct panvk_kbase_dvfs_state;
+#endif
 
 struct panvk_physical_device {
    struct vk_physical_device vk;
@@ -79,6 +82,9 @@ struct panvk_physical_device {
 
    uint64_t compute_core_mask;
    uint64_t fragment_core_mask;
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct panvk_kbase_dvfs_state *kbase_dvfs;
+#endif
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_physical_device, vk.base, VkPhysicalDevice,

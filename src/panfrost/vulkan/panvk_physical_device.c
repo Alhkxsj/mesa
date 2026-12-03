@@ -388,6 +388,13 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
 
    free_disk_cache(device);
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (device->kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(device->kbase_dvfs);
+      device->kbase_dvfs = NULL;
+   }
+#endif
+
    pan_kmod_dev_destroy(device->kmod.dev);
 
    vk_physical_device_finish(&device->vk);
@@ -534,6 +541,13 @@ fail:
    if (device->vk.instance)
       vk_physical_device_finish(&device->vk);
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (device->kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(device->kbase_dvfs);
+      device->kbase_dvfs = NULL;
+   }
+#endif
+
    pan_kmod_dev_destroy(device->kmod.dev);
    device->kmod.dev = NULL;
 
@@ -562,7 +576,8 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
                                              &device->kmod.dev);
    if (result != VK_SUCCESS)
       return result;
-   panvk_kbase_configure_dvfs(path);
+   device->kbase_dvfs = panvk_kbase_dvfs_create(
+      path, pan_prod_id(device->kmod.dev->props.gpu_id));
    struct pan_kmod_dev *kdev = device->kmod.dev;
    kdev->props.allowed_group_priorities_mask =
       PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
