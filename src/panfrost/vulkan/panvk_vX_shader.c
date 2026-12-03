@@ -457,6 +457,14 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+
+   /* Move large constant tables into constant data before copy_prop_vars so
+    * huge SPIR-V LUTs (and BC decoder tables) do not trigger quadratic deref
+    * tracking through the optimization loop. Small tables remain for the
+    * post-unroll pass in panvk_lower_nir().
+    */
+   NIR_PASS(_, nir, nir_opt_large_constants, NULL, 256);
 
    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);

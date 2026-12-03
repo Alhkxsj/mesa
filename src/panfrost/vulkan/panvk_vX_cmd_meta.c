@@ -316,6 +316,8 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.vk_meta = false;
 #if PAN_ARCH >= 10
+   cmdbuf->state.gfx.csf_dirty_sets_valid = false;
+   cmdbuf->state.gfx.fs.unused = false;
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
    cmdbuf->state.pipeline_stats.meta_depth--;

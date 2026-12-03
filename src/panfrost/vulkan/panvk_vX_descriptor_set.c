@@ -32,6 +32,7 @@
 #include "panvk_image.h"
 #include "panvk_image_view.h"
 #include "panvk_macros.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_priv_bo.h"
 #include "panvk_sampler.h"
 
@@ -398,6 +399,8 @@ panvk_desc_pool_free_set(struct panvk_descriptor_pool *pool,
             set->desc_count * PANVK_DESCRIPTOR_SIZE);
 
       BITSET_SET(pool->free_sets, set_idx);
+      pool->free_sets_hint =
+         MIN2(pool->free_sets_hint, (uint32_t)(set_idx / BITSET_WORDBITS));
 
       /* Discard constness to call vk_descriptor_set_layout_unref(). */
       struct panvk_descriptor_set_layout *set_layout =
@@ -618,10 +621,16 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    }
 
    uint64_t descs_size = num_descs * PANVK_DESCRIPTOR_SIZE;
+   const uint32_t hint =
+      PANVK_PERF(DESC_POOL_HINT) ? pool->free_sets_hint : 0;
    uint32_t first_free_set =
-      __bitset_ffs(pool->free_sets, BITSET_WORDS(pool->max_sets));
+      __bitset_ffs(pool->free_sets + hint,
+                   BITSET_WORDS(pool->max_sets) - hint);
+   if (first_free_set)
+      first_free_set += hint * BITSET_WORDBITS;
    if (first_free_set == 0 || pool->desc_heap.free_size < descs_size)
       return panvk_error(pool, VK_ERROR_OUT_OF_POOL_MEMORY);
+   pool->free_sets_hint = (first_free_set - 1) / BITSET_WORDBITS;
 
    uint64_t descs_dev_addr = 0;
    if (num_descs) {
@@ -737,10 +746,26 @@ panvk_per_arch(ResetDescriptorPool)(VkDevice _device, VkDescriptorPool _pool,
 {
    VK_FROM_HANDLE(panvk_descriptor_pool, pool, _pool);
 
-   for (uint32_t i = 0; i < pool->max_sets; i++)
-      panvk_desc_pool_free_set(pool, &pool->sets[i]);
+   if (PANVK_PERF(DESC_POOL_HINT)) {
+      for (uint32_t w = 0; w < BITSET_WORDS(pool->max_sets); w++) {
+         BITSET_WORD used = ~pool->free_sets[w];
+
+         while (used) {
+            const uint32_t i = w * BITSET_WORDBITS + u_bit_scan(&used);
+
+            if (i >= pool->max_sets)
+               break;
+
+            panvk_desc_pool_free_set(pool, &pool->sets[i]);
+         }
+      }
+   } else {
+      for (uint32_t i = 0; i < pool->max_sets; i++)
+         panvk_desc_pool_free_set(pool, &pool->sets[i]);
+   }
 
    BITSET_SET_COUNT(pool->free_sets, 0, pool->max_sets);
+   pool->free_sets_hint = 0;
    return VK_SUCCESS;
 }
 

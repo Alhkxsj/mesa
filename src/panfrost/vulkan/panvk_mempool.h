@@ -14,17 +14,39 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
+enum panvk_slab_cache_kind {
+   PANVK_SLAB_CACHE_CS,
+   PANVK_SLAB_CACHE_DESC,
+   PANVK_SLAB_CACHE_TLS,
+   PANVK_SLAB_CACHE_COUNT,
+};
+
+struct panvk_slab_cache {
+   simple_mtx_t lock;
+   /* Idle slabs, oldest first. */
+   struct list_head bos;
+   uint32_t count;
+   uint32_t low, high;
+   uint64_t window_start_ns, window_ns;
+};
+
+void panvk_slab_cache_init(struct panvk_slab_cache *cache, uint64_t window_ns);
+void panvk_slab_cache_finish(struct panvk_slab_cache *cache);
+
 struct panvk_bo_pool {
    struct list_head free_bos;
+   struct panvk_slab_cache *cache;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
+   bo_pool->cache = NULL;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
+void panvk_bo_pool_give_to_cache(struct panvk_bo_pool *bo_pool, unsigned keep);
 
 struct panvk_pool_properties {
    /* BO flags to use in the pool */

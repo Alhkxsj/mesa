@@ -454,8 +454,21 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    vs_desc_state->driver_set.dev_addr = driver_set.gpu;
    vs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   if (!PANVK_PERF(CSF_DESC_DIRTY))
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
    return VK_SUCCESS;
+}
+
+static bool
+gfx_sets_dirty(const struct panvk_cmd_buffer *cmdbuf, uint32_t used_set_mask)
+{
+   if (!gfx_state_dirty(cmdbuf, DESC_STATE))
+      return false;
+
+   if (!PANVK_PERF(CSF_DESC_DIRTY) || !cmdbuf->state.gfx.csf_dirty_sets_valid)
+      return true;
+
+   return (cmdbuf->state.gfx.csf_dirty_sets & used_set_mask) != 0;
 }
 
 /* Only valid to call after prepare_vi() */
@@ -471,13 +484,20 @@ vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
        gfx_state_dirty(cmdbuf, BASE_INSTANCE))
       return true;
 
+   if (cmdbuf->state.gfx.vs.desc_repeat_count != 0)
+      return true;
+
+   uint32_t used_set_mask = cmdbuf->state.gfx.vs.shader->desc_info.used_set_mask;
+   if (!cmdbuf->state.gfx.gs.shader && cmdbuf->state.gfx.tes.shader)
+      used_set_mask |= cmdbuf->state.gfx.tes.shader->desc_info.used_set_mask;
+
    return dyn_gfx_state_dirty(cmdbuf, VI) ||
           dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) ||
           dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES) ||
           gfx_state_dirty(cmdbuf, VB) || gfx_state_dirty(cmdbuf, VS) ||
           gfx_state_dirty(cmdbuf, TCS) || gfx_state_dirty(cmdbuf, TES) ||
           gfx_state_dirty(cmdbuf, GS) ||
-          gfx_state_dirty(cmdbuf, DESC_STATE);
+          gfx_sets_dirty(cmdbuf, used_set_mask);
 }
 
 static VkResult
@@ -681,18 +701,21 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
 
    fs_desc_state->driver_set.dev_addr = driver_set.gpu;
    fs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   if (!PANVK_PERF(CSF_DESC_DIRTY))
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
    return VK_SUCCESS;
 }
 
 static bool
 fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
+   const struct panvk_shader *fs = get_fs(cmdbuf);
+
    return fs_user_dirty(cmdbuf) ||
           gfx_state_dirty(cmdbuf, VS) ||
           gfx_state_dirty(cmdbuf, TES) ||
           gfx_state_dirty(cmdbuf, GS) ||
-          gfx_state_dirty(cmdbuf, DESC_STATE);
+          gfx_sets_dirty(cmdbuf, fs ? fs->desc_info.used_set_mask : 0);
 }
 
 static VkResult
@@ -736,7 +759,7 @@ prepare_stage_desc(struct panvk_cmd_buffer *cmdbuf,
    }
 
    if (!stage_dirty &&
-       !gfx_state_dirty(cmdbuf, DESC_STATE) &&
+       !gfx_sets_dirty(cmdbuf, shader->desc_info.used_set_mask) &&
        stage_desc_state->res_table != 0)
       return VK_SUCCESS;
 
@@ -2952,7 +2975,9 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                  dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_WRITE_MASK) ||
                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
-                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS);
+                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
+                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP);
 #endif
    bool dcd0_dirty =
       dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||
@@ -2979,6 +3004,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
       dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
       /* line mode needs primitive topology */
       dyn_gfx_state_dirty(cmdbuf, IA_PRIMITIVE_TOPOLOGY) ||
       dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
@@ -8526,6 +8553,12 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
 
+   if (cmdbuf->state.gfx.fs.unused && cmdbuf->state.gfx.fs.required) {
+      cmdbuf->state.gfx.fs.unused = false;
+      gfx_state_set_dirty(cmdbuf, FS);
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   }
+
    if (cmdbuf->state.gfx.vi.base_instance != draw.instance.base) {
       cmdbuf->state.gfx.vi.base_instance = draw.instance.base;
       gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
@@ -9864,6 +9897,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    bool has_oq_chain =
       cmdbuf->state.gfx.render.oq.chain != 0 ||
       (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT);
+
+   panvk_per_arch(cmd_track_frag_writes)(cmdbuf);
+   if (inherits_render_ctx(cmdbuf))
+      cmdbuf->state.gfx.frag_written.overflow = true;
 
    /* Now initialize the fragment bits. */
    cs_update_frag_ctx(b) {

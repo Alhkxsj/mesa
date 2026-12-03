@@ -73,6 +73,9 @@ struct panvk_descriptor_pool {
    /* Initialize to ones */
    BITSET_WORD *free_sets;
 
+   /* Every free_sets word below this index is 0, so first-free search starts here. */
+   uint32_t free_sets_hint;
+
    uint32_t max_sets;
    struct panvk_descriptor_set *sets;
 };

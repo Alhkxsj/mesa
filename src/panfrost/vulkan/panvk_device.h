@@ -131,6 +131,9 @@ struct panvk_device {
       struct panvk_pool exec;
    } mempools;
 
+   bool slab_cache_enabled;
+   struct panvk_slab_cache slab_cache[PANVK_SLAB_CACHE_COUNT];
+
    struct {
       util_once_flag blackhole_once;
       struct pan_kmod_bo *blackhole;

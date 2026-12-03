@@ -34,6 +34,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_macros.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_precomp_cache.h"
 #include "panvk_priv_bo.h"
@@ -115,11 +116,21 @@ panvk_device_init_mempools(struct panvk_device *dev)
    };
 
    panvk_pool_init(&dev->mempools.exec, dev, NULL, NULL, &exec_pool_props);
+
+   dev->slab_cache_enabled = PAN_ARCH >= 10 && PANVK_PERF(CMD_SLAB_CACHE);
+   const uint64_t slab_cache_window_ns =
+      CLAMP(debug_get_num_option("PANVK_CMD_SLAB_CACHE_MS", 2000), 100,
+            600000) *
+      1000000ull;
+   for (unsigned i = 0; i < PANVK_SLAB_CACHE_COUNT; i++)
+      panvk_slab_cache_init(&dev->slab_cache[i], slab_cache_window_ns);
 }
 
 static void
 panvk_device_cleanup_mempools(struct panvk_device *dev)
 {
+   for (unsigned i = 0; i < PANVK_SLAB_CACHE_COUNT; i++)
+      panvk_slab_cache_finish(&dev->slab_cache[i]);
    panvk_pool_cleanup(&dev->mempools.rw);
    panvk_pool_cleanup(&dev->mempools.rw_nc);
    panvk_pool_cleanup(&dev->mempools.exec);
