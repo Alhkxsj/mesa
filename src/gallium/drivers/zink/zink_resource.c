@@ -2800,6 +2800,59 @@ zink_buffer_map(struct pipe_context *pctx,
       if (!zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE))
          goto success;
       usage |= PIPE_MAP_UNSYNCHRONIZED;
+   } else if ((usage & PIPE_MAP_WRITE) &&
+              !(usage & (PIPE_MAP_READ | PIPE_MAP_PERSISTENT | PIPE_MAP_DIRECTLY |
+                         PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE |
+                         PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_CLIENT_POINTER)) &&
+              res->obj->host_visible &&
+              !res->base.is_user_ptr &&
+              !res->base.b.clientptr_heap &&
+              box->width > 0 && box->width <= 4 * 1024 * 1024 &&
+              box->x >= 0 && (uint64_t)box->x + box->width <= res->base.b.width0 &&
+              !zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_READ) &&
+              zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE) &&
+              !(res->obj->bo->writes.u &&
+                zink_batch_submit_count_diff(res->obj->bo->writes.u->submit_count, res->obj->bo->writes.submit_count) == 0 &&
+                zink_batch_usage_is_unflushed(res->obj->bo->writes.u))) {
+      /* Wait-free shadow map for read-only-busy host-visible buffers:
+       * GPU only reads res (no active or unflushed GPU writes), so CPU reading
+       * res into a stream_uploader staging buffer is race-free, preserves all
+       * untouched bytes for sparse partial writes, and avoids stalling in
+       * zink_resource_usage_wait(). */
+      uint8_t *src_map = map_resource(screen, res);
+      if (src_map) {
+         bool src_valid = true;
+         if (!res->obj->coherent) {
+            VkMappedMemoryRange inv = zink_resource_init_mem_range(screen, res->obj, res->obj->offset + box->x, box->width);
+            if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &inv) != VK_SUCCESS) {
+               mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+               src_valid = false;
+            }
+         }
+         if (src_valid) {
+            struct pipe_context *upload_ctx =
+               (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ? &ctx->tc->base : &ctx->base;
+            unsigned offset = 0;
+            u_upload_alloc_ref(upload_ctx->stream_uploader, 0, box->width,
+                               screen->info.props.limits.minMemoryMapAlignment,
+                               &offset,
+                               (struct pipe_resource **)&trans->staging_res,
+                               (void **)&ptr);
+            if (trans->staging_res && ptr) {
+               memcpy(ptr, src_map + box->x, box->width);
+               unmap_resource(screen, res);
+               if (res->so_valid) {
+                  ctx->dirty_so_targets = true;
+                  res->so_valid = false;
+               }
+               trans->offset = offset;
+               res = zink_resource(trans->staging_res);
+               usage |= PIPE_MAP_UNSYNCHRONIZED;
+               goto shadow_mapped;
+            }
+         }
+         unmap_resource(screen, res);
+      }
    } else if (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_PERSISTENT) &&
                ((screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_STAGING_RAM) != VK_STAGING_RAM)) ||
               !res->obj->host_visible || force_staging) {
@@ -2892,6 +2945,7 @@ overwrite:
          goto fail;
       }
    }
+shadow_mapped:
    trans->base.b.usage = usage;
    if (usage & PIPE_MAP_WRITE) {
       util_range_add(&res->base.b, &res->valid_buffer_range, box->x, box->x + box->width);
