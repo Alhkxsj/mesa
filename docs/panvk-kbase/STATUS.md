@@ -6,16 +6,34 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `a3b5426cc5ee27a6d0454e268bd5bf0a7ed4e05e57c56818676edf686a9141ff`（38,083,128 bytes） |
-| 同期调试版（`-O0` + KRAID） | `2285ceabb4aad24a93fc94642cbdc5c9c20767c05f2938c8d9a804be45b2fa42`（179,139,296 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `76878b2bf5c54e5432e936062f79be5fccc218abdefe488596edac0311b30e7c`（38,083,552 bytes） |
+| 同期调试版（`-O0` + KRAID） | `77948fd5ac073698050932a1b8bf82eb7b4b299cab2721909cd127f10e73742a`（179,145,184 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → **`a3b5426c…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → **`76878b2b…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261205-2` + Zink `88d41428…`）
+### 当前安装包（`20261205-3` + Zink `88d41428…`）
+
+本版相对上一版（`a3b5426c…` / `20261205-2`）的核心增量（**直探 Mali-G925 实机寄存器与 MTK kbase 1.30 内核边界，补齐 Batch 1 全部 6 项硬件原生支持特性，`Device Extensions` 增至 `189`**）：
+
+1. **`multiviewGeometryShader` + `multiviewTessellationShader`（Vulkan 1.1 核心特性 ×2）**：
+   - `panvk_vX_shader.c` / `csf/panvk_vX_cmd_draw.c` / `panvk_cmd_draw.h`：为 `PANVK_GS_VARIANT_RAST` 与 `PANVK_TES_VARIANT_HW` 在 multiview 管线中注入 `VARYING_SLOT_LAYER = view_idx`（从 `gs_params`/`tess_params` 实时读取当前视角），绘制侧经 `use_layer_for_multiview` 关闭 `PRIMITIVE_FLAGS.view_mask` 并开启硬件 `layer_index_enable`，彻底解决 Valhall v13 IDVS 按 `view_index * view_stride` 偏移寻址导致的 1..N 层空渲染问题；
+   - `-O0` & `-O3` & `PAN_USE_KRAID=all` CTS：`dEQP-VK.multiview.*geometry*` **72/72**、`dEQP-VK.multiview.*tessellation*` **24/24**、`dEQP-VK.multiview.masks.*` **8/8**、`dEQP-VK.multiview.queries.*` **16/16** 全部 0 Fail。
+2. **`primitiveTopologyPatchListRestart`（`VK_EXT_primitive_topology_list_restart` 完整补齐）**：
+   - `tess_helper.h` / `tess_helper.cl` / `csf/panvk_vX_cmd_draw.c`：在 `panlib_tess_prep` 计算着色器中新增 GPU 端索引缓冲压实（支持 `uint8`/`uint16`/`uint32` 与直接/间接绘制，遇到 restart 值丢弃未满 patch 并重排为连续 32-bit 索引缓冲）；
+   - `-O0` & `-O3` & `PAN_USE_KRAID=all` CTS：`dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.*patch_list*` **17/17** 0 Fail。
+3. **`extendedDynamicState3DepthClipNegativeOneToOne`**：
+   - 打通已有深度裁剪 `[-1, 1]` 硬件路径的动态状态 3 暴露；`-O0` CTS `depth_clip_control.*` **60/60** + `extended_dynamic_state.*negative_one_to_one*` **23/23**（`-O0`/`-O3`）0 Fail。
+4. **`shaderDeviceClock` + `VK_EXT_present_timing`（rev 3）**：
+   - `panvk_kbase_device.c` 为 kbase GPU 时钟置位 `props->timestamp_device_coherent = true`（`dEQP-VK.glsl.shader_clock.*` **12/12** 全档+KRAID 0 Fail），并在 `api14` WSI 下启用 `VK_EXT_present_timing`（`presentTiming` + `presentAtRelativeTime`）。
+5. **实机门禁与云端 KRAID 双档验证（Run `47487215449`）**：
+   - 本地 `-O0`/`-O3` 与 CI arm64 KRAID `-O0`/`-O3` 全部通过 `pan-kmod-host` **87/87** + `bifrost_tests` + `valhall_tests` + `kraid_test`；
+   - 装机后 `run-acceptance.sh --check` OK（`frozen/` `f111a22a…` 完好）、`timestamp-queues` **64/64（`failures=0/7`）**、`cache-submit-bench 512 64` **`mismatches=0`（`submit_us_p50=3.08 µs`）**、`present-draw-probe 200` **`0/200`**。
+
+### 上一版（`a3b5426c…` / `20261205-2` + Zink `88d41428…`）已合入的核心增量
 
 本版相对上一版（`6f8c0f0f…` / `20261205-1`）的核心增量（**合入 `dimensity-9300` 最新 3 笔核心优化 + 集成 KRAID 新一代 Rust Valhall 编译器 + 修复 DVFS 进程退出兜底恢复 + 根治 Zink 每帧多余 `reordered_cmdbuf` 全局排空瓶颈**）：
 
