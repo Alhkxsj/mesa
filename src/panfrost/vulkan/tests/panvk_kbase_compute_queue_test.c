@@ -31,6 +31,12 @@ get_resource_mask(uint32_t subqueue)
 
 #include "../csf/panvk_kbase_compute_queue.inc"
 
+void
+panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
+{
+   (void)state;
+}
+
 static unsigned wait_many_calls;
 static uint32_t last_wait_many_count;
 static VkResult wait_many_result = VK_SUCCESS;

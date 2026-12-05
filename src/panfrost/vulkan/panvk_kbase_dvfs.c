@@ -383,6 +383,7 @@ struct panvk_kbase_dvfs_state {
    bool mtk_boost_enabled;
    bool mtk_boost_applied;
    bool ged_boosted;
+   bool dcs_mode_written;
    bool custom_boost_written;
    bool ddr_boost_enabled;
    bool ddr_boosted;
@@ -624,7 +625,8 @@ kbase_apply_mtk_boost_hw(struct panvk_kbase_dvfs_state *state)
       close(ged_fd);
    }
 
-   kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "0\n");
+   if (kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "0\n"))
+      state->dcs_mode_written = true;
    if (kbase_sysfs_write("/sys/kernel/ged/hal", "custom_boost_gpu_freq",
                          "0\n")) {
       state->custom_boost_written = true;
@@ -637,7 +639,7 @@ kbase_apply_mtk_boost_hw(struct panvk_kbase_dvfs_state *state)
       }
    }
 
-   state->mtk_boost_applied = true;
+   __atomic_store_n(&state->mtk_boost_applied, true, __ATOMIC_RELEASE);
 }
 
 static void *
@@ -681,7 +683,18 @@ kbase_is_launcher_ui_process(void)
    return !strcmp(base, "steam") ||
           !strcmp(base, "steamwebhelper") ||
           !strcmp(base, "gldriverquery") ||
-          !strcmp(base, "vulkandriverquery");
+          !strcmp(base, "vulkandriverquery") ||
+          !strcmp(base, "lxqt-panel") ||
+          !strcmp(base, "pcmanfm-qt") ||
+          !strcmp(base, "qterminal") ||
+          !strcmp(base, "xfce4-panel") ||
+          !strcmp(base, "xfwm4") ||
+          !strcmp(base, "openbox") ||
+          !strcmp(base, "kwin_wayland") ||
+          !strcmp(base, "plasmashell") ||
+          !strcmp(base, "niri") ||
+          !strcmp(base, "Xwayland") ||
+          !strcmp(base, "Xorg");
 }
 
 struct panvk_kbase_dvfs_state *
@@ -697,10 +710,13 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
 
    const bool force_mtk_boost = (mtk_opt && !strcmp(mtk_opt, "1"));
 
-   /* Enable MediaTek GED/DVFSRC lazy boost by default only on Mali-G720
-    * (Dimensity 9300+ / MT6989). Other GPUs (such as Mali-G925 / Dimensity
-    * 9400) keep upstream default behavior unless explicitly opted in. */
-   if (!force_mtk_boost && prod_id != PAN_PROD_ID(12, 8, 0))
+   /* Enable MediaTek GED/DCS/DVFSRC lazy boost by default on Dimensity
+    * flagship Mali-G720 (9300+ / MT6989) and Mali-G925 (9400 / 9400+ / MT6991).
+    * Set PANVK_KBASE_MTK_BOOST=0 to disable. */
+   const bool supported_mtk_gpu =
+      prod_id == PAN_PROD_ID(12, 8, 0) ||
+      prod_id == PAN_PROD_ID(13, 8, 0);
+   if (!force_mtk_boost && !supported_mtk_gpu)
       return NULL;
 
    /* Keep Steam launcher UI / driver probes low-power unless explicitly forced. */
@@ -768,14 +784,20 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    if (!state || !state->mtk_boost_enabled || !state->power_lock_init)
       return;
 
-   int64_t now = os_time_get_nano();
+   /* Lock-free hot-path exit once lazy boost is applied and no power_policy
+    * hysteresis timer needs refreshing. */
+   if (likely(state->hysteresis_ns == 0 &&
+              __atomic_load_n(&state->mtk_boost_applied, __ATOMIC_ACQUIRE)))
+      return;
+
+   int64_t now = state->hysteresis_ns > 0 ? os_time_get_nano() : 0;
    pthread_mutex_lock(&state->power_lock);
    if (state->power_stop) {
       pthread_mutex_unlock(&state->power_lock);
       return;
    }
 
-   if (!state->mtk_boost_applied)
+   if (!__atomic_load_n(&state->mtk_boost_applied, __ATOMIC_RELAXED))
       kbase_apply_mtk_boost_hw(state);
 
    if (state->hysteresis_ns > 0) {
@@ -879,6 +901,11 @@ panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
             kbase_sysfs_write("/sys/kernel/ged/hal", "custom_boost_gpu_freq",
                               opp_str);
             state->custom_boost_written = false;
+         }
+
+         if (state->dcs_mode_written) {
+            kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "1\n");
+            state->dcs_mode_written = false;
          }
 
          if (state->ged_boosted) {

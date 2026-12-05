@@ -61,6 +61,16 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
       BITSET_FOREACH_SET(w, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS)
          repeat_faus[fau_idx++] = push_consts[w];
+#if PAN_ARCH >= 10
+      for (uint32_t u = 0; u < shader->fau.push_ubo_count; u++) {
+         const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[u];
+         memset(&repeat_faus[pu->fau_offset], 0,
+                pu->qword_count * sizeof(uint64_t));
+         uint32_t end_slot = (uint32_t)pu->fau_offset + pu->qword_count;
+         if (end_slot > fau_idx)
+            fau_idx = end_slot;
+      }
+#endif
       assert(fau_idx <= shader->fau.total_count);
 
       pan_fau_foreach_imm(fau, i) {

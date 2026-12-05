@@ -418,6 +418,9 @@ test_policy(void)
       .alphaToOne = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = true,
+#ifdef PANVK_HAS_BC_EMU
+      .textureCompressionBC = true,
+#endif
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = true,
       .geometryShader = true,
@@ -630,7 +633,9 @@ test_policy(void)
    };
    assert(!memcmp(&features, &kbase_features, sizeof(features)));
    assert(!features.vertexPipelineStoresAndAtomics &&
+#ifndef PANVK_HAS_BC_EMU
           !features.textureCompressionBC &&
+#endif
           !features.bufferDeviceAddressCaptureReplay &&
           !features.bufferDeviceAddressMultiDevice &&
           !features.sparseBinding);

@@ -16,6 +16,7 @@
 #include "panvk_instance.h"
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_utrace_perfetto.h"
 
@@ -31,6 +32,7 @@
 
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "util/u_printf.h"
 #include "util/vma.h"
@@ -131,6 +133,9 @@ struct panvk_device {
       struct panvk_pool exec;
    } mempools;
 
+   bool slab_cache_enabled;
+   struct panvk_slab_cache slab_cache[PANVK_SLAB_CACHE_COUNT];
+
    struct {
       util_once_flag blackhole_once;
       struct pan_kmod_bo *blackhole;
@@ -206,6 +211,7 @@ struct panvk_device {
    struct {
       struct u_printf_ctx ctx;
       struct panvk_priv_bo *bo;
+      bool used;
    } printf;
 
    union {
@@ -467,6 +473,8 @@ void panvk_per_arch(destroy_device)(struct panvk_device *device,
 static inline VkResult
 panvk_common_check_status(struct panvk_device *dev)
 {
+   if (PANVK_PERF(PRINTF_FAST_SKIP) && !p_atomic_read(&dev->printf.used))
+      return VK_SUCCESS;
    return vk_check_printf_status(&dev->vk, &dev->printf.ctx);
 }
 

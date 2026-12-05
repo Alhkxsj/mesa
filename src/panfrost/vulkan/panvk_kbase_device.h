@@ -41,5 +41,6 @@ bool panvk_kbase_tiler_heap_ops_no_vt_end_enabled(void);
 bool panvk_kbase_heap_vt_start_lead_enabled(void);
 bool panvk_kbase_heap_vt_end_sync_enabled(void);
 bool panvk_kbase_heap_buf_desc_enabled(void);
+bool panvk_kbase_bc_emu_enabled(void);
 
 #endif

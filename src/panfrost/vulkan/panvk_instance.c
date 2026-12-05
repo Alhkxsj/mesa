@@ -27,6 +27,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_macros.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 
 #ifdef HAVE_VALGRIND
@@ -66,11 +67,44 @@ static const struct debug_control panvk_debug_options[] = {
 
 uint64_t panvk_debug;
 
+uint32_t panvk_perf_knobs;
+
+static const struct {
+   const char *name;
+   uint32_t knob;
+} panvk_perf_knob_names[] = {
+   {"PANVK_CSF_FS_IDLE_CLEAN", PANVK_PERF_FS_IDLE_CLEAN},
+   {"PANVK_CSF_DESC_DIRTY", PANVK_PERF_CSF_DESC_DIRTY},
+   {"PANVK_VB_DIRTY_CMP", PANVK_PERF_VB_DIRTY_CMP},
+   {"PANVK_DESC_POOL_HINT", PANVK_PERF_DESC_POOL_HINT},
+   {"PANVK_PRELOAD_BARRIER_TRACK", PANVK_PERF_PRELOAD_BARRIER_TRACK},
+   {"PANVK_LOGICOP_FPK", PANVK_PERF_LOGICOP_FPK},
+   {"PANVK_CMD_SLAB_CACHE", PANVK_PERF_CMD_SLAB_CACHE},
+   {"PANVK_PRINTF_FAST_SKIP", PANVK_PERF_PRINTF_FAST_SKIP},
+   {"PANVK_CSF_FAU_PUSH_UBO", PANVK_PERF_CSF_FAU_PUSH_UBO},
+};
+
+void
+panvk_perf_knobs_init(void)
+{
+   uint32_t knobs = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(panvk_perf_knob_names); i++) {
+      const char *e = os_get_option(panvk_perf_knob_names[i].name);
+
+      if (!(e && e[0] == '0'))
+         knobs |= panvk_perf_knob_names[i].knob;
+   }
+
+   panvk_perf_knobs = knobs;
+}
+
 static void
 panvk_debug_init_once(void)
 {
    panvk_debug =
       parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
+   panvk_perf_knobs_init();
 }
 
 static void

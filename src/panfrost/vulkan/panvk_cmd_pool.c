@@ -17,6 +17,23 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 
+#define PANVK_CMD_POOL_CACHE_KEEP 2
+
+static void
+panvk_cmd_pool_give_to_caches(struct panvk_cmd_pool *pool, unsigned keep)
+{
+   struct panvk_bo_pool *cached[] = {
+      &pool->cs_bo_pool,
+      &pool->desc_bo_pool,
+      &pool->tls_bo_pool,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cached); i++) {
+      if (cached[i]->cache)
+         panvk_bo_pool_give_to_cache(cached[i], keep);
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_CreateCommandPool(VkDevice _device,
                         const VkCommandPoolCreateInfo *pCreateInfo,
@@ -43,6 +60,11 @@ panvk_CreateCommandPool(VkDevice _device,
    panvk_bo_pool_init(&pool->varying_bo_pool);
    panvk_bo_pool_init(&pool->tls_bo_pool);
    panvk_bo_pool_init(&pool->tls_big_bo_pool);
+   if (device->slab_cache_enabled) {
+      pool->cs_bo_pool.cache = &device->slab_cache[PANVK_SLAB_CACHE_CS];
+      pool->desc_bo_pool.cache = &device->slab_cache[PANVK_SLAB_CACHE_DESC];
+      pool->tls_bo_pool.cache = &device->slab_cache[PANVK_SLAB_CACHE_TLS];
+   }
    list_inithead(&pool->push_sets);
    *pCmdPool = panvk_cmd_pool_to_handle(pool);
    return VK_SUCCESS;
@@ -59,6 +81,8 @@ panvk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
       return;
 
    vk_command_pool_finish(&pool->vk);
+
+   panvk_cmd_pool_give_to_caches(pool, 0);
 
    panvk_bo_pool_cleanup(&pool->cs_bo_pool);
    panvk_bo_pool_cleanup(&pool->desc_bo_pool);
@@ -87,5 +111,8 @@ panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
       panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
    }
 
-   return vk_common_ResetCommandPool(_device, commandPool, flags);
+   VkResult result = vk_common_ResetCommandPool(_device, commandPool, flags);
+   if (result == VK_SUCCESS && !release_resources)
+      panvk_cmd_pool_give_to_caches(pool, PANVK_CMD_POOL_CACHE_KEEP);
+   return result;
 }

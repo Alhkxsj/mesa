@@ -18,9 +18,16 @@
 #include <string.h>
 
 uint64_t panvk_debug;
+uint32_t panvk_perf_knobs;
 static struct u_trace_context trace_context;
 const struct pan_kmod_ops kbase_kmod_ops = {0};
 static const struct pan_kmod_ops drm_ops = {0};
+
+void
+panvk_per_arch(cmd_track_frag_writes)(struct panvk_cmd_buffer *cmdbuf)
+{
+   (void)cmdbuf;
+}
 
 struct pan_ptr
 pan_pool_alloc_aligned(struct pan_pool *pool, size_t size, unsigned alignment)

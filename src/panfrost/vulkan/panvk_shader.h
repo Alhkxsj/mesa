@@ -448,11 +448,27 @@ enum panvk_bifrost_desc_table_type {
 #define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
 #define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
 
+#define PANVK_MAX_FAU_PUSH_UBOS 4
+
+struct panvk_fau_push_ubo {
+   uint8_t set;          /* Vulkan descriptor set 0..MAX_SETS-1 */
+   uint8_t fau_offset;   /* start 64-bit FAU slot in push_uniforms */
+   uint8_t qword_count;  /* number of 64-bit words (8 bytes each) */
+   uint8_t _pad;
+   uint16_t desc_idx;    /* descriptor index inside set */
+   uint16_t ubo_offset;  /* 8-byte aligned byte offset in UBO */
+};
+
 struct panvk_shader_fau_info {
    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
    uint32_t sysval_count;
    uint32_t total_count;
+#if PAN_ARCH >= 10
+   struct panvk_fau_push_ubo push_ubos[PANVK_MAX_FAU_PUSH_UBOS];
+   uint8_t push_ubo_count;
+   uint8_t push_ubo_set_mask;
+#endif
 };
 
 struct panvk_shader_desc_info {

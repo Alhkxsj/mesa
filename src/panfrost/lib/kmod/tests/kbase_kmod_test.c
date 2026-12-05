@@ -1207,8 +1207,10 @@ test_g925_model(void)
    dev->props.mmu_features = 40;
    check(!kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->driver.version.minor = 31;
+   dev->driver.version.minor = 17;
    check(!kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 21;
+   check(kbase_kmod_supports_panvk(dev));
    dev->driver.version.minor = 30;
    dev->props = saved;
    check(!kbase_kmod_supports_panvk(dev));

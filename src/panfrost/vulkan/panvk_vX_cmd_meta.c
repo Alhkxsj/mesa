@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "panvk_bc_emu.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_meta.h"
 #include "panvk_entrypoints.h"
@@ -315,6 +316,8 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.vk_meta = false;
 #if PAN_ARCH >= 10
+   cmdbuf->state.gfx.csf_dirty_sets_valid = false;
+   cmdbuf->state.gfx.fs.unused = false;
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
    cmdbuf->state.pipeline_stats.meta_depth--;
@@ -562,6 +565,35 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
                                    VK_PIPELINE_BIND_POINT_COMPUTE);
       meta_compute_end(cmdbuf, &save);
    }
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
+   if (panvk_image_is_emulated_bc(img)) {
+      const VkMemoryBarrier2 mem_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo dep_info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_barrier,
+      };
+      panvk_per_arch(CmdPipelineBarrier2)(commandBuffer, &dep_info);
+
+      struct panvk_cmd_meta_compute_save_ctx decode_save = {0};
+      meta_compute_start(cmdbuf, &decode_save);
+      for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
+         const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+         panvk_per_arch(meta_decode_bc_region)(
+            cmdbuf, img, &r->imageSubresource, r->imageOffset, r->imageExtent);
+      }
+      meta_compute_end(cmdbuf, &decode_save);
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -766,6 +798,44 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
                          VK_PIPELINE_BIND_POINT_COMPUTE);
       meta_compute_end(cmdbuf, &save);
    }
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
+   if (panvk_image_is_emulated_bc(dst_img)) {
+      const VkMemoryBarrier2 mem_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo dep_info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_barrier,
+      };
+      panvk_per_arch(CmdPipelineBarrier2)(commandBuffer, &dep_info);
+
+      struct panvk_cmd_meta_compute_save_ctx decode_save = {0};
+      meta_compute_start(cmdbuf, &decode_save);
+      for (uint32_t i = 0; i < pCopyImageInfo->regionCount; i++) {
+         const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
+         VkExtent3D dst_extent = r->extent;
+         if (!vk_format_is_compressed(src_img->vk.format)) {
+            VkExtent3D mip_ext = vk_image_mip_level_extent(
+               &dst_img->vk, r->dstSubresource.mipLevel);
+            dst_extent.width =
+               MIN2(dst_extent.width * 4u, mip_ext.width - (uint32_t)r->dstOffset.x);
+            dst_extent.height =
+               MIN2(dst_extent.height * 4u, mip_ext.height - (uint32_t)r->dstOffset.y);
+         }
+         panvk_per_arch(meta_decode_bc_region)(
+            cmdbuf, dst_img, &r->dstSubresource, r->dstOffset, dst_extent);
+      }
+      meta_compute_end(cmdbuf, &decode_save);
+   }
+#endif
 }
 
 void

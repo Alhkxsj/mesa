@@ -16,6 +16,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_shader.h"
 
@@ -154,6 +155,22 @@ enum panvk_cmd_graphics_dirty_state {
    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
 };
 
+#if PAN_ARCH >= 10
+/* Page-aligned ranges that fragment jobs issued since the fragment subqueue
+ * last waited for all of its iterators may have written. Used to skip the
+ * fragment-queue drain before a LOAD pass when none of its loaded attachments
+ * were touched.
+ */
+struct panvk_frag_written {
+   bool valid;
+   bool overflow;
+   uint8_t count;
+   struct {
+      uint64_t start, end;
+   } ranges[16];
+};
+#endif
+
 struct panvk_cmd_graphics_state {
    struct panvk_descriptor_state desc_state;
 
@@ -191,6 +208,7 @@ struct panvk_cmd_graphics_state {
       bool required;
 #if PAN_ARCH >= 10
       bool stats_active;
+      bool unused;
 #endif
 #if PAN_ARCH < 9
       uint64_t rsd;
@@ -274,6 +292,9 @@ struct panvk_cmd_graphics_state {
 #if PAN_ARCH >= 10
    uint64_t tsd;
    uint32_t active_vp_idx;
+   uint32_t csf_dirty_sets;
+   bool csf_dirty_sets_valid;
+   struct panvk_frag_written frag_written;
 #endif
 
    BITSET_DECLARE(dirty, PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT);
@@ -292,8 +313,17 @@ struct panvk_cmd_graphics_state {
 #define gfx_state_clear_all_dirty(__cmdbuf)                                    \
    BITSET_ZERO((__cmdbuf)->state.gfx.dirty)
 
+#if PAN_ARCH >= 10
+#define gfx_state_set_all_dirty(__cmdbuf)                                      \
+   do {                                                                        \
+      BITSET_ONES((__cmdbuf)->state.gfx.dirty);                                \
+      (__cmdbuf)->state.gfx.csf_dirty_sets_valid = false;                      \
+      (__cmdbuf)->state.gfx.fs.unused = false;                                 \
+   } while (0)
+#else
 #define gfx_state_set_all_dirty(__cmdbuf)                                      \
    BITSET_ONES((__cmdbuf)->state.gfx.dirty)
+#endif
 
 #define set_gfx_sysval(__cmdbuf, __dirty, __name, __val)                       \
    do {                                                                        \
@@ -451,6 +481,26 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
 /* After a draw, all dirty flags are cleared except the FS dirty flag which
  * needs to be set again if the draw didn't use the fragment shader. */
 
+#if PAN_ARCH >= 10
+#define clear_dirty_after_draw(__cmdbuf)                                       \
+   do {                                                                        \
+      bool __fs_unused =                                                       \
+         (__cmdbuf)->state.gfx.fs.shader != get_fs(__cmdbuf);                  \
+      bool __idle_clean = __fs_unused && PANVK_PERF(FS_IDLE_CLEAN);            \
+      bool __set_fs_push_dirty = __fs_unused && !__idle_clean &&               \
+                                 gfx_state_dirty(__cmdbuf, FS_PUSH_UNIFORMS);  \
+      vk_dynamic_graphics_state_clear_dirty(                                   \
+         &(__cmdbuf)->vk.dynamic_graphics_state);                              \
+      gfx_state_clear_all_dirty(__cmdbuf);                                     \
+      (__cmdbuf)->state.gfx.csf_dirty_sets_valid = false;                      \
+      if (__idle_clean)                                                        \
+         (__cmdbuf)->state.gfx.fs.unused = true;                               \
+      else if (__fs_unused)                                                    \
+         gfx_state_set_dirty(__cmdbuf, FS);                                    \
+      if (__set_fs_push_dirty)                                                 \
+         gfx_state_set_dirty(__cmdbuf, FS_PUSH_UNIFORMS);                      \
+   } while (0)
+#else
 #define clear_dirty_after_draw(__cmdbuf)                                       \
    do {                                                                        \
       bool __set_fs_dirty =                                                    \
@@ -465,6 +515,7 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
       if (__set_fs_push_dirty)                                                 \
          gfx_state_set_dirty(__cmdbuf, FS_PUSH_UNIFORMS);                      \
    } while (0)
+#endif
 
 #if PAN_ARCH >= 10 && PAN_ARCH < 14
 VkResult
@@ -477,6 +528,11 @@ panvk_per_arch(device_draw_context_cleanup)(struct panvk_device *dev);
 void
 panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
                                       const VkRenderingInfo *pRenderingInfo);
+
+#if PAN_ARCH >= 10
+void
+panvk_per_arch(cmd_track_frag_writes)(struct panvk_cmd_buffer *cmdbuf);
+#endif
 
 void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
 

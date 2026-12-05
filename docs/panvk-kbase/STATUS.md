@@ -1,21 +1,91 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [顺序路线图与上游对比](ROADMAP.md)
 
-# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-03）
+# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-05）
 
 ## 1. 当前交付身份
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261203-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `cea4de4208be56583714e7f95e3ab0c52ffe23669a28b207ee8f97b9d05db5a5`（22,519,664 bytes） |
-| 同期调试版（`-O0`） | `dde179e1d9d93a6bcdde7c3f7f0577cb40880c7c66844ab37c76224fd8cf637c` |
+| 当前 Pin（`-O3` 性能版） | `6f8c0f0fbc9808c4377bbcb014a2c57320d65c6f1bd6b13904a8e236db8f8ae2`（22,986,008 bytes） |
+| 同期调试版（`-O0`） | `a8e57507b0baee5e9d9ba3ba9412dae290c1c49bdd73808441c1d02931a0394c`（136,266,992 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`9d100678…`）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → **`cea4de42…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → **`6f8c0f0f…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261203-3`）
+### 当前安装包（`20261205-1`）
+
+本版相对上一版（`3821ded1…` / `20261203-5`）的核心增量（**`kbase_csf_wait` `IO_COHERENT` 热路径修复 + `printf` 零开销跳过 + Valhall CSF FAU Push-UBO + 合并并针对天玑 9400+ 升级 `dimensity-9300` 全部改动与 MTK 动态 DVFS/DCS/LPDDR5X 提频**）：
+
+1. **修复 `kbase_csf_wait()` `IO_COHERENT` 内层自旋冗余 `dc civac` + 收紧 `publish_locked()` 屏障（`kbase_csf.c`）**：
+   - 修复 250 µs 内层轮询对 `IO_COHERENT` 队列仍无条件执行 `cache_invalidate_range()`（`dc civac + dsb sy`）导致的 75%–85% 大核空转、ACE-Lite 缓存行争用与连续 5 轮后大核撞温降频 50% 问题；改为 `read_seqno_pair()` 直接 `__atomic_load_n(..., __ATOMIC_ACQUIRE)`，同时保留 `PANVK_KBASE_WAIT_WFE=1` 可选开关（默认 `0`，10× A/B 实测默认高于 `WFE=1` `+405` headless / `+1,000` xcb 且完全消除撞温崩溃）；
+   - `publish_locked()` 在全环 `IO_COHERENT` 时以单条 `dmb ishst` 替代冗余 `seq_cst + gpu_wmb` 双屏障，门铃 MMIO 前使用 `dsb ishst`。
+2. **无 `printf` 着色器零开销跳过 `vk_check_printf_status()`（`panvk_device.h` / `panvk_vX_device.c` / `panvk_vX_shader.c`）**：
+   - 为 `dev->printf` 增加原子标记 `used`（仅当编译或缓存反序列化的着色器实际引用 `common.printf_buffer_address` 时置位），未启用时在 `panvk_common_check_status()` / `panvk_device_check_status()` 跳过检查（回退开关 `PANVK_PRINTF_FAST_SKIP=0`）。
+3. **Valhall (`PAN_ARCH >= 11`) CSF FAU Push-UBO 静态提升（`panvk_shader.h` / `panvk_vX_shader.c` / `panvk_vX_cmd_push_constant.c` / `csf/panvk_vX_cmd_draw.c` / `csf/panvk_vX_cmd_buffer.c`）**：
+   - 将静态常量偏移 UBO 读取（`table 1..MAX_SETS`，排除动态缓冲与 IUB，单着色器上限 44 qwords / 384B / 4 UBO，预留 8 槽给编译器常量）提升为 0 周期 FAU `nir_load_push_constant`；
+   - CSF 绘制侧 `emit_fau_push_ubos()` 在 GPU 端以 32 字节（`8×32-bit` 寄存器 `8..15`）突发拷贝填充 `push_uniforms.gpu`，完整支持 `MALI_DESCRIPTOR_TYPE_BUFFER` 校验、16B 对齐局部越界回退（`robustBufferAccess`）、`VK_EXT_descriptor_buffer`、push descriptor 及二级命令缓冲继承 SRT（回退开关 `PANVK_CSF_FAU_PUSH_UBO=0`）；
+   - `BIFROST_MESA_DEBUG=statsfull` 实测：`shading:gouraud` VS `LS 15.0 → 6.0`（**-60%**）、`Work regs 17 → 15`；`shading:phong` VS `LS 19.0 → 7.0`（**-63%**）、`Work regs 23 → 17`。
+4. **合入 `origin/dimensity-9300`（`d9a24a3` + `a56395b`）并针对天玑 9400+ (`Mali-G925`) 升级**：
+   - 同步 Mali-G720（`PAN_PROD_ID(12, 8, 0)`）+ kbase r44 UAPI `>= 1.18` + MTK SLC `group 6` + r44 WSI KCPU fence opt-in（`PANVK_KBASE_WSI_KCPU_FENCES=1`）；
+   - 集成并升级 `panvk_kbase_dvfs.{c,h}`：为天玑 9300+（G720）与天玑 9400/9400+（G925）默认开启 MediaTek GED `custom_boost_gpu_freq=0` + `dcs_mode=0`（解除 6/12 核心休眠锁定全部 12 核）+ LPDDR5X `mtk-dvfsrc-devfreq` 9.6 Gbps 惰性提频（`PANVK_KBASE_MTK_BOOST=0` 可随时关闭），增加热路径无锁原子快路径、排除常见桌面壳/面板/窗口管理器，并在最后一个持有者退出时自动干净恢复 `custom_boost_gpu_freq=51`、`dcs_mode=1` 与 `ddr_set_freq=0`（`754 MHz`）。
+5. **实测门禁与 10× / 5× 真机基准（`-O0` & `-O3` 双构建 + 默认安装态）**：
+   - 宿主单测：`pan-kmod-host` **87/87 OK × 2** + 编译器单测 `bifrost_tests` & `valhall_tests` **2/2 OK**；
+   - Khronos Vulkan CTS（`-O0` 全断言，**2,136 Pass / 0 Fail / 0 Warnings**）：
+     - `dEQP-VK.ubo.single_basic_type.std140.*`：**846/846**；`binding_model.descriptor_buffer.traditional_buffer.*`：**678/678**；`draw.renderpass.indirect_draw.*`：**372/372**；`pipeline.monolithic.logic_op.*`：**176/176**；`synchronization.basic.*`：**24/24**；`synchronization2.basic.*`：**18/18**；`geometry.basic.*`：**12/12**；`api.descriptor_pool.*`：**6/6**；`tessellation.geometry_interaction.limits.*`：**3/3**；`record_many_draws_secondary_2`：**1/1**；
+   - 核心探针：`cache-submit-bench 512 64` `mismatches=0`（`submit_us_p50=3.15 µs`，`fence_us_p50=90.77 µs`）、`timestamp-queues 64` **64/64 PASS**、`present-draw-probe 500` **`0/500`**、`run-acceptance.sh --check` OK；
+   - **同机 10× / 5× 基准跃升（`20261203-5` → `20261205-1`）**：
+     - `vkmark --winsys headless`（6 场景，**10×**）：基线中位数 `18,433`（均值 `16,213.5`，最低 `10,063` 撞温崩溃）→ 纯驱动（`MTK_BOOST=0`）中位数 **`20,665.5`（+12.1%）** / 均值 **`20,633.6`（+27.3%）**（最低 `20,314`，零撞温）→ 默认（`MTK_BOOST=1`）中位数 **`23,320.5`（+26.5%）** / 均值 **`23,417.6`（+44.4%）** / 峰值 **`23,930`**（`vertex` `24,919`、`texture` `29,122.5`、`phong` `12,577`、`blur` `10,244`、`cube` `34,827`、`clear` `28,183`）；
+     - `vkmark --winsys xcb`（`:1` 6 场景，**10×**）：基线（5×）中位数 `18,139` / 均值 `17,963.2` → 默认（10×）中位数 **`20,788.5`（+14.6%）** / 均值 **`20,809.2`（+15.8%）** / 峰值 **`21,040`**（10 次极差 `< 1.7%`，`cube` `30,223.5`、`clear` `26,660`、`texture` `24,098.5`、`vertex` `22,665`、`phong` `11,307`）；
+     - `vkmark --winsys xcb`（`:1` 全 11 场景默认命令，**5×**）：中位数 **`19,029.0`** / 均值 **`18,903.6`** / 峰值 **`19,397`**；
+     - `glmark2` X11 `:1`（Zink GL 4.6，5 场景，**5×**）：基线中位数 `8,129` / 均值 `8,139.0` → 默认中位数 **`9,410.0`（+15.8%）** / 均值 **`9,385.8`（+15.3%）** / 峰值 **`9,546`**（`texture` `10,324`、`blur` `10,704`、`clear` `10,771`、`build` `8,779`、`shading` `6,734`）。
+
+### 上一版（`3821ded1…` / `20261203-5`）已合入的核心增量
+
+本版相对上一版（`f7cbe2c2…` / `20261203-4`）的核心增量（**Valhall 编译器消息延迟隐藏 + CSF 绘制 CPU 热路径减负 + 设备级 Slab 缓存 + 巨常量快速下沉**）：
+
+1. **Valhall 编译器输入消息延迟隐藏（`bi_pressure_schedule.c`）**：
+   - 在 `ctx->arch >= 9` 不增加寄存器峰值压力（`pressure + min_non_message_delta <= orig_max_pressure`）的前提下，将 `VARYING`/`ATTRIBUTE`/`TEX`/`VARTEX`/`LOAD`/`64BIT` 输入消息前移，利用独立 ALU 隐藏访存与纹理延迟。
+2. **CSF 每帧绘制 CPU 热路径全面减负（`panvk_perf_knobs.h` + `panvk_vX_cmd_desc_state.c` / `csf/panvk_vX_cmd_draw.c` / `panvk_vX_cmd_draw.c` / `panvk_vX_descriptor_set.c` / `panvk_vX_blend.c`）**：
+   - **分阶段描述符 dirty 追踪（`PANVK_CSF_DESC_DIRTY`）**：仅按实际发生变化的 set 位图刷新引用该 set 的着色器阶段（兼容 `VK_EXT_descriptor_buffer` 与 `TES` 硬件 VS），相同重绑零开销，并移除 `prepare_{vs,fs}_driver_set()` 互触发对方重建的冗余 `DESC_STATE` 标记；
+   - **顶点缓冲变更比对（`PANVK_VB_DIRTY_CMP`）**：`CmdBindVertexBuffers2` 仅在地址/大小/数量变化时置位 `VB`；
+   - **无 FS 绘制免重发（`PANVK_CSF_FS_IDLE_CLEAN`）**：连续 depth-only / null-FS 绘制不再每 draw 重建 FS 描述符、混合与 DCD 状态；
+   - **描述符池 O(1) 空槽提示与按字重置（`PANVK_DESC_POOL_HINT`）**：记录最低空闲字 `free_sets_hint` 并在 `ResetDescriptorPool` 仅遍历已分配槽位；
+   - **CSF Preload 屏障写集追踪（`PANVK_PRELOAD_BARRIER_TRACK`）**：记录自上次片元队列全等待以来片元作业写过的页对齐范围，未触及附件的 LOAD 通道仅失效纹理缓存而免排空片元队列；
+   - **LogicOp FPK 保护与 DCD 重发修复（`PANVK_LOGICOP_FPK`）**：修复 `prepare_dcd()` 漏检 `CB_LOGIC_OP_ENABLE`/`CB_LOGIC_OP`，同时让不读目标的 `CLEAR`/`COPY`/`COPY_INVERTED`/`SET` 保留前向像素剔除与 HSR；
+   - **巨型常量表提前下沉（`panvk_vX_shader.c`）**：在 `panvk_preprocess_nir()` 中先执行 `nir_lower_var_copies` + `nir_opt_large_constants(256B)` 再跑 `nir_opt_copy_prop_vars`，消除巨常量 LUT 的二次方编译停顿；
+   - **设备级命令缓冲 Slab 缓存（`PANVK_CMD_SLAB_CACHE`）**：跨 `VkCommandPool` 共享 64 KiB CS/Descriptor/TLS 空闲 Slab 并按 2 s 滑动窗口回收，减少多池分配抖动与常驻内存。
+3. **实测门禁与同机 A/B 性能跃升（`-O0` & `-O3` 双构建 + 默认安装态）**：
+   - 宿主单测：`pan-kmod-host` **87/87 OK × 2** + 编译器单测 `bifrost_tests` & `valhall_tests` **2/2 OK**；
+   - Khronos Vulkan CTS（`-O0` 全断言 + `nir_validate`，**10,681 Pass / 0 Fail / 0 Warnings**）：
+     - `dEQP-VK.pipeline.monolithic.logic_op*`：**592/592**；`depth.format.d32_sfloat.*depth_bounds*`：**243/243**；`draw.renderpass.indirect_draw.*`：**372/372**；`pipeline.monolithic.vertex_input.multiple_attributes.*`：**8,721/8,721**；`binding_model.descriptor_buffer.traditional_buffer.*`：**678/678**；`geometry.basic.*`：**12/12**；`tessellation.geometry_interaction.limits.*`：**3/3**；`texture.compressed.bc7*`：**12/12**；`api.descriptor_pool.*`：**6/6**；`synchronization.basic.*`：**24/24**；`synchronization2.basic.*`：**18/18**；
+   - 核心硬件探针与同机 A/B 基准对比：
+     - `cache-submit-bench 512 64`：**`submit_us_p50` 由 `5.31 µs` 骤降至 `2.38 µs`（`mismatches=0`）**；
+     - `timestamp-queues 64` 双档 **64/64 PASS（`failures=0/7`）**、`present-draw-probe 500` **`0/500`**、`run-acceptance.sh --check` OK；
+     - 同机连续 `vkmark --winsys headless` 9 场景 A/B（`20261203-4` → **`20261203-5`**）：总分 **16,693 → 18,094（+8.4%）**，`texture` **18,889 → 22,669（+20.0%）**、`shading phong` **5,915 → 11,012**、`shading cel` **10,460 → 11,392（+8.9%）**、`effect2d blur` **9,247 → 10,358（+12.0%，首破 10,350+）**、`cube` **27,634 → 29,280（+6.0%）**。
+
+### 上一版（`f7cbe2c2…` / `20261203-4`）已合入的核心增量
+
+本版相对上一版（`cea4de42…` / `20261203-3`）的核心增量（**顺序清单第 3 项：PanVK BC1–BC7 GPU Compute 透明压缩纹理解码，正式解锁 `textureCompressionBC` 与桌面 OpenGL S3TC / RGTC / BPTC**）：
+
+1. **纯 GPU Compute 双平面 BC1–BC7（S3TC / RGTC / BPTC）透明解码架构**：
+   - 新增 [`src/panfrost/vulkan/panvk_bc_decode.comp`](../../src/panfrost/vulkan/panvk_bc_decode.comp)、[`panvk_bc_emu.h`](../../src/panfrost/vulkan/panvk_bc_emu.h)、[`panvk_bc_decode_spv.c`](../../src/panfrost/vulkan/panvk_bc_decode_spv.c) 与 [`panvk_vX_meta_bc_decode.c`](../../src/panfrost/vulkan/panvk_vX_meta_bc_decode.c)，在构建期通过 `glslangValidator` 编译 1D/2D/3D 三套 SPIR-V 并按 10 种格式族（`BC1` / `BC2` / `BC3` / `BC4_{UNORM,SNORM}` / `BC5_{UNORM,SNORM}` / `BC6H_{UFLOAT,SFLOAT}` / `BC7`）通过 `specialization constant` 零分支死码消除；
+   - 采用双平面零拷贝整合方案：**Plane 0** 保留原始线性 BC 压缩块（`vk_meta` 拷贝与 `image_to_buffer` / `BLOCK_TEXEL_VIEW_COMPATIBLE` 块视图零修改且字节精确回环）；**Plane 1** 自动选用 Mali `ARM_16X16_BLOCK_U_INTERLEAVED` 平铺（1D 为线性），由 GPU 计算着色器按整型 storage image（`RGBA8UI` / `R16UI` / `RG16UI` / `RGBA16UI`）位精确写入解码像素（BC4/BC5 16-bit 精度、BC6H 精确 IEEE-754 FP16 位型零非规格化清零、BC1_RGB/BC6H 通过视图 `RGB1` swizzle 兼容 `BC1_RGB↔BC1_RGBA` / `UNORM↔SRGB` 可变视图）；
+   - 在 `panvk_vX_cmd_meta.c`（`CmdCopyMemoryToImageKHR` / `CmdCopyImage2`，含未压缩→BC 4×4 尺寸换算与裁剪）后自动插入计算屏障并派发 GPU 解压；在 `PAN_ARCH >= 10` 硬件无原生 BC 时默认于 `api14` 启用（`PANVK_KBASE_BC_EMULATION=0` / `PANVK_EMULATE_BC=0` 开关与 `< 1.4` 回退自动关闭）。
+2. **实测门禁（`-O0` & `-O3` 双构建 + 默认安装态）**：
+   - `pan-kmod-host`：**87/87 OK × 2（`-O3` & `-O0`）**；
+   - Khronos Vulkan CTS BC1–BC7 实机全绿（**898 Pass / 0 Fail / 0 Warnings**）：
+     - `dEQP-VK.texture.compressed{,_3D}.bc1..bc7`：**192/192（`-O3`）+ 192/192（`-O0`）**（全 16 种格式、2D/3D、POT/NPOT、mip1、图形+计算）；
+     - `dEQP-VK.api.info.format_properties.bc*`：**16/16（`-O0`）**；`dEQP-VK.api.format_features.*bc*`：**16/16（`-O0`）**；
+     - `dEQP-VK.pipeline.monolithic.image_view.view_type.*.format.bc*`：**150/150（`-O0`）**；
+     - `dEQP-VK.image.texel_view_compatible.*bc*`：**21/21（`-O0`）**；
+     - `dEQP-VK.api.copy_and_blit.core.*bc*`：**203/203 + 108/108 专项（`-O0`，含 `blit_image`、1D BC、`r32g32`↔BC 互拷、`image_to_buffer`）**；
+   - **Zink OpenGL 4.6 自动解锁**：暴露 `GL_EXT_texture_compression_s3tc` / `s3tc_srgb`、`GL_ARB_texture_compression_rgtc`、`GL_ARB_texture_compression_bptc`；实机 `zink_bc_probe`（BC1/BC3/BC4/BC7 上传→片段采样→像素读回）**4/4 PASS**；
+   - **策略与回归**：`PANVK_KBASE_BC_EMULATION=0` 与 `PANVK_KBASE_EXPERIMENT=apiVersion1.3` 均正确回退 `textureCompressionBC = false`；`synchronization.basic` **24/24**、`synchronization2.basic` **18/18**、`timestamp-queues 64` 双档 **64/64**、`cache-submit-bench 512 64` `mismatches=0`、`present-draw-probe 500` `0/500`、`run-acceptance.sh --check` OK。
+
+### 上一版（`cea4de42…` / `20261203-3`）已合入的核心增量
 
 本版相对上一版（`34583484…` / `20261203-2`）的核心增量（**系统性回迁 Mesa 上游 2026-10-14 → 2026-12-02 高价值 P0 + P1 + 3A + 3B 全套提交，共计 58 笔上游补丁**）：
 

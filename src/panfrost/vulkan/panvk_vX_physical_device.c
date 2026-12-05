@@ -22,6 +22,7 @@
 #include "panvk_buffer.h"
 #include "panvk_cmd_draw.h"
 #include "panvk_descriptor_set_layout.h"
+#include "panvk_bc_emu.h"
 #include "panvk_physical_device.h"
 #include "panvk_wsi.h"
 #ifdef HAVE_PAN_KMOD_KBASE
@@ -346,7 +347,8 @@ panvk_per_arch(get_physical_device_features)(
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
-      .textureCompressionBC = has_texture_compression_bc(device),
+      .textureCompressionBC = has_texture_compression_bc(device) ||
+                              panvk_physical_device_emulates_bc(device),
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = PAN_ARCH >= 10,
       /* On v13+, the hardware isn't speculatively referencing to invalid

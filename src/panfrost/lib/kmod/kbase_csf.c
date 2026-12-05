@@ -1248,6 +1248,23 @@ seqno_invalidate(struct kbase_csf_queue *q)
    cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
 }
 
+static inline void
+read_seqno_pair(struct kbase_csf_queue *q, uint64_t *seqno_out,
+                uint32_t *error_out)
+{
+   if (q->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) {
+      *seqno_out =
+         __atomic_load_n((const uint64_t *)q->seqno_map, __ATOMIC_ACQUIRE);
+      *error_out = __atomic_load_n(
+         (const uint32_t *)((const uint8_t *)q->seqno_map + 8),
+         __ATOMIC_ACQUIRE);
+      return;
+   }
+   cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
+   *seqno_out = *(volatile uint64_t *)q->seqno_map;
+   *error_out = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+}
+
 static int
 flush_ring_range(struct kbase_csf_context *ctx, struct kbase_csf_queue *q)
 {
@@ -1299,8 +1316,11 @@ publish_locked(struct kbase_csf_context *ctx,
       }
    }
    int flush_ret[CSF_MAX_PUBLISH] = {0};
+   bool all_rings_coherent = true;
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
+      if (!(q->ring->flags & PAN_KMOD_BO_FLAG_IO_COHERENT))
+         all_rings_coherent = false;
       flush_ret[i] = flush_ring_range(ctx, q);
       if (flush_ret[i]) {
          diag_publish(q, "flush", -1, errno);
@@ -1308,8 +1328,19 @@ publish_locked(struct kbase_csf_context *ctx,
       }
    }
 
-   atomic_thread_fence(memory_order_seq_cst);
-   gpu_wmb();
+   /* Ensure CPU ring writes are visible before advancing *q->insert.
+    * When all rings are ACE-Lite IO_COHERENT, an inner-shareable store
+    * barrier suffices; non-coherent rings already ran cache_clean_range_no_fence
+    * and need a full-system barrier to drain dc cvac before GPU fetch. */
+   if (all_rings_coherent) {
+#if defined(__aarch64__)
+      __asm__ volatile("dmb ishst" ::: "memory");
+#else
+      atomic_thread_fence(memory_order_release);
+#endif
+   } else {
+      gpu_wmb();
+   }
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
       *q->insert = q->prepared_insert;
@@ -1318,7 +1349,11 @@ publish_locked(struct kbase_csf_context *ctx,
                             memory_order_release);
    }
    *inserted = true;
+#if defined(__aarch64__)
+   __asm__ volatile("dsb ishst" ::: "memory");
+#else
    gpu_wmb();
+#endif
 
    /* An active queue consumes a userspace doorbell without an ioctl.  Re-read
     * CS_ACTIVE after ringing it because a suspend can race the write; the
@@ -1600,6 +1635,14 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       spin_until = start_ns + MIN2(max_spin, half_budget);
    }
 
+   static atomic_int wait_wfe_state = ATOMIC_VAR_INIT(-1);
+   int use_wfe = atomic_load_explicit(&wait_wfe_state, memory_order_relaxed);
+   if (use_wfe < 0) {
+      const char *env = getenv("PANVK_KBASE_WAIT_WFE");
+      use_wfe = (env && env[0] == '1') ? 1 : 0;
+      atomic_store_explicit(&wait_wfe_state, use_wfe, memory_order_relaxed);
+   }
+
    uint64_t poll_slice_ns = 50000ull;
 
    for (;;) {
@@ -1621,9 +1664,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             errno = EINVAL;
             WAIT_RETURN(-1);
          }
-         seqno_invalidate(q);
-         uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
-         uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+         uint64_t seqno;
+         uint32_t error;
+         read_seqno_pair(q, &seqno, &error);
          if (error) {
             ctx_mark_lost(ctx);
             errno = EIO;
@@ -1656,6 +1699,8 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             WAIT_RETURN(-1);
          }
          bool spin_complete = true;
+         struct kbase_csf_queue *wfe_q = NULL;
+         uint64_t wfe_target = 0;
          for (uint32_t i = 0; i < count; i++) {
             struct kbase_csf_queue *q = queues[i];
             if (atomic_load_explicit(&q->cancelled, memory_order_acquire)) {
@@ -1664,27 +1709,58 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             }
             if (!targets[i] || last_seen[i] >= targets[i])
                continue;
-            cache_invalidate_range(q->seqno_map, CACHELINE_SIZE);
-            uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
-            uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+            uint64_t seqno;
+            uint32_t error;
+            read_seqno_pair(q, &seqno, &error);
             if (error) {
                ctx_mark_lost(ctx);
                errno = EIO;
                WAIT_RETURN(-1);
             }
             last_seen[i] = seqno;
-            if (seqno < targets[i])
+            if (seqno < targets[i]) {
                spin_complete = false;
-            else if (unlikely(diag) && !first_done_ns[i])
+               if (!wfe_q && (q->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+                  wfe_q = q;
+                  wfe_target = targets[i];
+               }
+            } else if (unlikely(diag) && !first_done_ns[i]) {
                first_done_ns[i] = monotonic_ns();
+            }
          }
          if (spin_complete)
             WAIT_RETURN(1);
 #if defined(__aarch64__)
-         __asm__ volatile("yield" ::: "memory");
-#endif
+         if (use_wfe && wfe_q) {
+            /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
+             * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
+             * the monitor (or the kernel arch-timer event stream wakes us). */
+            uint64_t observed;
+            __asm__ volatile(
+               "sevl\n"
+               "wfe\n"
+               "ldaxr %0, [%1]\n"
+               : "=&r"(observed)
+               : "r"(wfe_q->seqno_map)
+               : "memory");
+            if (observed < wfe_target &&
+                !__atomic_load_n(
+                   (const uint32_t *)((const uint8_t *)wfe_q->seqno_map + 8),
+                   __ATOMIC_RELAXED)) {
+               __asm__ volatile("wfe" ::: "memory");
+            } else {
+               __asm__ volatile("clrex" ::: "memory");
+            }
+            now = monotonic_ns();
+         } else {
+            __asm__ volatile("yield" ::: "memory");
+            if ((++spin_iter & 15u) == 0)
+               now = monotonic_ns();
+         }
+#else
          if ((++spin_iter & 15u) == 0)
             now = monotonic_ns();
+#endif
       }
 
       if (!now) {

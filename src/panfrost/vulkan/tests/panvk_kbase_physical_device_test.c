@@ -168,6 +168,7 @@ main(void)
    unsetenv("PANVK_KBASE_WSI_SW");
    unsetenv("PANVK_KBASE_EXPERIMENT");
    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   setenv("PANVK_KBASE_MTK_BOOST", "0", 1);
    struct panvk_instance instance;
    fixture_init(&instance);
    struct panvk_physical_device device = {0};
