@@ -319,7 +319,15 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
       cswap->scci.clipped = VK_TRUE;
    }
    cswap->scci.presentMode = cdt->present_mode;
-   cswap->scci.minImageCount = cdt->caps.minImageCount;
+   cswap->caps_min_image_count = MAX2(cdt->caps.minImageCount, 1u);
+   uint32_t min_images = cdt->caps.minImageCount;
+   if (cdt->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+       cdt->present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+      min_images = MAX2(min_images + 1, 3u);
+      if (cdt->caps.maxImageCount > 0)
+         min_images = MIN2(min_images, cdt->caps.maxImageCount);
+   }
+   cswap->scci.minImageCount = min_images;
    cswap->scci.preTransform = cdt->caps.currentTransform;
    if (cdt->formats[1])
       cswap->scci.pNext = &cdt->format_list;
@@ -406,7 +414,8 @@ kopper_GetSwapchainImages(struct zink_screen *screen, struct kopper_swapchain *c
          _mesa_set_init(&cswap->images[i].surface_cache, NULL, NULL, equals_surface_key);
       }
    }
-   cswap->max_acquires = cswap->num_images - cswap->scci.minImageCount + 1;
+   uint32_t min_acq_base = MIN2(cswap->scci.minImageCount, cswap->caps_min_image_count);
+   cswap->max_acquires = cswap->num_images - min_acq_base + 1;
    return error;
 }
 
