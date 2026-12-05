@@ -6,16 +6,35 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 加固版 `panvk-kbase-powerd` + kbase 提交批处理） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 5th-Gen 硬件 DVS + SLC Tiler Heap + 加固版 `panvk-kbase-powerd` + kbase 提交批处理） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `4faa0cb25b8112d9bb3d2fb1897790121d66729b5827052de2f2eb4e15274357`（38,689,976 bytes） |
-| 同期调试版（`-O0` + KRAID） | `0cf4ce00534f5a809e459d9ef2dacdc6dba87a2eebf9fff05170d2234ecc113a`（181,772,848 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `b580eb1eb863474af44012221d24731e52db46ff30f23bced4ed0a4b5f03352b`（38,690,448 bytes） |
+| 同期调试版（`-O0` + KRAID） | `b4752c15c88242983907561bdb107cb9186fc6f14a3d54914cec9dfac1c4e1ff`（181,720,400 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → **`4faa0cb2…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → **`b580eb1e…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-4` + Zink `88d41428…`）
+### 当前安装包（`20261206-5` + Zink `88d41428…`）
+
+本版相对上一版（`4faa0cb2…` / `20261206-4`）的核心增量（云端 arm64 KRAID CI Run **`47583556898`**，`2671c0b`）：
+
+1. **5th-Gen Valhall 硬件 Deferred Vertex Shading（DVS，`PANVK_KBASE_DVS=1` 默认开启）+ 天玑 SLC Tiler Heap**：
+   - 单 CSG 队列默认分配 `dvs_buf`（旧 UAPI `< 1.18` 遇 `ENOTSUP` 自动回退，多队列通过 `dvs_disabled` 保持设备级一致）；
+   - `csf/panvk_vX_cmd_draw.c` 全部 4 处 `cs_trace_run_idvs2()` 接线 `get_idvs_shading_mode()`：在 `arch >= 12`、`vs->info.vs.idvs && secondary_enable && !vs->info.writes_global && fs && !rasterizer_discard` 时真正切换为 `MALI_IDVS_SHADING_MODE_DEFERRED`（深度/阴影 pass 与含内存写入 VS 自动回退 `EARLY`）；
+   - 天玑 G720/G925（MT6989/MT6991）Tiler Heap 优先绑定 MTK SLC `memory_group = 6`（失败无缝回退 group 0），让多边形列表驻留 SLC 降低 DRAM 带宽。
+2. **低风险 TBDR / Barrier / Compute / Mempool 批量优化**：
+   - `cmdbuf_skips_gpu_heap_ops()` 路径跳过 3× 无效增量渲染（IR）FBD 分配与死 spill 帧着色器；
+   - `IDVS VARY_SIZE` 寄存器写入改为按 `VS | TES | GS` 脏位触发；
+   - `emit_barrier()` 仅在当前绑定 VS/FS 实际使用 `push_ubo_count > 0`（或 Secondary CmdBuf）时标脏 FAU Push Uniform；
+   - 连续同状态 Compute Dispatch 复用 `push_uniforms` FAU 内存（GPU 回填 `num_work_groups` 的间接派发主动清缓存防串用）；
+   - 扩大设备内存池 Slab（`exec` `16 KiB → 256 KiB`，`rw` / `rw_nc` `16 KiB → 128 KiB`），降低 `kbase` BO 分配 ioctl 与 TLB 压力。
+3. **装机实机验收与真实游戏收益**：
+   - `run-acceptance.sh --fast`（48s 全绿）：195 扩展 + 4 档回退、`DVFS_DDR_PROBE PASS`（1612 MHz / 9594 MHz + 双 `SIGKILL` 恢复）、1280×720 光追 **190.01 FPS / 421.61 MRays/s**（Bifrost vs KRAID 0 差异，VVL 0 错）、Fast CTS **411 / 411**、`vkmark` headless **23,606**（`vertex` 23,278 FPS、`shading` 17,020 FPS）、`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 窗采 487 帧 / 0 丢帧；
+   - `-O0` 定向 CTS（`mv_gs_tes` / `tf_multistream` / `draw_indirect` / `dynrend_4x_res` / `oq_precise` / `compute.pipeline.basic` / `indirect_dispatch` / `statistics_query.compute_shader_invocations` 等 400+ 用例）**0 Fail**；宿主单测 **87/87 + `bifrost_tests` + `valhall_tests` PASS**；
+   - **Godot 4.7 Forward+ TPS Demo**（1080p 内部分辨率 VoxelGI High，`balanced` 档同功耗）：**`24.52 FPS / cpu 4.50 ms`（`20261206-2`）→ `26.79 FPS / cpu 3.59 ms`（`20261206-4`）→ `27.81 FPS / cpu 3.40 ms`（`20261206-5`，较 `-2` +13.4% FPS / -24.4% CPU，较 `-4` +3.8% FPS）**。
+
+### 上一版（`4faa0cb2…` / `20261206-4` + Zink `88d41428…`）
 
 本版相对上一版（`11bc88b3…` / `20261206-3`）的核心增量（云端 arm64 KRAID CI Run **`47579658664`**，`94df08a`）：
 
