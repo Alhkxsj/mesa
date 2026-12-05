@@ -348,9 +348,9 @@ write_failed:
  * MediaTek Dimensity lazy GPU + DDR boost with two-lock flock(2)
  * multi-process anti-clobber & optional power_policy idle hysteresis.
  *
- * Enabled by default only on Mali-G720 (Dimensity 9300+ / MT6989); other
- * GPUs such as Mali-G925 (Dimensity 9400) keep upstream DVFS behavior
- * untouched unless explicitly opted in via PANVK_KBASE_MTK_BOOST=1.
+ * Enabled by default on Dimensity flagship Mali-G720 (9300+ / MT6989) and
+ * Mali-G925 (9400 / 9400+ / MT6991); set PANVK_KBASE_MTK_BOOST=0 to disable.
+ * Other GPUs keep upstream DVFS behavior unless PANVK_KBASE_MTK_BOOST=1.
  * ----------------------------------------------------------------------- */
 #define KBASE_MTK_GED_BRIDGE_BOOST_GPU_FREQ  0xC0286703u
 #define KBASE_MTK_GED_BRIDGE_GPU_HINT_TO_CPU 0xC028670Du
@@ -657,17 +657,28 @@ kbase_apply_mtk_boost_hw(struct panvk_kbase_dvfs_state *state)
       close(ged_fd);
    }
 
-   if (kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "0\n"))
+   if (kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "0\n")) {
       state->dcs_mode_written = true;
+   } else if (errno != ENOENT) {
+      mesa_logw("kbase: failed to disable GED dcs_mode: %s", strerror(errno));
+   }
+
    if (kbase_sysfs_write("/sys/kernel/ged/hal", "custom_boost_gpu_freq",
                          "0\n")) {
       state->custom_boost_written = true;
+   } else if (errno != ENOENT) {
+      mesa_logw("kbase: failed to set GED custom_boost_gpu_freq: %s",
+                strerror(errno));
    }
 
    if (state->ddr_boost_enabled && state->ddr_max_freq_str[0]) {
       if (kbase_sysfs_write("/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace",
                             "set_freq", state->ddr_max_freq_str)) {
          state->ddr_boosted = true;
+      } else if (errno != ENOENT) {
+         mesa_logw("kbase: failed to boost DDR freq via mtk-dvfsrc-devfreq "
+                   "set_freq: %s",
+                   strerror(errno));
       }
    }
 
