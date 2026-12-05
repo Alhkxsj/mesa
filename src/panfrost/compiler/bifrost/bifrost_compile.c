@@ -1930,6 +1930,17 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
    }
 
+   case nir_intrinsic_load_frag_shading_rate: {
+      if (b->shader->arch >= 11) {
+         bi_index flags = bi_preload(b, BI_PRELOAD_PRIMITIVE_FLAGS);
+         bi_rshift_and_i32_to(b, dst, flags, bi_imm_u32(0xf), bi_imm_u8(8),
+                              false);
+      } else {
+         bi_mov_i32_to(b, dst, bi_zero());
+      }
+      break;
+   }
+
    case nir_intrinsic_load_var_special_pan:
       bi_emit_load_var_special_pan(b, instr);
       break;

@@ -340,11 +340,13 @@ test_policy(void)
       .EXT_zero_initialize_device_memory = true,
       .EXT_memory_budget = true,
       .EXT_texture_compression_astc_hdr = true,
+      .EXT_texture_compression_astc_3d = true,
       .EXT_device_memory_report = true,
       .EXT_device_address_binding_report = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_queue_family_foreign = true,
       .KHR_cooperative_matrix = true,
+      .KHR_fragment_shading_rate = true,
       .KHR_compute_shader_derivatives = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_shader_subgroup_uniform_control_flow = true,
@@ -388,6 +390,12 @@ test_policy(void)
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
+#ifdef PANVK_HAS_RT
+      .KHR_deferred_host_operations = true,
+      .KHR_acceleration_structure = true,
+      .KHR_ray_query = true,
+      .KHR_ray_tracing_position_fetch = true,
+#endif
    };
    assert(!memcmp(&ext, &expected_ext, sizeof(ext)));
    const struct vk_features kbase_features = {
@@ -423,6 +431,8 @@ test_policy(void)
 #endif
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = true,
+      .multiviewGeometryShader = true,
+      .multiviewTessellationShader = true,
       .geometryShader = true,
       .tessellationShader = true,
       .shaderTessellationAndGeometryPointSize = true,
@@ -497,6 +507,7 @@ test_policy(void)
       .robustImageAccess = true,
       .texelBufferAlignment = true,
       .textureCompressionASTC_HDR = true,
+      .textureCompressionASTC_3D = true,
       .samplerMirrorClampToEdge = true,
       .samplerFilterMinmax = true,
       .shaderOutputLayer = true,
@@ -552,11 +563,14 @@ test_policy(void)
       .extendedDynamicState3ColorBlendEnable = true,
       .extendedDynamicState3ColorBlendEquation = true,
       .extendedDynamicState3ColorWriteMask = true,
+      .extendedDynamicState3RasterizationStream = true,
       .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3DepthClipEnable = true,
+      .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .graphicsPipelineLibrary = true,
       .robustBufferAccess2 = true,
+      .robustImageAccess2 = true,
       .nullDescriptor = true,
       .mutableDescriptorType = true,
       .depthBiasControl = true,
@@ -569,8 +583,10 @@ test_policy(void)
       .customBorderColorWithoutFormat = true,
       .provokingVertexLast = true,
       .transformFeedback = true,
+      .geometryStreams = true,
       .transformFeedbackPreservesProvokingVertex = true,
       .primitiveTopologyListRestart = true,
+      .primitiveTopologyPatchListRestart = true,
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
       .imageSlicedViewOf3D = true,
@@ -595,6 +611,9 @@ test_policy(void)
       .deviceMemoryReport = true,
       .reportAddressBinding = true,
       .cooperativeMatrix = true,
+      .cooperativeMatrixRobustBufferAccess = true,
+      .pipelineFragmentShadingRate = true,
+      .attachmentFragmentShadingRate = true,
       .computeDerivativeGroupQuads = true,
       .computeDerivativeGroupLinear = true,
       .workgroupMemoryExplicitLayout = true,
@@ -615,6 +634,7 @@ test_policy(void)
       .shaderReplicatedComposites = true,
       .shaderUniformBufferUnsizedArray = true,
       .shaderSubgroupClock = true,
+      .shaderDeviceClock = true,
       .shaderFmaFloat16 = true,
       .shaderFmaFloat32 = true,
       .multisampledRenderToSingleSampled = true,
@@ -625,6 +645,12 @@ test_policy(void)
       .descriptorBuffer = true,
       .descriptorBufferPushDescriptors = true,
       .descriptorBufferImageLayoutIgnored = true,
+#ifdef PANVK_HAS_RT
+      .accelerationStructure = true,
+      .descriptorBindingAccelerationStructureUpdateAfterBind = true,
+      .rayQuery = true,
+      .rayTracingPositionFetch = true,
+#endif
       .pipelineExecutableInfo = true,
       .shaderModuleIdentifier = true,
       .shaderCoreBuiltins = true,
@@ -727,15 +753,15 @@ test_policy(void)
           features.synchronization2 && features.multiview);
    unsetenv("PANVK_KBASE_EXPERIMENT");
 
-   /* Default 1.4 exposes KHR/EXT_robustness2 + robustBufferAccess2 + nullDescriptor
-    * (robustImageAccess2 stays false). Under apiVersion1.3 rollback, nullDescriptor
-    * remains opt-in via PANVK_KBASE_EXPERIMENT=apiVersion1.3,nullDescriptor. */
+   /* Default 1.4 exposes KHR/EXT_robustness2 + robustBufferAccess2 +
+    * robustImageAccess2 + nullDescriptor. Under apiVersion1.3 rollback,
+    * nullDescriptor remains opt-in via PANVK_KBASE_EXPERIMENT=apiVersion1.3,nullDescriptor. */
    memset(&ext, 0, sizeof(ext));
    memset(&features, 0, sizeof(features));
    panvk_kbase_physical_device_capabilities(&ext, &features);
    assert(ext.KHR_robustness2 && ext.EXT_robustness2 &&
           features.nullDescriptor && features.robustBufferAccess2 &&
-          !features.robustImageAccess2);
+          features.robustImageAccess2);
 
    setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.3", 1);
    memset(&ext, 0, sizeof(ext));

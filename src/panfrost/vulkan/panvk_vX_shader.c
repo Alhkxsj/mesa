@@ -17,6 +17,9 @@
 #include "panvk_instance.h"
 #include "panvk_mempool.h"
 #include "panvk_nir.h"
+#ifdef PANVK_HAS_RT
+#include "panvk_nir_ray_tracing.h"
+#endif
 #include "panvk_physical_device.h"
 #include "panvk_sampler.h"
 #include "panvk_shader.h"
@@ -35,6 +38,7 @@
 
 #include "shader_enums.h"
 #include "vk_graphics_state.h"
+#include "vk_internal_exts.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_shader_module.h"
 #include "vk_ycbcr_conversion.h"
@@ -546,6 +550,12 @@ panvk_hash_state(struct vk_physical_device *device,
          !state->rs || state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
       _mesa_blake3_update(&blake3_ctx, &needs_poly_pos, sizeof(needs_poly_pos));
+      uint32_t rast_stream =
+         (!state->rs ||
+          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM))
+            ? UINT32_MAX
+            : state->rs->rasterization_stream;
+      _mesa_blake3_update(&blake3_ctx, &rast_stream, sizeof(rast_stream));
 #endif
    }
 
@@ -1054,6 +1064,10 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   NIR_PASS(_, nir, panvk_nir_lower_ray_queries);
+#endif
 
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -2744,6 +2758,7 @@ struct gs_rast_slot_info {
 
 struct gs_output_collect_ctx {
    uint64_t outputs_mask;
+   uint32_t rast_stream;
    struct gs_rast_slot_info rast[64][2];
 };
 
@@ -2774,13 +2789,14 @@ gs_collect_outputs_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
    for (unsigned c = 0; c < intr->src[0].ssa->num_components; c++) {
       if (!(write_mask & BITFIELD_BIT(c)))
          continue;
-      unsigned stream = (sem.gs_streams >> ((comp + c) * 2)) & 0x3;
-      if (stream != 0)
+      unsigned stream = (sem.gs_streams >> (c * 2)) & 0x3;
+      if (ctx->rast_stream != UINT32_MAX && stream != ctx->rast_stream)
          continue;
       if (bs == 64) {
          /* 64-bit component spans two 32-bit components in the varying slot */
          unsigned dst_c = comp + c * 2;
-         if (dst_c + 1 < 4) {
+         if (dst_c + 1 < 4 &&
+             (stream == 0 || !ctx->rast[loc][0].comps[dst_c].written)) {
             ctx->rast[loc][0].comps[dst_c].written = true;
             ctx->rast[loc][0].comps[dst_c].bit_size = 32;
             ctx->rast[loc][0].comps[dst_c].base_type = nir_type_uint;
@@ -2790,7 +2806,8 @@ gs_collect_outputs_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
          }
       } else {
          unsigned dst_c = comp + c;
-         if (dst_c < 4) {
+         if (dst_c < 4 &&
+             (stream == 0 || !ctx->rast[loc][h16].comps[dst_c].written)) {
             ctx->rast[loc][h16].comps[dst_c].written = true;
             ctx->rast[loc][h16].comps[dst_c].bit_size = bs;
             ctx->rast[loc][h16].comps[dst_c].base_type =
@@ -2890,19 +2907,20 @@ struct gs_cs_rewrite_ctx {
    nir_def *vs_outputs_mask;
    nir_def *vs_out_stride_B;
    nir_def *in_prim_idx_addr;
-   nir_def *gs_vtx_buf;
-   nir_def *gs_prim_idx_buf;
+   nir_def *gs_vtx_buf[PANVK_MAX_XFB_STREAMS];
+   nir_def *gs_prim_idx_buf[PANVK_MAX_XFB_STREAMS];
 
-   nir_variable *var_emitted_verts;
-   nir_variable *var_emitted_prims;
-   nir_variable *var_vtx_in_strip;
-   nir_variable *var_prev0;
-   nir_variable *var_prev1;
+   nir_variable *var_emitted_verts[PANVK_MAX_XFB_STREAMS];
+   nir_variable *var_emitted_prims[PANVK_MAX_XFB_STREAMS];
+   nir_variable *var_vtx_in_strip[PANVK_MAX_XFB_STREAMS];
+   nir_variable *var_prev0[PANVK_MAX_XFB_STREAMS];
+   nir_variable *var_prev1[PANVK_MAX_XFB_STREAMS];
 
    uint64_t gs_outputs_mask;
    uint32_t gs_out_stride_B;
    uint32_t max_vertices;
    uint32_t max_out_prims;
+   uint8_t active_stream_mask;
    enum mesa_prim output_prim;
 };
 
@@ -3013,71 +3031,85 @@ gs_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned off = nir_src_as_uint(*nir_get_io_offset_src(intr));
       unsigned loc = sem.location + off;
       if (loc < 64 && (ctx->gs_outputs_mask & BITFIELD64_BIT(loc))) {
-         nir_def *ev = nir_load_var(b, ctx->var_emitted_verts);
-         nir_if *nif = nir_push_if(b, nir_ult_imm(b, ev, ctx->max_vertices));
-         {
-            nir_def *vtx_idx =
-               nir_iadd(b, nir_imul_imm(b, ctx->gid, ctx->max_vertices), ev);
-            uint32_t slot_off = gs_slot_byte_offset(ctx->gs_outputs_mask, loc);
-            nir_def *slot_base = nir_iadd_imm(
-               b,
-               nir_iadd(b, ctx->gs_vtx_buf,
-                        nir_imul_imm(b, nir_u2u64(b, vtx_idx),
-                                     ctx->gs_out_stride_B)),
-               slot_off);
-            gs_emit_store_slot_val(b, slot_base, intr->src[0].ssa,
-                                   nir_intrinsic_component(intr),
-                                   nir_intrinsic_write_mask(intr),
-                                   sem.high_16bits);
+         unsigned comp = nir_intrinsic_component(intr);
+         unsigned wmask = nir_intrinsic_write_mask(intr);
+         uint32_t slot_off = gs_slot_byte_offset(ctx->gs_outputs_mask, loc);
+         for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+            if (!(ctx->active_stream_mask & BITFIELD_BIT(s)))
+               continue;
+            unsigned smask = 0;
+            u_foreach_bit(c, wmask) {
+               unsigned cs = (sem.gs_streams >> (2u * c)) & 3u;
+               if (cs == s)
+                  smask |= BITFIELD_BIT(c);
+            }
+            if (!smask)
+               continue;
+            nir_def *ev = nir_load_var(b, ctx->var_emitted_verts[s]);
+            nir_if *nif = nir_push_if(b, nir_ult_imm(b, ev, ctx->max_vertices));
+            {
+               nir_def *vtx_idx =
+                  nir_iadd(b, nir_imul_imm(b, ctx->gid, ctx->max_vertices), ev);
+               nir_def *slot_base = nir_iadd_imm(
+                  b,
+                  nir_iadd(b, ctx->gs_vtx_buf[s],
+                           nir_imul_imm(b, nir_u2u64(b, vtx_idx),
+                                        ctx->gs_out_stride_B)),
+                  slot_off);
+               gs_emit_store_slot_val(b, slot_base, intr->src[0].ssa,
+                                      comp, smask, sem.high_16bits);
+            }
+            nir_pop_if(b, nif);
          }
-         nir_pop_if(b, nif);
       }
       nir_instr_remove(&intr->instr);
       return true;
    }
    case nir_intrinsic_emit_vertex: {
       unsigned stream = nir_intrinsic_stream_id(intr);
-      if (stream == 0 && ctx->max_vertices > 0 && ctx->max_out_prims > 0) {
-         nir_def *ev = nir_load_var(b, ctx->var_emitted_verts);
+      if (stream < PANVK_MAX_XFB_STREAMS &&
+          (ctx->active_stream_mask & BITFIELD_BIT(stream)) &&
+          ctx->max_vertices > 0 && ctx->max_out_prims > 0) {
+         nir_def *ev = nir_load_var(b, ctx->var_emitted_verts[stream]);
          nir_if *nif = nir_push_if(b, nir_ult_imm(b, ev, ctx->max_vertices));
          {
             nir_def *cur_vtx =
                nir_iadd(b, nir_imul_imm(b, ctx->gid, ctx->max_vertices), ev);
-            nir_def *vis = nir_load_var(b, ctx->var_vtx_in_strip);
-            nir_def *ep = nir_load_var(b, ctx->var_emitted_prims);
+            nir_def *vis = nir_load_var(b, ctx->var_vtx_in_strip[stream]);
+            nir_def *ep = nir_load_var(b, ctx->var_emitted_prims[stream]);
 
             if (ctx->output_prim == MESA_PRIM_POINTS) {
                nir_def *p_slot = nir_iadd(
                   b, nir_imul_imm(b, ctx->gid, ctx->max_out_prims), ep);
                nir_store_global(
                   b, cur_vtx,
-                  nir_iadd(b, ctx->gs_prim_idx_buf,
+                  nir_iadd(b, ctx->gs_prim_idx_buf[stream],
                            nir_u2u64(b, nir_ishl_imm(b, p_slot, 2))),
                   .align_mul = 4);
-               nir_store_var(b, ctx->var_emitted_prims,
+               nir_store_var(b, ctx->var_emitted_prims[stream],
                              nir_iadd_imm(b, ep, 1), 0x1);
             } else if (ctx->output_prim == MESA_PRIM_LINE_STRIP) {
                nir_if *emit_if = nir_push_if(b, nir_uge_imm(b, vis, 1));
                {
-                  nir_def *p0 = nir_load_var(b, ctx->var_prev0);
+                  nir_def *p0 = nir_load_var(b, ctx->var_prev0[stream]);
                   nir_def *p_slot = nir_iadd(
                      b, nir_imul_imm(b, ctx->gid, ctx->max_out_prims), ep);
                   nir_def *dst = nir_iadd(
-                     b, ctx->gs_prim_idx_buf,
+                     b, ctx->gs_prim_idx_buf[stream],
                      nir_u2u64(b, nir_imul_imm(b, p_slot, 2u * sizeof(uint32_t))));
                   nir_store_global(b, nir_vec2(b, p0, cur_vtx), dst,
                                    .align_mul = 4);
-                  nir_store_var(b, ctx->var_emitted_prims,
+                  nir_store_var(b, ctx->var_emitted_prims[stream],
                                 nir_iadd_imm(b, ep, 1), 0x1);
                }
                nir_pop_if(b, emit_if);
-               nir_store_var(b, ctx->var_prev0, cur_vtx, 0x1);
+               nir_store_var(b, ctx->var_prev0[stream], cur_vtx, 0x1);
             } else {
                /* MESA_PRIM_TRIANGLE_STRIP */
                nir_if *emit_if = nir_push_if(b, nir_uge_imm(b, vis, 2));
                {
-                  nir_def *p0 = nir_load_var(b, ctx->var_prev0);
-                  nir_def *p1 = nir_load_var(b, ctx->var_prev1);
+                  nir_def *p0 = nir_load_var(b, ctx->var_prev0[stream]);
+                  nir_def *p1 = nir_load_var(b, ctx->var_prev1[stream]);
                   nir_def *odd =
                      nir_ine_imm(b, nir_iand_imm(b, nir_iadd_imm(b, vis, -2), 1), 0);
                   nir_def *fsf = nir_ine_imm(b, ctx->flatshade_first, 0);
@@ -3090,22 +3122,22 @@ gs_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                   nir_def *p_slot = nir_iadd(
                      b, nir_imul_imm(b, ctx->gid, ctx->max_out_prims), ep);
                   nir_def *dst = nir_iadd(
-                     b, ctx->gs_prim_idx_buf,
+                     b, ctx->gs_prim_idx_buf[stream],
                      nir_u2u64(b, nir_imul_imm(b, p_slot, 3u * sizeof(uint32_t))));
                   nir_store_global(b, nir_vec3(b, v0, v1, v2), dst,
                                    .align_mul = 4);
-                  nir_store_var(b, ctx->var_emitted_prims,
+                  nir_store_var(b, ctx->var_emitted_prims[stream],
                                 nir_iadd_imm(b, ep, 1), 0x1);
                }
                nir_pop_if(b, emit_if);
-               nir_store_var(b, ctx->var_prev0,
-                             nir_load_var(b, ctx->var_prev1), 0x1);
-               nir_store_var(b, ctx->var_prev1, cur_vtx, 0x1);
+               nir_store_var(b, ctx->var_prev0[stream],
+                             nir_load_var(b, ctx->var_prev1[stream]), 0x1);
+               nir_store_var(b, ctx->var_prev1[stream], cur_vtx, 0x1);
             }
 
-            nir_store_var(b, ctx->var_emitted_verts,
+            nir_store_var(b, ctx->var_emitted_verts[stream],
                           nir_iadd_imm(b, ev, 1), 0x1);
-            nir_store_var(b, ctx->var_vtx_in_strip,
+            nir_store_var(b, ctx->var_vtx_in_strip[stream],
                           nir_iadd_imm(b, vis, 1), 0x1);
          }
          nir_pop_if(b, nif);
@@ -3115,8 +3147,9 @@ gs_cs_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    case nir_intrinsic_end_primitive: {
       unsigned stream = nir_intrinsic_stream_id(intr);
-      if (stream == 0)
-         nir_store_var(b, ctx->var_vtx_in_strip, nir_imm_int(b, 0), 0x1);
+      if (stream < PANVK_MAX_XFB_STREAMS &&
+          (ctx->active_stream_mask & BITFIELD_BIT(stream)))
+         nir_store_var(b, ctx->var_vtx_in_strip[stream], nir_imm_int(b, 0), 0x1);
       nir_instr_remove(&intr->instr);
       return true;
    }
@@ -3129,7 +3162,7 @@ static bool
 panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
                          uint32_t gs_out_stride_B, uint32_t max_vertices,
                          uint32_t max_out_prims, enum mesa_prim output_prim,
-                         uint32_t invocations)
+                         uint32_t invocations, uint8_t active_stream_mask)
 {
    NIR_PASS(_, nir, nir_lower_returns);
 
@@ -3140,11 +3173,20 @@ panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
    nir_builder b = nir_builder_at(nir_before_impl(impl));
 
    const struct glsl_type *u32_t = glsl_uint_type();
-   nir_variable *var_ev = nir_local_variable_create(impl, u32_t, "gs_ev");
-   nir_variable *var_ep = nir_local_variable_create(impl, u32_t, "gs_ep");
-   nir_variable *var_vis = nir_local_variable_create(impl, u32_t, "gs_vis");
-   nir_variable *var_p0 = nir_local_variable_create(impl, u32_t, "gs_p0");
-   nir_variable *var_p1 = nir_local_variable_create(impl, u32_t, "gs_p1");
+   nir_variable *var_ev[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_variable *var_ep[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_variable *var_vis[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_variable *var_p0[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_variable *var_p1[PANVK_MAX_XFB_STREAMS] = { NULL };
+   for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+      if (!(active_stream_mask & BITFIELD_BIT(s)))
+         continue;
+      var_ev[s] = nir_local_variable_create(impl, u32_t, "gs_ev");
+      var_ep[s] = nir_local_variable_create(impl, u32_t, "gs_ep");
+      var_vis[s] = nir_local_variable_create(impl, u32_t, "gs_vis");
+      var_p0[s] = nir_local_variable_create(impl, u32_t, "gs_p0");
+      var_p1[s] = nir_local_variable_create(impl, u32_t, "gs_p1");
+   }
 
    nir_def *params_addr = load_sysval(&b, graphics, 64, vs.xfb_params);
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -3157,11 +3199,15 @@ panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
 
    nir_if *outer_if = nir_push_if(&b, nir_ult(&b, gid, total_inv));
 
-   nir_store_var(&b, var_ev, nir_imm_int(&b, 0), 0x1);
-   nir_store_var(&b, var_ep, nir_imm_int(&b, 0), 0x1);
-   nir_store_var(&b, var_vis, nir_imm_int(&b, 0), 0x1);
-   nir_store_var(&b, var_p0, nir_imm_int(&b, 0), 0x1);
-   nir_store_var(&b, var_p1, nir_imm_int(&b, 0), 0x1);
+   for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+      if (!(active_stream_mask & BITFIELD_BIT(s)))
+         continue;
+      nir_store_var(&b, var_ev[s], nir_imm_int(&b, 0), 0x1);
+      nir_store_var(&b, var_ep[s], nir_imm_int(&b, 0), 0x1);
+      nir_store_var(&b, var_vis[s], nir_imm_int(&b, 0), 0x1);
+      nir_store_var(&b, var_p0[s], nir_imm_int(&b, 0), 0x1);
+      nir_store_var(&b, var_p1[s], nir_imm_int(&b, 0), 0x1);
+   }
 
    nir_def *vs_out_buf = nir_load_global(
       &b, 1, 64,
@@ -3178,21 +3224,60 @@ panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
       nir_iadd_imm(&b, params_addr,
                    offsetof(struct panvk_gs_exec_params, in_prim_idx_addr)),
       .align_mul = 8);
-   nir_def *gs_vtx_buf = nir_load_global(
+   nir_def *gs_vtx_buf_base = nir_load_global(
       &b, 1, 64,
       nir_iadd_imm(&b, params_addr,
                    offsetof(struct panvk_gs_exec_params, gs_vtx_buf_addr)),
       .align_mul = 8);
-   nir_def *gs_prim_idx_buf = nir_load_global(
+   nir_def *gs_prim_idx_buf_base = nir_load_global(
       &b, 1, 64,
       nir_iadd_imm(&b, params_addr,
                    offsetof(struct panvk_gs_exec_params, gs_prim_idx_addr)),
       .align_mul = 8);
-   nir_def *gs_prim_counts_addr = nir_load_global(
+   nir_def *gs_prim_counts_base = nir_load_global(
       &b, 1, 64,
       nir_iadd_imm(&b, params_addr,
                    offsetof(struct panvk_gs_exec_params, gs_prim_counts_addr)),
       .align_mul = 8);
+   nir_def *gs_vtx_buf[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_def *gs_prim_idx_buf[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_def *gs_prim_counts_addr[PANVK_MAX_XFB_STREAMS] = { NULL };
+   nir_def *stream_vtx_stride = NULL;
+   nir_def *stream_pidx_stride = NULL;
+   nir_def *stream_pcnt_stride = NULL;
+   if (active_stream_mask & ~1u) {
+      stream_vtx_stride = nir_load_global(
+         &b, 1, 64,
+         nir_iadd_imm(&b, params_addr,
+                      offsetof(struct panvk_gs_exec_params, stream_vtx_stride_B)),
+         .align_mul = 8);
+      stream_pidx_stride = nir_load_global(
+         &b, 1, 64,
+         nir_iadd_imm(&b, params_addr,
+                      offsetof(struct panvk_gs_exec_params, stream_pidx_stride_B)),
+         .align_mul = 8);
+      stream_pcnt_stride = nir_load_global(
+         &b, 1, 64,
+         nir_iadd_imm(&b, params_addr,
+                      offsetof(struct panvk_gs_exec_params, stream_pcnt_stride_B)),
+         .align_mul = 8);
+   }
+   for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+      if (!(active_stream_mask & BITFIELD_BIT(s)))
+         continue;
+      if (s == 0) {
+         gs_vtx_buf[s] = gs_vtx_buf_base;
+         gs_prim_idx_buf[s] = gs_prim_idx_buf_base;
+         gs_prim_counts_addr[s] = gs_prim_counts_base;
+      } else {
+         gs_vtx_buf[s] = nir_iadd(
+            &b, gs_vtx_buf_base, nir_imul_imm(&b, stream_vtx_stride, s));
+         gs_prim_idx_buf[s] = nir_iadd(
+            &b, gs_prim_idx_buf_base, nir_imul_imm(&b, stream_pidx_stride, s));
+         gs_prim_counts_addr[s] = nir_iadd(
+            &b, gs_prim_counts_base, nir_imul_imm(&b, stream_pcnt_stride, s));
+      }
+   }
    nir_def *vs_out_stride_B = nir_load_global(
       &b, 1, 32,
       nir_iadd_imm(&b, params_addr,
@@ -3279,13 +3364,17 @@ panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
    nir_cf_reinsert(&body, b.cursor);
    b.cursor = nir_after_cf_list(&outer_if->then_list);
 
-   /* Store final emitted primitive count for this invocation */
-   nir_def *final_ep = nir_load_var(&b, var_ep);
-   nir_store_global(
-      &b, final_ep,
-      nir_iadd(&b, gs_prim_counts_addr,
-               nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
-      .align_mul = 4);
+   /* Store final emitted primitive count for each active stream */
+   for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+      if (!(active_stream_mask & BITFIELD_BIT(s)))
+         continue;
+      nir_def *final_ep = nir_load_var(&b, var_ep[s]);
+      nir_store_global(
+         &b, final_ep,
+         nir_iadd(&b, gs_prim_counts_addr[s],
+                  nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
+         .align_mul = 4);
+   }
 
    nir_pop_if(&b, outer_if);
    nir_progress(true, impl, nir_metadata_none);
@@ -3308,19 +3397,22 @@ panvk_nir_lower_gs_to_cs(nir_shader *nir, uint64_t gs_outputs_mask,
       .vs_outputs_mask = vs_outputs_mask,
       .vs_out_stride_B = vs_out_stride_B,
       .in_prim_idx_addr = in_prim_idx_addr,
-      .gs_vtx_buf = gs_vtx_buf,
-      .gs_prim_idx_buf = gs_prim_idx_buf,
-      .var_emitted_verts = var_ev,
-      .var_emitted_prims = var_ep,
-      .var_vtx_in_strip = var_vis,
-      .var_prev0 = var_p0,
-      .var_prev1 = var_p1,
       .gs_outputs_mask = gs_outputs_mask,
       .gs_out_stride_B = gs_out_stride_B,
       .max_vertices = max_vertices,
       .max_out_prims = max_out_prims,
+      .active_stream_mask = active_stream_mask,
       .output_prim = output_prim,
    };
+   for (unsigned s = 0; s < PANVK_MAX_XFB_STREAMS; s++) {
+      ctx.gs_vtx_buf[s] = gs_vtx_buf[s];
+      ctx.gs_prim_idx_buf[s] = gs_prim_idx_buf[s];
+      ctx.var_emitted_verts[s] = var_ev[s];
+      ctx.var_emitted_prims[s] = var_ep[s];
+      ctx.var_vtx_in_strip[s] = var_vis[s];
+      ctx.var_prev0[s] = var_p0[s];
+      ctx.var_prev1[s] = var_p1[s];
+   }
    nir_shader_intrinsics_pass(nir, gs_cs_rewrite_intr, nir_metadata_none, &ctx);
    return true;
 }
@@ -3329,7 +3421,8 @@ static nir_shader *
 panvk_build_gs_rast_vs(const struct gs_output_collect_ctx *collect,
                        uint32_t gs_out_stride_B, uint8_t clip_dist_count,
                        uint8_t cull_dist_count, bool writes_psiz,
-                       bool writes_layer, bool writes_prim_id)
+                       bool writes_layer, bool writes_prim_id,
+                       bool multiview)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX,
@@ -3386,7 +3479,24 @@ panvk_build_gs_rast_vs(const struct gs_output_collect_ctx *collect,
       nir->info.outputs_written |= VARYING_BIT_PSIZ;
    }
 
-   if (writes_layer && (collect->outputs_mask & VARYING_BIT_LAYER)) {
+   if (multiview) {
+      nir_def *gs_params = load_sysval(&b, graphics, 64, vs.xfb_params);
+      nir_def *layer = nir_load_global(
+         &b, 1, 32,
+         nir_iadd_imm(&b, gs_params,
+                      offsetof(struct panvk_gs_exec_params, view_index)),
+         .align_mul = 4);
+      nir_io_semantics sem = {
+         .location = VARYING_SLOT_LAYER,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, layer, nir_imm_int(&b, 0),
+                       .base = drv_loc++,
+                       .write_mask = 0x1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = sem);
+      nir->info.outputs_written |= VARYING_BIT_LAYER;
+   } else if (writes_layer && (collect->outputs_mask & VARYING_BIT_LAYER)) {
       uint32_t off = gs_slot_byte_offset(collect->outputs_mask, VARYING_SLOT_LAYER);
       nir_def *layer = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, vtx_base, off),
                                        .align_mul = 4);
@@ -4382,6 +4492,47 @@ panvk_nir_strip_vs_viewport_output(nir_shader *nir)
 }
 
 static bool
+strip_vs_layer_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location == VARYING_SLOT_LAYER) {
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   return false;
+}
+
+static bool
+panvk_nir_set_tes_multiview_layer(nir_shader *nir)
+{
+   nir_shader_intrinsics_pass(nir, strip_vs_layer_intr,
+                              nir_metadata_control_flow, NULL);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *params = load_sysval(&b, graphics, 64, vs.xfb_params);
+   nir_def *layer = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params, offsetof(struct panlib_tess_params, view_index)),
+      .align_mul = 4);
+   nir_io_semantics sem = {
+      .location = VARYING_SLOT_LAYER,
+      .num_slots = 1,
+   };
+   nir_store_output(&b, layer, nir_imm_int(&b, 0),
+                    .base = nir->num_outputs++,
+                    .write_mask = 0x1,
+                    .src_type = nir_type_uint32,
+                    .io_semantics = sem);
+   nir->info.outputs_written |= VARYING_BIT_LAYER;
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+static bool
 lower_fs_viewport_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_input &&
@@ -5022,6 +5173,8 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, tes_hw_nir, nir_lower_io, nir_var_shader_out, glsl_type_size, 0);
       NIR_PASS(_, tes_hw_nir, nir_opt_constant_folding);
       pan_nir_lower_mediump_io(tes_hw_nir);
+      if (inputs.view_mask)
+         NIR_PASS(_, tes_hw_nir, panvk_nir_set_tes_multiview_layer);
       if (writes_viewport) {
          NIR_PASS(_, tes_hw_nir, panvk_nir_strip_vs_viewport_output);
          NIR_PASS(_, tes_hw_nir, nir_opt_dce);
@@ -5155,6 +5308,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
    case MESA_SHADER_GEOMETRY: {
       nir_shader *gs_nir = info->nir;
+      nir_shader_gather_info(gs_nir, nir_shader_get_entrypoint(gs_nir));
 
       uint8_t clip_dist_count = MIN2(gs_nir->info.clip_distance_array_size, 8);
       uint8_t cull_dist_count = MIN2(gs_nir->info.cull_distance_array_size, 8);
@@ -5218,7 +5372,13 @@ panvk_compile_shader(struct panvk_device *dev,
                nir_var_shader_in | nir_var_shader_out, glsl_type_size, 0);
       NIR_PASS(_, gs_nir, nir_opt_constant_folding);
 
-      struct gs_output_collect_ctx collect = {0};
+      struct gs_output_collect_ctx collect = {
+         .rast_stream =
+            (!state || !state->rs ||
+             BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM))
+               ? UINT32_MAX
+               : state->rs->rasterization_stream,
+      };
       nir_shader_intrinsics_pass(gs_nir, gs_collect_outputs_intr,
                                  nir_metadata_all, &collect);
       collect.outputs_mask |= VARYING_BIT_POS;
@@ -5256,7 +5416,7 @@ panvk_compile_shader(struct panvk_device *dev,
       /* 1. Synthesize and compile PANVK_GS_VARIANT_RAST (hardware IDVS VS) */
       nir_shader *rast_nir = panvk_build_gs_rast_vs(
          &collect, gs_out_stride_B, clip_dist_count, cull_dist_count,
-         writes_psiz, writes_layer, writes_prim_id);
+         writes_psiz, writes_layer, writes_prim_id, inputs.view_mask != 0);
       pan_nir_lower_mediump_io(rast_nir);
 
       struct pan_varying_layout rast_varying_layout;
@@ -5284,8 +5444,14 @@ panvk_compile_shader(struct panvk_device *dev,
       if (gs_nir->xfb_info && gs_nir->xfb_info->output_count > 0) {
          const nir_xfb_info *xfb_info = gs_nir->xfb_info;
          shader->xfb.buffers_written = xfb_info->buffers_written;
-         for (unsigned b = 0; b < PANVK_MAX_XFB_BUFFERS; b++)
+         for (unsigned b = 0; b < PANVK_MAX_XFB_BUFFERS; b++) {
             shader->xfb.strides[b] = xfb_info->buffers[b].stride;
+            if ((xfb_info->buffers_written & BITFIELD_BIT(b)) &&
+                xfb_info->buffer_to_stream[b] < PANVK_MAX_XFB_STREAMS) {
+               shader->xfb.stream_buffers[xfb_info->buffer_to_stream[b]] |=
+                  BITFIELD_BIT(b);
+            }
+         }
 
          /* Count copy entries (at most 4 entries per nir_xfb_output_info) */
          uint32_t max_copies = (uint32_t)xfb_info->output_count * 4u;
@@ -5302,7 +5468,8 @@ panvk_compile_shader(struct panvk_device *dev,
             const nir_xfb_output_info *out = &xfb_info->outputs[i];
             if (out->buffer >= PANVK_MAX_XFB_BUFFERS)
                continue;
-            if (xfb_info->buffer_to_stream[out->buffer] != 0)
+            uint8_t stream = xfb_info->buffer_to_stream[out->buffer];
+            if (stream >= PANVK_MAX_XFB_STREAMS)
                continue;
             if (!xfb_info->buffers[out->buffer].stride || !out->component_mask)
                continue;
@@ -5323,6 +5490,7 @@ panvk_compile_shader(struct panvk_device *dev,
                         (uint16_t)(out->offset + (c - out->component_offset) * 2u),
                      .buffer = out->buffer,
                      .size_B = 2,
+                     .stream = stream,
                   };
                }
             } else {
@@ -5341,6 +5509,7 @@ panvk_compile_shader(struct panvk_device *dev,
                         (uint16_t)(out->offset + (c_start - out->component_offset) * 4u),
                      .buffer = out->buffer,
                      .size_B = (uint8_t)(run * 4u),
+                     .stream = stream,
                   };
                }
             }
@@ -5368,7 +5537,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
       NIR_PASS(_, gs_nir, panvk_nir_lower_gs_to_cs, collect.outputs_mask,
                gs_out_stride_B, vertices_out, max_out_prims, output_prim,
-               invocations);
+               invocations, active_stream_mask);
       NIR_PASS(_, gs_nir, nir_lower_vars_to_ssa);
 
       nir_lower_compute_system_values_options gs_cs_opts = {
@@ -5633,9 +5802,31 @@ panvk_compile_shader(struct panvk_device *dev,
 
       nir_shader *nir = info->nir;
 
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+      if (info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_builder ub = nir_builder_at(nir_before_impl(impl));
+         nir_def *global_x =
+            nir_channel(&ub, nir_load_global_invocation_id(&ub, 32), 0);
+         nir_def *max_x =
+            load_sysval(&ub, compute, 32, unaligned_invocations_x);
+         nir_push_if(&ub, nir_uge(&ub, global_x, max_x));
+         nir_jump(&ub, nir_jump_return);
+         nir_pop_if(&ub, NULL);
+         nir_progress(true, impl, nir_metadata_none);
+
+         NIR_PASS(_, nir, nir_lower_returns);
+         nir_lower_compute_system_values_options csv_opts = {
+            .has_base_workgroup_id = true,
+         };
+         NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
+      }
+#endif
+
 #if PAN_ARCH >= 9
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       variant->info.cs.allow_merging_workgroups =
+         !(info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) &&
          valhall_can_merge_workgroups(nir);
 
       /* With merged workgroups, we need to use different divergence analysis

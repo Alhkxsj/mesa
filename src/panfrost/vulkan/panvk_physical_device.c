@@ -18,6 +18,7 @@
 #include "util/u_atomic.h"
 #include "git_sha1.h"
 
+#include "vk_acceleration_structure.h"
 #include "vk_android.h"
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
@@ -1001,6 +1002,9 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
    if (fmt.bind & PAN_BIND_DEPTH_STENCIL)
       features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
+   if (arch >= 11 && format == VK_FORMAT_R8_UINT)
+      features |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+
    if (features != 0 &&
        !(panvk_format_is_bc(format) &&
          panvk_physical_device_emulates_bc(physical_device)))
@@ -1159,8 +1163,14 @@ get_buffer_format_features(struct panvk_physical_device *physical_device,
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
    const struct pan_format fmt = physical_device->formats.all[pfmt];
 
+#ifdef PANVK_HAS_RT
+   if (pan_arch(physical_device->kmod.dev->props.gpu_id) >= 10 &&
+       vk_acceleration_struct_vtx_format_supported(format))
+      features |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+#endif
+
    if (!format_is_supported(physical_device, fmt, pfmt))
-      return 0;
+      return features;
 
    /* Reject sRGB formats (see
     * https://github.com/KhronosGroup/Vulkan-Docs/issues/2214).
@@ -1208,7 +1218,9 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
 
    VkFormatFeatureFlags2 tex =
       get_image_format_features(physical_device, format);
-   VkFormatFeatureFlags2 linear_tex = emulated_bc ? 0 : tex;
+   VkFormatFeatureFlags2 linear_tex =
+      emulated_bc ? 0
+                  : (tex & ~VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR);
    VkFormatFeatureFlags2 buffer =
       get_buffer_format_features(physical_device, format);
 
@@ -1494,6 +1506,9 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
    if (ycbcr_info && info->type != VK_IMAGE_TYPE_2D)
       goto unsupported;
 
+   if (util_format_get_blockdepth(format) > 1 && info->type != VK_IMAGE_TYPE_3D)
+      goto unsupported;
+
    switch (info->type) {
    case VK_IMAGE_TYPE_1D:
       maxExtent.width = 1 << 16;
@@ -1534,6 +1549,7 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
 
    if (info->tiling == VK_IMAGE_TILING_OPTIMAL &&
        info->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
+       !(all_usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
        (format_feature_flags &
         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -1582,6 +1598,15 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
            vk_format_is_depth_or_stencil(info->format))) {
          if (!(format_feature_flags &
                VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+            goto unsupported;
+         }
+      }
+
+      if (all_usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) {
+         if (!(format_feature_flags &
+               VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) ||
+             info->type != VK_IMAGE_TYPE_2D ||
+             info->tiling != VK_IMAGE_TILING_OPTIMAL) {
             goto unsupported;
          }
       }
@@ -1993,4 +2018,32 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
          .exportFromImportedHandleTypes = handle_types,
          .compatibleHandleTypes = handle_types,
       };
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetPhysicalDeviceFragmentShadingRatesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pFragmentShadingRateCount,
+   VkPhysicalDeviceFragmentShadingRateKHR *pFragmentShadingRates)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkPhysicalDeviceFragmentShadingRateKHR, out,
+                          pFragmentShadingRates, pFragmentShadingRateCount);
+
+#define append_rate(w, h, s)                                                   \
+   vk_outarray_append_typed(VkPhysicalDeviceFragmentShadingRateKHR, &out, r) { \
+      r->sampleCounts = (s);                                                   \
+      r->fragmentSize = (VkExtent2D){ .width = (w), .height = (h) };           \
+   }
+
+   append_rate(4, 4, VK_SAMPLE_COUNT_1_BIT);
+   append_rate(4, 2, VK_SAMPLE_COUNT_1_BIT);
+   append_rate(2, 4, VK_SAMPLE_COUNT_1_BIT);
+   append_rate(2, 2, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+   append_rate(2, 1, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+   append_rate(1, 2, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+   append_rate(1, 1, ~0u);
+
+#undef append_rate
+
+   return vk_outarray_status(&out);
 }

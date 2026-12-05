@@ -24,6 +24,7 @@ struct panvk_cmd_compute_state {
    const struct panvk_shader *shader;
    struct panvk_compute_sysvals sysvals;
    uint64_t push_uniforms;
+   uint32_t unaligned_invocations_x;
    struct {
       struct panvk_shader_desc_state desc;
    } cs;

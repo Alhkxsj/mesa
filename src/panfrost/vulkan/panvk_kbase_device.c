@@ -210,6 +210,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
          extensions->KHR_present_wait = api13;
          extensions->KHR_present_wait2 = api14;
          extensions->EXT_hdr_metadata = api14;
+         extensions->EXT_present_timing = api14;
       }
 
       /* Vulkan 1.1+ promoted & core extensions */
@@ -383,12 +384,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->EXT_zero_initialize_device_memory = api14;
       extensions->EXT_memory_budget = api14;
       extensions->EXT_texture_compression_astc_hdr = api13;
+      extensions->EXT_texture_compression_astc_3d = api14;
       extensions->EXT_device_memory_report = api14;
       extensions->EXT_device_address_binding_report = api14;
       extensions->EXT_external_memory_acquire_unmodified = api14;
       extensions->EXT_queue_family_foreign = api14;
 
       extensions->KHR_cooperative_matrix = api14;
+      extensions->KHR_fragment_shading_rate = api14;
       extensions->KHR_compute_shader_derivatives = api14;
       extensions->KHR_workgroup_memory_explicit_layout = api14;
       extensions->KHR_shader_subgroup_uniform_control_flow = api14;
@@ -433,6 +436,12 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->KHR_external_fence_fd = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_semaphore = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_semaphore_fd = !rollback_1_0 || kbase_experiment("externalFence");
+#ifdef PANVK_HAS_RT
+      extensions->KHR_deferred_host_operations = api14;
+      extensions->KHR_acceleration_structure = api14;
+      extensions->KHR_ray_query = api14;
+      extensions->KHR_ray_tracing_position_fetch = api14;
+#endif
    }
 
    if (features) {
@@ -451,6 +460,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->storageInputOutput16 =
          !rollback_1_0 || kbase_experiment("storageInputOutput16");
       features->multiview = !rollback_1_0 || kbase_experiment("multiview");
+      features->multiviewGeometryShader = api14;
+      features->multiviewTessellationShader = api14;
       features->variablePointers =
          !rollback_1_0 || kbase_experiment("variablePointers");
       features->variablePointersStorageBuffer =
@@ -569,6 +580,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->robustImageAccess = api13;
       features->texelBufferAlignment = api13;
       features->textureCompressionASTC_HDR = api13;
+      features->textureCompressionASTC_3D = api14;
       /* Batch 3: 1.2/1.3 & ecosystem features */
       features->samplerMirrorClampToEdge = api12;
       features->samplerFilterMinmax = api12;
@@ -634,11 +646,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->extendedDynamicState3ColorBlendEnable = api14;
       features->extendedDynamicState3ColorBlendEquation = api14;
       features->extendedDynamicState3ColorWriteMask = api14;
+      features->extendedDynamicState3RasterizationStream = api14;
       features->extendedDynamicState3ConservativeRasterizationMode = api14;
       features->extendedDynamicState3DepthClipEnable = api14;
+      features->extendedDynamicState3DepthClipNegativeOneToOne = api14;
       features->extendedDynamicState3LineRasterizationMode = api14;
       features->graphicsPipelineLibrary = api14;
       features->robustBufferAccess2 = api14;
+      features->robustImageAccess2 = api14;
       features->nullDescriptor = api14 || kbase_experiment("nullDescriptor");
       features->mutableDescriptorType = api14;
       features->depthBiasControl = api14;
@@ -651,8 +666,10 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->customBorderColorWithoutFormat = api14;
       features->provokingVertexLast = api14;
       features->transformFeedback = api14;
+      features->geometryStreams = api14;
       features->transformFeedbackPreservesProvokingVertex = api14;
       features->primitiveTopologyListRestart = api14;
+      features->primitiveTopologyPatchListRestart = api14;
       features->image2DViewOf3D = api14;
       features->sampler2DViewOf3D = api14;
       features->imageSlicedViewOf3D = api14;
@@ -678,6 +695,9 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->reportAddressBinding = api14;
 
       features->cooperativeMatrix = api14;
+      features->cooperativeMatrixRobustBufferAccess = api14;
+      features->pipelineFragmentShadingRate = api14;
+      features->attachmentFragmentShadingRate = api14;
       features->computeDerivativeGroupQuads = api14;
       features->computeDerivativeGroupLinear = api14;
       features->workgroupMemoryExplicitLayout = api14;
@@ -698,6 +718,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderReplicatedComposites = api14;
       features->shaderUniformBufferUnsizedArray = api14;
       features->shaderSubgroupClock = api14;
+      features->shaderDeviceClock = api14;
       features->shaderFmaFloat16 = api14;
       features->shaderFmaFloat32 = api14;
       features->multisampledRenderToSingleSampled = api14;
@@ -713,6 +734,15 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->descriptorBuffer = api14;
       features->descriptorBufferPushDescriptors = api14;
       features->descriptorBufferImageLayoutIgnored = api14;
+#ifdef PANVK_HAS_RT
+      features->accelerationStructure = api14;
+      features->accelerationStructureCaptureReplay = false;
+      features->accelerationStructureIndirectBuild = false;
+      features->accelerationStructureHostCommands = false;
+      features->descriptorBindingAccelerationStructureUpdateAfterBind = api14;
+      features->rayQuery = api14;
+      features->rayTracingPositionFetch = api14;
+#endif
 
       if (wsi_enabled) {
          features->presentId = api13;
@@ -720,6 +750,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
          features->presentWait = api13;
          features->presentWait2 = api14;
          features->swapchainMaintenance1 = api14;
+         features->presentTiming = api14;
+         features->presentAtRelativeTime = api14;
       }
    }
 }
@@ -740,6 +772,7 @@ panvk_kbase_physical_device_setup(struct panvk_physical_device *device)
       props->timestamp_cycles_to_ns_factor =
          props->timestamp_frequency ? 1e9 / props->timestamp_frequency : 0;
       props->gpu_can_query_timestamp = props->timestamp_frequency != 0;
+      props->timestamp_device_coherent = props->timestamp_frequency != 0;
    }
 }
 

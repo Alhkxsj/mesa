@@ -481,6 +481,10 @@ struct pan_fb_desc_info {
 
    uint16_t layer;
 
+   /* VRS attachment plane (Valhall v11+) */
+   uint64_t vrs_image_plane;
+   uint8_t vrs_image_rate;
+
    const struct pan_tls_info *tls;
    const struct pan_tiler_context *tiler_ctx;
 };

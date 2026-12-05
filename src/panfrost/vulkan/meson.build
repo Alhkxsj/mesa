@@ -100,6 +100,19 @@ if prog_glslang.found()
   libpanvk_files += panvk_bc_spv_headers
 endif
 
+panvk_rt_inc_dirs = []
+if with_bvh and prog_glslang.found()
+  subdir('bvh')
+  panvk_flags += '-DPANVK_HAS_RT=1'
+  panvk_rt_inc_dirs += [include_directories('bvh', '../../vulkan/runtime/bvh')]
+  libpanvk_files += files(
+    'panvk_bvh_spv.c',
+    'panvk_nir_ray_tracing.c',
+    'panvk_nir_lower_ray_queries.c',
+  )
+  libpanvk_files += panvk_bvh_spv
+endif
+
 bifrost_archs = [6, 7]
 bifrost_inc_dir = ['bifrost']
 bifrost_files = [
@@ -149,6 +162,7 @@ common_per_arch_files = [
   panvk_tracepoints[0],
   panvk_drirc[1],
   'panvk_vX_blend.c',
+  'panvk_vX_acceleration_structure.c',
   'panvk_vX_buffer_view.c',
   'panvk_vX_cmd_desc_state.c',
   'panvk_vX_cmd_dispatch.c',
@@ -206,6 +220,7 @@ foreach arch : [6, 7, 10, 11, 12, 13, 14]
       inc_src,
       inc_panfrost,
       inc_panvk_per_arch,
+      panvk_rt_inc_dirs,
     ],
     dependencies : [
       idep_nir_headers,
@@ -243,6 +258,7 @@ libvulkan_panfrost = shared_library(
     inc_include,
     inc_src,
     inc_panfrost,
+    panvk_rt_inc_dirs,
   ],
   link_whole : [panvk_per_arch_libs],
   link_with : [

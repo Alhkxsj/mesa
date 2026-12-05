@@ -182,6 +182,10 @@ panvk_image_can_use_mod(struct panvk_image *image,
    if (forced_linear)
       return mod == DRM_FORMAT_MOD_LINEAR;
 
+   /* Valhall VRS attachment planes require 16x16 U-interleaved tiling. */
+   if (image->vk.usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
+      return mod == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+
    assert(image->vk.tiling == VK_IMAGE_TILING_OPTIMAL ||
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
@@ -194,9 +198,10 @@ panvk_image_can_use_mod(struct panvk_image *image,
       if (image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT)
          return false;
 
-      /* Can't do AFBC if store/host copy is requested. */
+      /* Can't do AFBC if store/host copy/VRS attachment is requested. */
       if ((image->vk.usage | image->vk.stencil_usage) &
-          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
          return false;
 
       /* Can't do AFBC on v7- if mutable format is requested. */

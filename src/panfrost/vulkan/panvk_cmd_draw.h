@@ -77,6 +77,13 @@ struct panvk_rendering_state {
       struct panvk_resolve_attachment resolve;
    } z_attachment, s_attachment;
 
+#if PAN_ARCH >= 11
+   struct {
+      struct panvk_image_view *iview;
+      VkExtent2D texel_size;
+   } vrs_attachment;
+#endif
+
    /* Used for separate Z/S images */
    struct {
       struct pan_image_view load, spill, store, resolve;
@@ -181,9 +188,10 @@ struct panvk_cmd_graphics_state {
 
    struct panvk_occlusion_query_state occlusion_query;
 #if PAN_ARCH >= 10
-   struct panvk_prims_generated_query_state prims_generated_query;
+   struct panvk_prims_generated_query_state
+      prims_generated_query[PANVK_MAX_XFB_STREAMS];
    struct {
-      uint64_t ptr;
+      uint64_t ptr[PANVK_MAX_XFB_STREAMS];
    } xfb_query;
    struct {
       struct {
@@ -380,11 +388,24 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
 }
 
 static inline bool
+panvk_rasterizer_discard(const struct panvk_cmd_graphics_state *state,
+                         const struct vk_dynamic_graphics_state *dyn_state)
+{
+   if (dyn_state->rs.rasterizer_discard_enable)
+      return true;
+#if PAN_ARCH >= 10
+   if (!state->gs.shader && dyn_state->rs.rasterization_stream != 0)
+      return true;
+#endif
+   return false;
+}
+
+static inline bool
 panvk_depth_bounds_active(const struct panvk_cmd_graphics_state *state,
                           const struct vk_dynamic_graphics_state *dyn_state)
 {
 #if PAN_ARCH >= 10
-   return !dyn_state->rs.rasterizer_discard_enable &&
+   return !panvk_rasterizer_discard(state, dyn_state) &&
           dyn_state->ds.depth.bounds_test.enable &&
           (state->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
 #else
@@ -400,9 +421,8 @@ fs_required(const struct panvk_cmd_graphics_state *state,
       panvk_shader_hw_variant(state->fs.shader);
    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
    const struct vk_color_blend_state *cb = &dyn_state->cb;
-   const struct vk_rasterization_state *rs = &dyn_state->rs;
 
-   if (rs->rasterizer_discard_enable)
+   if (panvk_rasterizer_discard(state, dyn_state))
       return false;
 
    if (panvk_depth_bounds_active(state, dyn_state))
@@ -470,8 +490,10 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
 
 #define fs_user_dirty(__cmdbuf)                                                \
    (gfx_state_dirty(cmdbuf, FS) ||                                             \
+    gfx_state_dirty(cmdbuf, GS) ||                                             \
     gfx_state_dirty(cmdbuf, RENDER_STATE) ||                                   \
     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
+    dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZATION_STREAM) ||                    \
     dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||                \
     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
@@ -568,6 +590,12 @@ struct panvk_draw_info {
    enum mesa_prim prim;
 
    uint32_t draw_id;
+
+#if PAN_ARCH >= 10
+   /* True when GS/tessellation multiview rasterization routes each per-view
+    * pass via VARYING_SLOT_LAYER (= view_idx) with PRIMITIVE_FLAGS.view_mask=0. */
+   bool use_layer_for_multiview;
+#endif
 
 #if PAN_ARCH < 9
    uint32_t layer_id;

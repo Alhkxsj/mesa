@@ -480,7 +480,7 @@ emit_astc_plane(const struct pan_image_view *iview, int plane_idx,
     */
    bool wide = !srgb && !iview->astc.narrow;
 
-   assert(desc->layout == UTIL_FORMAT_LAYOUT_ASTC && desc->block.depth == 1);
+   assert(desc->layout == UTIL_FORMAT_LAYOUT_ASTC);
    assert(props->modifier == DRM_FORMAT_MOD_LINEAR ||
           props->modifier == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K ||
           props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
