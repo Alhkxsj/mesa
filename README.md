@@ -68,7 +68,7 @@ Different branches target distinct libc runtimes and SoCs. Full decision tree & 
 
 ---
 
-## Verified Scorecard (`main` · `20261205-5`)
+## Verified Scorecard (`main` · `20261206-1`)
 
 Measured on **Immortalis-G925 MC12** (Dimensity 9400+, Debian 13 arm64 chroot, `-O3` + KRAID):
 
@@ -76,7 +76,7 @@ Measured on **Immortalis-G925 MC12** (Dimensity 9400+, Debian 13 arm64 chroot, `
 |---|---|---|
 | **API Surface** | Vulkan / OpenGL / GLES | **Vulkan 1.4 · 195 Device Extensions** · OpenGL 4.6 · GLES 3.2 |
 | **100% GPU Ray Tracing** | Khronos RT CTS (`PAN_USE_KRAID=all`) | **730 / 730 PASS** (`0 Fail`, 16s; AS + `ray_query` + `position_fetch` + Descriptor Buffer) |
-| **100% GPU Ray Tracing** | `rt_scene_probe` (1280×720, 2.22M rays/f, 2-bounce + shadow + AABB) | **212.87 FPS / 472.33 MRays/s** (KRAID) · **205.71 FPS** (Bifrost) · **0-bit diff** · **VVL 0 errors** |
+| **100% GPU Ray Tracing** | `rt_scene_probe` (1280×720, 2.22M rays/f, 2-bounce + shadow + AABB) | **220.24 FPS / 488.70 MRays/s** (KRAID) · **200.05 FPS** (Bifrost) · **0-bit diff** · **VVL 0 errors** |
 | **HW Native Features** | ASTC 3D · HW VRS · 4-Stream GS · Multiview GS/TES · BC1–BC7 | **0 Fail** across all Khronos CTS suites (`-O0` / `-O3` / `KRAID=all`) |
 | **Vulkan Graphics** | `vkmark` X11 `:1` (6-scene / full 11-scene, KRAID) | Median **22,643.5** (peak **22,829**) / Median **20,787.0** (peak **21,099**) |
 | **OpenGL / GLES (Zink)** | `glmark2` / `glmark2-es2` X11 `:1` (5-scene, zero env) | Median **13,864.0** (+40.4%, peak **13,942**) / Median **14,029.0** (peak **14,059**) |

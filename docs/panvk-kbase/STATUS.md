@@ -6,16 +6,32 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器 + **纯 GPU 光线追踪**） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器 + **纯 GPU 光线追踪** + DVFS 保活 + Bifrost BFS 加速） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `2c734df49a467fc22bc746f05190b5973b1df96ddfac8915fb7c8e84efa998f3`（38,688,184 bytes） |
-| 同期调试版（`-O0` + KRAID） | `c820e2c56c022d8e352a4eb0e43f8a4a79e299d56444151c574c15183ebbcb79`（181,684,640 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `a5462f88499d2e772619a9a59de984368e8a6d3c424e19fee7643284ee1ea6a9`（38,696,656 bytes） |
+| 同期调试版（`-O0` + KRAID） | `60fd738fe4cb4ab78ffe7f247cfaa3918640cb3e55d3d4b37a8675a524422ddc`（181,745,864 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → **`2c734df4…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → **`a5462f88…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261205-5` + Zink `88d41428…`）
+### 当前安装包（`20261206-1` + Zink `88d41428…`）
+
+本版相对上一版（`2c734df4…` / `20261205-5`）的核心增量（云端 arm64 KRAID CI Run **`47558577675`**，`5b0160f`）：
+
+1. **MTK DVFS 写失败告警与 `cntvct_el0` 无锁抗冲刷保活（`3bd8ca4` + `e2ffc16`）**：
+   - `panvk_kbase_dvfs.c` 写 GED `dcs_mode` / `custom_boost_gpu_freq` 或 `mtk-dvfsrc-devfreq/userspace/set_freq` 失败（非 `ENOENT`）时输出 `mesa_logw`；
+   - 在提交热路径新增 AArch64 `cntvct_el0` 无锁周期检查（默认 `500 ms`，`PANVK_KBASE_MTK_BOOST_REFRESH_MS` 可调），仅在 Android `urcc-service` 冲刷 sysfs 时自动写回，退出时正常还原。
+2. **Bifrost 编译器 `bi_find_loop_blocks()` O(V+E) 反向 BFS 修复（`5b0160f`）**：
+   - 替换 `bifrost_compile.c` 中无提前退出的 O(N³) `find_all_dominated_predecessors()` 全图循环传播，并在 `bi_ra.c` 中当 `spill_count == 0` 时跳过 `compute_spill_cost()`；
+   - 重度原生 ARM64 AAA Forward+ 游戏（Godot 4.7 TPS Demo）冷编译耗时由 **>240s（19 CPU-分钟）压至 66.5s**（`PAN_USE_KRAID=all` 仅 **~11s**）。
+3. **装机实机验收（`run-acceptance.sh --fast`，47s 全绿）**：
+   - `195` 项扩展 + 4 档回退（`1.4 → 1.0`）、`timestamp-queues` `64/64`（`failures=0/7`）、`cache-submit-bench` `mismatches=0`（`submit_us_p50=2.69 µs`）；
+   - `DVFS_DDR_PROBE PASS`（单进程 + 双进程 `flock` 防误恢复 + 退出恢复）；
+   - 1280×720 多反射 GPU 光追：**KRAID `220.24 FPS / 488.70 MRays/s`**（Bifrost `200.05 FPS`，276 万字节 **0 差异**，严格 VVL `0 errors`）；
+   - Khronos Fast CTS **411 / 411 PASS（`Fail=0`）**；`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 DRI3 窗采 488 帧 / 0 丢帧。
+
+### 上一版（`2c734df4…` / `20261205-5` + Zink `88d41428…`）已合入的核心增量
 
 本版相对上一版（`09e70191…` / `20261205-4`）的核心增量（**完成 Batch 3 全部 4 项纯 GPU 光线追踪扩展，`Device Extensions` 增至 `195`**，`5d79d9b`）：
 
