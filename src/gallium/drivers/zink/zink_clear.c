@@ -577,6 +577,8 @@ zink_clear_buffer(struct pipe_context *pctx,
       zink_resource_buffer_transfer_dst_barrier(ctx, res, offset, size);
       VkCommandBuffer cmdbuf = zink_get_cmdbuf(ctx, NULL, res);
       zink_batch_reference_resource_rw(ctx, res, true);
+      if (res->obj->host_visible)
+         ctx->bs->has_host_read_transfer = true;
       VKCTX(CmdFillBuffer)(cmdbuf, res->obj->buffer, offset, size, *(uint32_t*)clear_value);
       return;
    }
