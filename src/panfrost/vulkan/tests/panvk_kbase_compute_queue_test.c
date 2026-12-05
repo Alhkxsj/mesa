@@ -107,6 +107,10 @@ static bool expect_timeline_wait_entry;
 static bool saw_timeline_wait_before_call;
 static unsigned expect_chained_calls;
 static uint64_t expected_chain_streams[4];
+static bool track_chain_flush;
+static unsigned observed_chain_pre_flushes;
+static unsigned observed_chain_calls_total;
+static unsigned observed_chain_waves;
 static uint64_t decoded_wait_address;
 static uint64_t decoded_wait_threshold;
 /* Ring-reclaim observation: how much of its budget the execute path actually
@@ -424,10 +428,27 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
          break;
       }
    }
+   if (track_chain_flush) {
+      unsigned pre_flushes = 0;
+      for (unsigned i = 0; i < entry->size / sizeof(uint64_t); i++) {
+         uint8_t op = commands[i] >> 56;
+         if (op == MALI_CS_OPCODE_CALL)
+            break;
+         if (op == MALI_CS_OPCODE_FLUSH_CACHE2)
+            pre_flushes++;
+      }
+      observed_chain_pre_flushes += pre_flushes;
+      observed_chain_calls_total += calls;
+      observed_chain_waves++;
+   }
    if (expect_chained_calls) {
       assert(calls == expect_chained_calls && stream_size);
       for (unsigned c = 0; c < expect_chained_calls; c++)
          assert(call_streams[c] == expected_chain_streams[c]);
+      return false;
+   }
+   if (track_chain_flush) {
+      assert(calls >= 1 && stream_size);
       return false;
    }
    assert(calls == 1 && stream_size);
@@ -990,6 +1011,95 @@ main(void)
       submit.command_buffers = NULL;
       cs_builder_fini(&chain0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
       cs_builder_fini(&chain1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+   }
+
+   /* Mixed work_subqueues invariant: chaining a VT-only cmdbuf (no compute
+    * work) with a compute-work cmdbuf on PANVK_SUBQUEUE_COMPUTE MUST preserve
+    * the pre-submit FLUSH_CACHE2; conversely, chaining two VT-only cmdbufs on
+    * COMPUTE may skip it. */
+   {
+      struct panvk_cmd_buffer m0 = {0}, m1 = {0};
+      uint64_t mbuf0[16], mbuf1[16];
+      struct cs_buffer b0 = {.cpu = mbuf0, .gpu = 0x930000, .capacity = 16};
+      struct cs_buffer b1 = {.cpu = mbuf1, .gpu = 0x940000, .capacity = 16};
+      cs_builder_init(&m0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, &conf, b0);
+      cs_req_res(&m0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, CS_COMPUTE_RES);
+      cs_end(&m0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      m0.state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      cs_builder_init(&m1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, &conf, b1);
+      cs_req_res(&m1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, CS_COMPUTE_RES);
+      cs_end(&m1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      m1.state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+      struct vk_command_buffer *pair[2] = {&m0.vk, &m1.vk};
+      submit.command_buffer_count = 2;
+      submit.command_buffers = pair;
+      track_chain_flush = true;
+      observed_chain_pre_flushes = 0;
+      observed_chain_calls_total = 0;
+      observed_chain_waves = 0;
+      expect_chained_calls = 2;
+      expected_chain_streams[0] = 0x930000;
+      expected_chain_streams[1] = 0x940000;
+      assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+      assert(observed_chain_pre_flushes == 1);
+      assert(observed_chain_waves == 1 && observed_chain_calls_total == 2);
+
+      /* Now both cmdbufs have only VT work -> COMPUTE pre-flush can be skipped. */
+      m1.state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      observed_chain_pre_flushes = 0;
+      observed_chain_calls_total = 0;
+      observed_chain_waves = 0;
+      assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+      assert(observed_chain_pre_flushes == 0);
+      assert(observed_chain_waves == 1 && observed_chain_calls_total == 2);
+
+      expect_chained_calls = 0;
+      track_chain_flush = false;
+      submit.command_buffer_count = 0;
+      submit.command_buffers = NULL;
+      cs_builder_fini(&m0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      cs_builder_fini(&m1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+   }
+
+   /* Multi-wave splitting: 35 compute cmdbufs exceed KBASE_CHAIN_MAX_STREAMS
+    * (32) and must split cleanly across 2 CSF waves (32 + 3) without failing. */
+   {
+      enum { SPLIT_COUNT = 35 };
+      struct panvk_cmd_buffer cmds[SPLIT_COUNT];
+      uint64_t bufs[SPLIT_COUNT][16];
+      struct vk_command_buffer *ptrs[SPLIT_COUNT];
+      memset(cmds, 0, sizeof(cmds));
+      for (unsigned i = 0; i < SPLIT_COUNT; i++) {
+         struct cs_buffer cb = {
+            .cpu = bufs[i],
+            .gpu = 0x950000 + (uint64_t)i * 0x1000,
+            .capacity = 16,
+         };
+         cs_builder_init(&cmds[i].state.cs[PANVK_SUBQUEUE_COMPUTE].builder, &conf, cb);
+         cs_req_res(&cmds[i].state.cs[PANVK_SUBQUEUE_COMPUTE].builder, CS_COMPUTE_RES);
+         cs_end(&cmds[i].state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+         cmds[i].state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+         ptrs[i] = &cmds[i].vk;
+      }
+      submit.command_buffer_count = SPLIT_COUNT;
+      submit.command_buffers = ptrs;
+      unsigned transports_before_split = transport_calls;
+      uint64_t target_before_split = queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE];
+      track_chain_flush = true;
+      observed_chain_pre_flushes = 0;
+      observed_chain_calls_total = 0;
+      observed_chain_waves = 0;
+      assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+      track_chain_flush = false;
+      assert(observed_chain_waves == 2);
+      assert(observed_chain_calls_total == SPLIT_COUNT);
+      assert(observed_chain_pre_flushes == 2);
+      assert(transport_calls == transports_before_split + 2);
+      assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == target_before_split + 2);
+      submit.command_buffer_count = 0;
+      submit.command_buffers = NULL;
+      for (unsigned i = 0; i < SPLIT_COUNT; i++)
+         cs_builder_fini(&cmds[i].state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
    }
 
    vk_sync_finish(NULL, expected_signal);

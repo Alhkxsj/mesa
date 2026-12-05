@@ -1249,37 +1249,22 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       queue->kbase.tiler_draw_count = 0;
    }
    /* Chain multiple command buffers per subqueue into a single CSF wave
-    * (ring entry) up to KBASE_CHAIN_MAX_STREAMS calls per wave.  Each chained
-    * call takes at most 5 u64 words (MOVE32/MOVE32/MOVE32/CALL/WAIT), so 32
-    * calls fit comfortably inside the 512-word ring entry alongside waits and
-    * timeline signals. */
-   enum { KBASE_CHAIN_MAX_STREAMS = 32 };
+    * (ring entry) sized safely for the 512-word ring entry capacity:
+    * worst-case fixed prologue/epilogue <= 32 words, each GPU wait <= 7 words,
+    * each chained CALL+WAIT <= 5 words.  Compute the wave capacity after
+    * reserving timeline waits so large wait + cmdbuf submits cleanly split
+    * across multiple waves instead of overflowing a single 512-word entry. */
+   enum {
+      KBASE_CHAIN_MAX_STREAMS = 32,
+      KBASE_RING_ENTRY_WORDS = 512,
+      KBASE_RING_FIXED_WORDS = 48,
+      KBASE_RING_WORDS_PER_WAIT = 8,
+      KBASE_RING_WORDS_PER_CALL = 5,
+   };
    const uint32_t cmdbuf_count = submit->command_buffer_count;
-   const uint32_t wave_count =
-      cmdbuf_count ? (cmdbuf_count + KBASE_CHAIN_MAX_STREAMS - 1) / KBASE_CHAIN_MAX_STREAMS : 0;
    struct kbase_compute_entry entries_stack[PANVK_SUBQUEUE_COUNT];
    struct kbase_compute_entry *entries = NULL;
    bool entries_heap = false;
-   if (wave_count == 1) {
-      entries = entries_stack;
-      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
-         entries[j].size = 0;
-         entries[j].stream_cpu = NULL;
-         entries[j].gpu_timeline_wait = false;
-      }
-   } else if (wave_count > 1) {
-      entries = calloc((size_t)wave_count * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
-      if (!entries) {
-         if (replacement && kbase_kmod_heap_destroy(replacement)) {
-            queue->kbase.retired_heap = replacement;
-            dev->kbase.quarantined = true;
-         }
-         if (cpu_waits_heap)
-            free(cpu_waits);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-      entries_heap = true;
-   }
    struct kbase_compute_entry rearm[2];
    uint64_t planned[PANVK_SUBQUEUE_COUNT];
    memcpy(planned, queue->kbase.targets, sizeof(planned));
@@ -1302,6 +1287,37 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          goto out;
       gpu_wait_count++;
    }
+   const uint32_t first_wave_wait_words = gpu_wait_count * KBASE_RING_WORDS_PER_WAIT;
+   const uint32_t first_wave_avail =
+      KBASE_RING_ENTRY_WORDS > (KBASE_RING_FIXED_WORDS + first_wave_wait_words)
+         ? (KBASE_RING_ENTRY_WORDS - KBASE_RING_FIXED_WORDS - first_wave_wait_words)
+         : KBASE_RING_WORDS_PER_CALL;
+   const uint32_t first_wave_max_streams =
+      CLAMP(first_wave_avail / KBASE_RING_WORDS_PER_CALL, 1u, (uint32_t)KBASE_CHAIN_MAX_STREAMS);
+   uint32_t wave_count = 0;
+   if (cmdbuf_count) {
+      if (cmdbuf_count <= first_wave_max_streams) {
+         wave_count = 1;
+      } else {
+         uint32_t rem = cmdbuf_count - first_wave_max_streams;
+         wave_count = 1 + (rem + KBASE_CHAIN_MAX_STREAMS - 1) / KBASE_CHAIN_MAX_STREAMS;
+      }
+   }
+   if (wave_count == 1) {
+      entries = entries_stack;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         entries[j].size = 0;
+         entries[j].stream_cpu = NULL;
+         entries[j].gpu_timeline_wait = false;
+      }
+   } else if (wave_count > 1) {
+      entries = calloc((size_t)wave_count * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
+      if (!entries) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto out;
+      }
+      entries_heap = true;
+   }
    if (renew_heap) {
       for (unsigned j = 0; j < 2; j++) {
          if (planned[j] == UINT64_MAX) {
@@ -1322,9 +1338,12 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    bool last_compute_skip_pre_flush = false;
    struct panvk_kbase_csf_stream_call last_compute_streams[KBASE_CHAIN_MAX_STREAMS];
    uint32_t last_compute_stream_count = 0;
+   uint32_t cursor = 0;
    for (uint32_t w = 0; w < wave_count; w++) {
-      const uint32_t start = w * KBASE_CHAIN_MAX_STREAMS;
-      const uint32_t end = MIN2(start + KBASE_CHAIN_MAX_STREAMS, cmdbuf_count);
+      const uint32_t wave_limit = (w == 0) ? first_wave_max_streams : (uint32_t)KBASE_CHAIN_MAX_STREAMS;
+      const uint32_t start = cursor;
+      const uint32_t end = MIN2(start + wave_limit, cmdbuf_count);
+      cursor = end;
       uint32_t wave_flush_id = panvk_get_flush_id(dev);
       const struct panvk_kbase_timeline_wait *wave_waits = w == 0 ? timeline_waits : NULL;
       const uint32_t wave_wait_count = w == 0 ? gpu_wait_count : 0;

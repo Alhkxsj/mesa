@@ -710,10 +710,8 @@ submit_queue(void *data, void *gdata, int thread_index)
    if (si[ZINK_SUBMIT_CMDBUF].waitSemaphoreCount)
       si[ZINK_SUBMIT_CMDBUF].pNext = &sem_submit;
    {
-      static int always_host_read_barrier = -1;
-      if (unlikely(always_host_read_barrier < 0))
-         always_host_read_barrier = getenv("ZINK_ALWAYS_HOST_READ_BARRIER") != NULL &&
-                                    strcmp(getenv("ZINK_ALWAYS_HOST_READ_BARRIER"), "0") != 0;
+      const bool always_host_read_barrier =
+         debug_get_bool_option("ZINK_ALWAYS_HOST_READ_BARRIER", false);
       if (bs->has_host_read_transfer || always_host_read_barrier) {
          VkCommandBuffer sync_cmdbuf = bs->has_work ? bs->cmdbuf :
                                                       bs->has_reordered_work ? bs->reordered_cmdbuf :
