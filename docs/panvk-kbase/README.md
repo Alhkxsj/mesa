@@ -2,6 +2,11 @@
 
 # PanVK `mali_kbase` CSF Backend
 
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.4%20(195%20ext)-AC162C)](#executive-capability-summary-main)
+[![Target GPUs](https://img.shields.io/badge/GPU-Immortalis--G925%20MC12%20%7C%20Immortalis--G720%20MC12-0091BD)](#maintainers--verified-hardware)
+[![Compilers](https://img.shields.io/badge/Compilers-Bifrost%20%2B%20KRAID%20(Rust)-CE422B)](#executive-capability-summary-main)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F.svg)](LICENSING.md)
+
 Production-tested Mesa `26.3.0-devel` fork providing a standalone **PanVK Vulkan 1.4** (and OpenGL 4.6 / GLES 3.2 via Zink) driver over Arm's vendor **`mali_kbase` CSF** kernel interface (`/dev/mali0`), without requiring kernel DRM/`panthor`.
 
 > **Non-Conformance & Independence Notice**: This fork is **not** upstream Mesa and is **not** affiliated with Arm, MediaTek, or Khronos. It reports `conformanceVersion = 0.0.0.0` and does not claim Khronos Vulkan Conformance certification.
@@ -21,15 +26,24 @@ Production-tested Mesa `26.3.0-devel` fork providing a standalone **PanVK Vulkan
 
 ---
 
+## Maintainers & Verified Hardware
+
+| Maintainer | Primary Branch(es) | Verified GPU | SoC / Device | Kernel Interface |
+|---|---|---|---|---|
+| **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`, `termux` | **Immortalis-G925 MC12** (`Mali-G925-Immortalis MC12`) | Dimensity 9400+ (`MT6991`, OnePlus Ace 5 Supreme / `PLC110`) | `mali_kbase` r49p1 CSF (UAPI `1.30`) |
+| **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(merged into `main`)* | **Immortalis-G720 MC12** (`Mali-G720-Immortalis MC12`) | Dimensity 9300+ (`MT6989`) | `mali_kbase` r44 CSF (UAPI `1.21` / `>= 1.18`) |
+
+---
+
 ## Branch & Platform Matrix
 
 Different branches serve different libc/SoC targets. See **[BRANCHES.md](BRANCHES.md)** for full divergence details and selection rules:
 
 | Branch / Tag | Target Userspace | Target SoC / GPU | Role |
 |---|---|---|---|
-| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | Mali-G925 (Dimensity 9400/9400+, r49p1) + Mali-G720 (Dimensity 9300+, r44) | Primary branch: all 195 extensions, KRAID, Batch 1–3 (incl. GPU RT), MTK DVFS |
-| **`dimensity-9300`** | Linux arm64 **glibc** | Mali-G720 (Dimensity 9300+, kbase r44) | Staging branch for Dimensity 9300+ tuning (core patches merged into `main`) |
-| **`termux`** (`termux-26.3.0-devel`) | Android **Termux native (Bionic libc)** | Mali-G925 / Valhall CSF | Bionic compatibility & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
+| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | **Immortalis-G925 MC12** (Dimensity 9400+, r49p1) + **Immortalis-G720 MC12** (Dimensity 9300+, r44) | Primary branch: all 195 extensions, KRAID, Batch 1–3 (incl. GPU RT), MTK DVFS |
+| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12** (Dimensity 9300+, kbase r44) | Staging branch for Dimensity 9300+ tuning (core patches merged into `main`) |
+| **`termux`** (`termux-26.3.0-devel`) | Android **Termux native (Bionic libc)** | **Immortalis-G925 MC12** / Valhall CSF | Bionic compatibility & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
 
 ---
 
