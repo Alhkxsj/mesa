@@ -1359,7 +1359,8 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   compute_spill_cost(ctx);
+   if (spill_count > 0)
+      compute_spill_cost(ctx);
 
    assert(success);
    assert(l != NULL);
