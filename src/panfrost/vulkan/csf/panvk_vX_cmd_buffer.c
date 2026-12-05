@@ -739,9 +739,30 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_cs_deps deps)
 {
    /* Any barrier can make prior GPU/CPU writes to UBO backing memory visible
-    * to subsequent draws, so refresh CSF FAU-pushed UBOs before the next draw. */
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+    * to subsequent draws, so refresh CSF FAU-pushed UBOs before the next draw
+    * only when the bound shader actually uses FAU push-UBOs (or on secondaries
+    * whose bound shaders may be inherited). */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   } else {
+      const struct panvk_shader_variant *vs = NULL;
+      if (cmdbuf->state.gfx.gs.shader)
+         vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
+      else if (cmdbuf->state.gfx.tes.shader)
+         vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
+      else if (cmdbuf->state.gfx.vs.shader)
+         vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      if (vs && vs->fau.push_ubo_count > 0)
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+      const struct panvk_shader *fs_sh = cmdbuf->state.gfx.fs.shader;
+      if (fs_sh) {
+         const struct panvk_shader_variant *fs = panvk_shader_hw_variant(fs_sh);
+         if (fs && fs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      }
+   }
 
    /* Execute CRC invalidation after all source work and before releasing any
     * destination subqueue. One subqueue performs the state writes.

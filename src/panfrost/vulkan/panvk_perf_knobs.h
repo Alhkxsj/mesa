@@ -35,6 +35,8 @@ enum panvk_perf_knob {
    PANVK_PERF_CSF_FAU_PUSH_UBO = 1 << 8,
    /* Batch multi-cmdbuf kbase CSF submits and move L2+LSC clean to submit end. */
    PANVK_PERF_KBASE_SUBMIT_BATCH = 1 << 9,
+   /* Enable 5th-Gen Valhall (arch >= 12) Deferred Vertex Shading (DVS). */
+   PANVK_PERF_KBASE_DVS = 1 << 10,
 };
 
 extern uint32_t panvk_perf_knobs;

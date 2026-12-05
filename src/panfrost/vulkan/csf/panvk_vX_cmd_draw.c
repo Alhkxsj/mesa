@@ -117,13 +117,17 @@ render_needs_zs_crc_ext(struct panvk_cmd_buffer *cmdbuf)
       .fb = &render->fb.layout,
       .store = &render->fb.store,
    };
+   if (GENX(pan_fb_needs_zs_crc_ext)(&info))
+      return true;
+   if (cmdbuf_skips_gpu_heap_ops(cmdbuf))
+      return false;
+
    struct pan_fb_desc_info info_spill = {
       .fb = &render->fb.layout,
       .store = &render->fb.spill.store,
    };
 
-   return GENX(pan_fb_needs_zs_crc_ext)(&info) ||
-          GENX(pan_fb_needs_zs_crc_ext)(&info_spill);
+   return GENX(pan_fb_needs_zs_crc_ext)(&info_spill);
 }
 
 static bool
@@ -2151,79 +2155,86 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
    invalidate_unselected_crc_rts(b, &fbd_info);
 
-   for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
-      struct pan_ptr ir_fbds =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
+   static_assert(ARRAY_SIZE(cmdbuf->state.gfx.render.ir.fbds) == PANVK_IR_PASS_COUNT,
+                 "ir.fbds array size must match PANVK_IR_PASS_COUNT");
+   if (cmdbuf_skips_gpu_heap_ops(cmdbuf)) {
+      /* Tiler OOM incremental rendering is inactive on kbase; skip allocating
+       * 3x dead FBD arrays and compiling unused spill preload frame shaders. */
+      memset(cmdbuf->state.gfx.render.ir.fbds, 0,
+             sizeof(cmdbuf->state.gfx.render.ir.fbds));
+   } else {
+      for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+         struct pan_ptr ir_fbds =
+            panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
 
-      if (!ir_fbds.gpu)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         if (!ir_fbds.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-      uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
-      const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
-                                               ? &render->fb.store
-                                               : &render->fb.spill.store;
+         uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
+         const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
+                                                  ? &render->fb.store
+                                                  : &render->fb.spill.store;
 #if PAN_ARCH == 10
-      /* IR processes only part of the original render and cannot maintain
-       * the full-frame CRC table, so disable CRC and ETE in copied FBDs.
-       */
-      struct pan_fb_store ir_store_without_crc = *ir_store;
+         /* IR processes only part of the original render and cannot maintain
+          * the full-frame CRC table, so disable CRC and ETE in copied FBDs.
+          */
+         struct pan_fb_store ir_store_without_crc = *ir_store;
 
-      for (uint32_t rt = 0; rt < fbd_info.fb->rt_count; rt++)
-         ir_store_without_crc.rts[rt].crc_header_addr = 0;
+         for (uint32_t rt = 0; rt < fbd_info.fb->rt_count; rt++)
+            ir_store_without_crc.rts[rt].crc_header_addr = 0;
 
-      ir_store = &ir_store_without_crc;
+         ir_store = &ir_store_without_crc;
 #endif
-      for (uint32_t i = 0; i < enabled_layer_count; i++) {
-         uint32_t layer_idx = multiview ? u_bit_scan(&ir_view_mask_temp) : i;
+         for (uint32_t i = 0; i < enabled_layer_count; i++) {
+            uint32_t layer_idx = multiview ? u_bit_scan(&ir_view_mask_temp) : i;
 
-         fbd_info.layer = layer_idx;
+            fbd_info.layer = layer_idx;
 #if PAN_ARCH >= 11 && PAN_ARCH <= 13
-         if (vrs_planes.gpu) {
-            fbd_info.vrs_image_plane =
-               vrs_planes.gpu + (vrs_layered ? i * pan_size(GENERIC_PLANE) : 0);
-         }
+            if (vrs_planes.gpu) {
+               fbd_info.vrs_image_plane =
+                  vrs_planes.gpu + (vrs_layered ? i * pan_size(GENERIC_PLANE) : 0);
+            }
 #endif
-         tiler_ctx = get_tiler_context(cmdbuf, layer_idx);
-         fbd_info.load = ir_pass == PANVK_IR_FIRST_PASS
-                            ? &render->fb.load
-                            : &render->fb.spill.load;
-         fbd_info.store = ir_store;
+            tiler_ctx = get_tiler_context(cmdbuf, layer_idx);
+            fbd_info.load = ir_pass == PANVK_IR_FIRST_PASS
+                               ? &render->fb.load
+                               : &render->fb.spill.load;
+            fbd_info.store = ir_store;
 
-         VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
-            cmdbuf, fbd_info.fb, fbd_info.load,
-            ir_pass == PANVK_IR_LAST_PASS ? &render->fb.resolve : NULL,
-            &fbd_info.frame_shaders);
-         if (result != VK_SUCCESS)
-            return result;
+            VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+               cmdbuf, fbd_info.fb, fbd_info.load,
+               ir_pass == PANVK_IR_LAST_PASS ? &render->fb.resolve : NULL,
+               &fbd_info.frame_shaders);
+            if (result != VK_SUCCESS)
+               return result;
 
-         const struct pan_ptr fbd = pan_ptr_offset(ir_fbds, fbd_sz * i);
-         const struct pan_fb_descs fb_descs = {
+            const struct pan_ptr fbd = pan_ptr_offset(ir_fbds, fbd_sz * i);
+            const struct pan_fb_descs fb_descs = {
 #if PAN_ARCH <= 13
-            .fbd = fbd.cpu,
+               .fbd = fbd.cpu,
 #endif
-            .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
-            .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
-                                  : fbd.cpu + fb_sz,
-         };
-         ASSERTED uint32_t new_fbd_flags =
-            GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+               .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
+               .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
+                                     : fbd.cpu + fb_sz,
+            };
+            ASSERTED uint32_t new_fbd_flags =
+               GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
 #if PAN_ARCH >= 14
-         init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
+            init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
 #endif
 
-         /* Make sure all FBDs have the same flags. */
-         assert(new_fbd_flags == fbd_flags);
+            /* Make sure all FBDs have the same flags. */
+            assert(new_fbd_flags == fbd_flags);
+         }
+
+         cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
       }
 
-      static_assert(ARRAY_SIZE(cmdbuf->state.gfx.render.ir.fbds) == PANVK_IR_PASS_COUNT,
-                    "ir.fbds array size must match PANVK_IR_PASS_COUNT");
-      cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
+      /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
+       * Set it back to the regular nodes here for CRC patching later. */
+      fbd_info.load = &render->fb.load;
+      fbd_info.store = &render->fb.store;
    }
-
-   /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
-    * Set it back to the regular nodes here for CRC patching later. */
-   fbd_info.load = &render->fb.load;
-   fbd_info.store = &render->fb.store;
 
    /* Wait for IR info push to complete */
    cs_wait_slot(b, SB_ID(LS));
@@ -3542,8 +3553,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
       set_tiler_idvs_flags(b, cmdbuf, draw);
 
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE),
-                   vs->info.varyings.formats.generic_size_B);
+      if (gfx_state_dirty(cmdbuf, VS) ||
+          gfx_state_dirty(cmdbuf, TES) ||
+          gfx_state_dirty(cmdbuf, GS)) {
+         cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE),
+                      vs->info.varyings.formats.generic_size_B);
+      }
 
       struct pan_earlyzs_state earlyzs = {0};
 
@@ -5808,6 +5823,25 @@ launch_non_solid_poly_draw(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH >= 12
+static enum mali_idvs_shading_mode
+get_idvs_shading_mode(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_shader_variant *vs)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
+   if (panvk_device_kbase_dvs_enabled(dev) &&
+       vs && fs &&
+       vs->info.vs.idvs &&
+       vs->info.vs.secondary_enable &&
+       !vs->info.writes_global &&
+       !panvk_rasterizer_discard(&cmdbuf->state.gfx,
+                                 &cmdbuf->vk.dynamic_graphics_state))
+      return MALI_IDVS_SHADING_MODE_DEFERRED;
+   return MALI_IDVS_SHADING_MODE_EARLY;
+}
+#endif
+
 static void
 launch_draw(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_draw_info *draw)
@@ -5881,7 +5915,7 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 12
             cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                                flags_override.opaque[0], true, draw_id_reg,
-                               MALI_IDVS_SHADING_MODE_EARLY);
+                               get_idvs_shading_mode(cmdbuf, get_rast_vs(cmdbuf)));
 #else
             cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                               flags_override.opaque[0], true,
@@ -5907,7 +5941,7 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 12
          cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                             flags_override.opaque[0], true, draw_id_reg,
-                            MALI_IDVS_SHADING_MODE_EARLY);
+                            get_idvs_shading_mode(cmdbuf, get_rast_vs(cmdbuf)));
 #else
          cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                            flags_override.opaque[0], true,
@@ -6126,7 +6160,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 12
             cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                                flags_override.opaque[0], true, draw_id,
-                               MALI_IDVS_SHADING_MODE_EARLY);
+                               get_idvs_shading_mode(cmdbuf, vs));
 #else
             cs_trace_run_idvs(
                b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],
@@ -6152,7 +6186,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 12
          cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                             flags_override.opaque[0], true, draw_id,
-                            MALI_IDVS_SHADING_MODE_EARLY);
+                            get_idvs_shading_mode(cmdbuf, vs));
 #else
          cs_trace_run_idvs(
             b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],

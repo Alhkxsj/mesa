@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pan_model.h"
 #include "panvk_perf_knobs.h"
 
 #include "c11/threads.h"
@@ -614,6 +615,21 @@ kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
    if (dev->vk.enabled_features.vertexPipelineStoresAndAtomics)
       initial_chunks = MAX2(initial_chunks, KBASE_VERTEX_STORES_INITIAL_CHUNKS);
 
+   /* On Dimensity flagship Mali-G720/G925 (MT6989/MT6991), try binding the
+    * tiler heap to MTK SLC memory group 6 so polygon lists stay in SLC between
+    * VT tiling and fragment binning; fall back seamlessly to group 0 if the
+    * kernel MGM rejects it. */
+   const uint32_t prod_id =
+      phys_dev->kmod.dev ? (phys_dev->kmod.dev->props.gpu_id >> 16) : 0;
+   if (prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) {
+      struct kbase_kmod_heap *slc_heap = kbase_kmod_heap_create(
+         dev->kmod.dev, dev->kmod.vm, phys_dev->csf.tiler.chunk_size,
+         initial_chunks, phys_dev->csf.tiler.max_chunks, UINT16_MAX, 6,
+         panvk_kbase_heap_buf_desc_enabled());
+      if (slc_heap)
+         return slc_heap;
+   }
+
    return kbase_kmod_heap_create(dev->kmod.dev, dev->kmod.vm,
                                  phys_dev->csf.tiler.chunk_size,
                                  initial_chunks,
@@ -714,6 +730,8 @@ kbase_alloc_dvs_buf(struct panvk_gpu_queue *queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
+   if (!phys_dev->kmod.dev)
+      return 0;
    const uint32_t cores =
       MAX2(util_last_bit64(phys_dev->kmod.dev->props.shader_present), 1);
    const uint64_t size =
@@ -756,16 +774,39 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
       single_csg && panvk_device_kbase_heap_ops(dev);
    struct kbase_csf_group *single_group = NULL;
    if (single_csg) {
-      /* DVS is a separate opt-in experiment: it changes vertex scheduling,
-       * not heap behaviour.  0 keeps early vertex shading. */
-      const uint64_t dvs_buf = kbase_experiment_enabled("dvs")
-                                  ? kbase_alloc_dvs_buf(queue)
-                                  : 0;
+      /* 5th-Gen Valhall (arch >= 12) Deferred Vertex Shading (DVS): enabled by
+       * default via PANVK_KBASE_DVS (opt-out with PANVK_KBASE_DVS=0 or
+       * PANVK_KBASE_EXPERIMENT=noDvs). */
+      const bool want_dvs =
+         (PANVK_PERF(KBASE_DVS) || kbase_experiment_enabled("dvs")) &&
+         !kbase_experiment_enabled("noDvs");
+      const uint64_t dvs_buf = want_dvs ? kbase_alloc_dvs_buf(queue) : 0;
       single_group = kbase_csf_group_create(dev->kbase.ctx,
                                             PANVK_SUBQUEUE_COUNT, priority,
                                             oom_handler, dvs_buf);
+      if (!single_group && dvs_buf && errno == ENOTSUP) {
+         /* Graceful fallback if an older kbase UAPI (< 1.18) lacks dvs_buf. */
+         if (queue->kbase.dvs_bo) {
+            panvk_priv_bo_unref(queue->kbase.dvs_bo);
+            queue->kbase.dvs_bo = NULL;
+         }
+         single_group = kbase_csf_group_create(dev->kbase.ctx,
+                                               PANVK_SUBQUEUE_COUNT, priority,
+                                               oom_handler, 0);
+         dev->kbase.dvs_enabled = false;
+         dev->kbase.dvs_disabled = true;
+      } else if (single_group && dvs_buf) {
+         if (!dev->kbase.dvs_disabled)
+            dev->kbase.dvs_enabled = true;
+      } else {
+         dev->kbase.dvs_enabled = false;
+         dev->kbase.dvs_disabled = true;
+      }
       if (!single_group)
          return VK_ERROR_INITIALIZATION_FAILED;
+   } else {
+      dev->kbase.dvs_enabled = false;
+      dev->kbase.dvs_disabled = true;
    }
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       queue->kbase.queues[i] =

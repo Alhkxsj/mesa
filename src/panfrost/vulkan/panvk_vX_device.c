@@ -85,7 +85,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
    struct panvk_pool_properties rw_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 16 * 1024,
+      .slab_size = 128 * 1024,
       .label = "Device RW cached memory pool",
       .owns_bos = false,
       .needs_locking = true,
@@ -97,7 +97,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
    struct panvk_pool_properties rw_nc_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_GPU_UNCACHED),
-      .slab_size = 16 * 1024,
+      .slab_size = 128 * 1024,
       .label = "Device RW uncached memory pool",
       .owns_bos = false,
       .needs_locking = true,
@@ -109,7 +109,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
    struct panvk_pool_properties exec_pool_props = {
       .create_flags = panvk_device_adjust_bo_flags(
          dev, PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 16 * 1024,
+      .slab_size = 256 * 1024,
       .label = "Device executable memory pool (shaders)",
       .owns_bos = false,
       .needs_locking = true,
