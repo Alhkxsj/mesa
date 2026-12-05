@@ -6,16 +6,28 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 7 档自适应 DVFS + CRC/TE 扩容） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + `panvk-kbase-powerd` 功耗仲裁器 + CRC/TE 扩容） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `ec73ab465f655ffb875a9d7ef58da1b3c0a29fe17bbd389f9f30b55ce10457f4`（38,689,288 bytes） |
-| 同期调试版（`-O0` + KRAID） | `ecf3f43ccc73751c29539aa2e72a05624610ea8c8cad6ded0c2ce28733f88443`（181,697,792 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `11bc88b30e213c028cde2c6a0f3fae3ffb576e69862419bf3e276149ac60220d`（38,689,536 bytes） |
+| 同期调试版（`-O0` + KRAID） | `b479be6fa696b1d1f98f7d9c487a5f7e9ae057ac8002a02ea3a61020fdd3a3f1`（181,693,648 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → **`ec73ab46…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → **`11bc88b3…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-2` + Zink `88d41428…`）
+### 当前安装包（`20261206-3` + Zink `88d41428…`）
+
+本版相对上一版（`ec73ab46…` / `20261206-2`）的核心增量（云端 arm64 KRAID CI Run **`47575853788`**，`4517e46`）：
+
+1. **单点功耗仲裁器 `panvk-kbase-powerd` 取代多进程直写 sysfs（`4517e46`）**：
+   - 彻底移除 Vulkan 进程内直写 GED/DVFSRC sysfs 与双 `flock` 逻辑；改为按需拉起单一用户态仲裁器 `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd`（`2364aa17…`，79 KB，仅依赖 `libc.so.6`），通过抽象命名空间 `SOCK_SEQPACKET`（`@panvk-kbase-powerd`）将投票生命周期绑定至内核连接。
+   - 任意客户端遭遇 `SIGKILL` / OOM / 崩溃时内核即时断连、仲裁器毫秒级撤票并精确回落至剩余活跃客户端档位或基线；仲裁器自身带管道守护子进程 `panvk-powerd-g`，即便仲裁器被 `SIGKILL` 也会立刻还原基线；缺失仲裁器时失败安全退回平台默认 DVFS。
+2. **装机实机验收（`run-acceptance.sh --fast`，49s 全绿）**：
+   - 195 扩展 + 4 档回退 + 双队列时间戳 `64/64` + `cache-submit-bench` `mismatches=0`；
+   - 增强版 `dvfs_ddr_probe.sh` 全项 **`PASS`**：包含单进程升降频、多进程防踩低、**客户端 `SIGKILL` 即时恢复**（`OPP 0 → OPP 51 / DDR 0`）与**仲裁器 `SIGKILL` 守护兜底**；
+   - 1280×720 光追 Bifrost vs KRAID **0 差异**、严格 VVL `0 errors`；Fast CTS **411 / 411**；`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 DRI3 窗采 491 帧 / 0 丢帧。
+
+### 上一版（`ec73ab46…` / `20261206-2`）
 
 本版相对上一版（`a5462f88…` / `20261206-1`）的核心增量（云端 arm64 KRAID CI Run **`47564667242`**，`d06b562`）：
 
