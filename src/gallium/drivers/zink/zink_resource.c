@@ -3173,8 +3173,8 @@ zink_transfer_flush_region(struct pipe_context *pctx,
                   util_format_get_stride(m->base.b.format, box->x);
          assert(src_offset + size <= res->obj->size);
       }
-      if (!m->obj->coherent && (!m->base.b.clientptr_heap || trans->clientptr)) {
-         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->size);
+      if (!m->obj->coherent && (!m->base.b.clientptr_heap || trans->clientptr) && size > 0) {
+         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset + src_offset, size);
          if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
          }
@@ -3513,9 +3513,44 @@ zink_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *buffer,
                     unsigned usage, unsigned offset, unsigned size, const void *data)
 {
    struct pipe_transfer *transfer = NULL;
+   struct zink_context *zctx = zink_context(ctx);
+   struct zink_screen *screen = zink_screen(ctx->screen);
    struct zink_resource *res = zink_resource(buffer);
    struct pipe_box box;
    uint8_t *map = NULL;
+
+   /* Fast path for small aligned subdata updates when not in a renderpass and the
+    * buffer is currently busy on the GPU (or non-host-visible): inline via
+    * vkCmdUpdateBuffer to avoid staging allocation/copy overhead. */
+   static int update_buffer_mode = -1;
+   if (unlikely(update_buffer_mode < 0)) {
+      const char *env = getenv("ZINK_CMD_UPDATE_BUFFER");
+      update_buffer_mode = env ? atoi(env) : 1;
+   }
+   if (update_buffer_mode > 0 && !zctx->in_rp && !res->base.is_user_ptr &&
+       !(res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE) &&
+       !res->base.b.clientptr_heap &&
+       !(usage & (PIPE_MAP_DIRECTLY | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_THREAD_SAFE | TC_TRANSFER_MAP_THREADED_UNSYNC)) &&
+       size > 0 && size <= 65536 && (offset & 3) == 0 && (size & 3) == 0 &&
+       (update_buffer_mode > 1 || !res->obj->host_visible ||
+        !zink_resource_usage_check_completion_fast(screen, res, ZINK_RESOURCE_ACCESS_RW))) {
+      bool unordered = zink_resource_buffer_transfer_dst_barrier(zctx, res, offset, size);
+      bool can_unorder = unordered && zink_can_reorder(zctx);
+      VkCommandBuffer cmdbuf = can_unorder ? zctx->bs->reordered_cmdbuf : zink_get_cmdbuf(zctx, NULL, res);
+      zctx->bs->has_reordered_work |= can_unorder;
+      if (cmdbuf == zctx->bs->cmdbuf)
+         zctx->bs->has_work = true;
+      if (res->obj->host_visible)
+         zctx->bs->has_host_read_transfer = true;
+      zink_batch_reference_resource_rw(zctx, res, true);
+      VKSCR(CmdUpdateBuffer)(cmdbuf, res->obj->buffer, offset, size, data);
+      if (cmdbuf == zctx->bs->cmdbuf)
+         zink_resource_disable_unordered(res, true);
+      util_range_add(&res->base.b, &res->valid_buffer_range, offset, offset + size);
+      if (res->real_buffer_range)
+         util_range_add(&res->base.b, res->real_buffer_range, offset, offset + size);
+      return;
+   }
 
    res->subdata = true;
    usage |= PIPE_MAP_WRITE | PIPE_MAP_SHORT_LIVED;
