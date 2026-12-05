@@ -34,7 +34,7 @@
 │  pan_kmod kbase Backend & MediaTek Platform Integration                    │
 │  • src/panfrost/lib/kmod/kbase_*.c (CSF UAPI 1.18–1.30, /dev/mali0)        │
 │  • ACE-Lite IO_COHERENT + SLC group 6 + cntvct_el0/4×ISB wait spin         │
-│  • panvk_kbase_dvfs.c: GED GPU OPP 0 + DCS 12c + LPDDR5X-9600 (dual flock) │
+│  • panvk_kbase_dvfs.c + panvk-kbase-powerd: socket-bound 7-tier MTK arbiter│
 └───────────────────┬──────────────────────────────────┬─────────────────────┘
                     ▼                                  ▼
         /dev/mali0 (mali_kbase CSF)       /dev/dma_heap/system · /sys/kernel/ged
@@ -72,7 +72,7 @@
 - **纯 GPU Compute BC1–BC7 透明解码**：双平面计算着色器在 GPU 端透明解码 S3TC / RGTC / BPTC，解锁 `textureCompressionBC` 及 Zink OpenGL 4.6 桌面压缩纹理。
 
 ### 2.6 天玑平台集成与 WSI / Zink 显示优化
-- **联发科 DVFS 与 SLC（`panvk_kbase_dvfs.c`）**：在 Mali-G720（天玑 9300+）与 Mali-G925（天玑 9400/9400+）上默认启用 **7 档“先 12 核后拉频”自适应能效调速器（`auto`）**——结合 `/proc/gpufreqv2/stack_working_opp_table`、`mtk-dvfsrc-devfreq/available_frequencies`、`panvk_QueuePresentKHR` 帧率传感与 `/sys/module/ged/parameters/gpu_loading`，锁帧/轻量场景自动下探至 `442–572 MHz` + 6 核 DCS + 中低频 DDR（`T1–T2`，较满频降功耗 4×–12×），无载 `250 ms` 自动回落 `T0`，满载/跑分场景 160 ms 内拉至满血 `T6`；内置 `balanced`（封顶 `1,040 MHz / 7,488 MHz`）与 `max`（立即满血）档位、双 `flock` 多进程防误恢复、`500 ms` 抗 `urcc-service` 保活及 `__attribute__((destructor))` 退出自动还原。内存分配自动绑定天玑 SLC `group 6`。
+- **联发科功耗仲裁器与 SLC（`panvk_kbase_dvfs.c` + `panvk-kbase-powerd`）**：借鉴 amdgpu/msm fd 生命周期绑定、Linux PM QoS 单点聚合、Android ADPF 需求上报与 Honeykrisp 失败安全理念——驱动进程本身不再直接写任何全局 GED / DVFSRC sysfs，而是按需拉起单一用户态仲裁器 `panvk-kbase-powerd`（抽象命名空间 `SOCK_SEQPACKET` 连接 `@panvk-kbase-powerd`，**一条连接即一张投票**），仅上报提交/呈现计数、帧间隔 EMA 与档位上限（`auto|balanced|max`）。仲裁器统一执行 7 档“先 12 核后拉频”自适应策略、多客户端取最大值聚合、250 ms 空闲回落与 500 ms 抗 `urcc-service` 保活；任意客户端遭遇 `SIGKILL`/OOM/崩溃时内核自动关闭 socket，仲裁器毫秒级撤票并精准回落至剩余活跃客户端档位或基线；仲裁器自身带守护子进程（`panvk-powerd-g`），即便仲裁器被 `SIGKILL` 也会立刻还原硬件基线；找不到仲裁器时静默退回平台默认 DVFS。内存分配自动绑定天玑 SLC `group 6`。
 - **硬件 HSR Prepass、AFBC YTR 与 Transaction Elimination（CRC）**：在 Mali-G925（v13）上默认启用硬件 HSR Prepass（`PANVK_DEBUG=no_hsr_prepass` 可关，同时覆盖 Bifrost 与 KRAID 着色器）；修复 `pan_afbc_can_ytr()` 支持 sRGB 交换链无损压缩；扩展 CRC 写回消除至 `MUTABLE_FORMAT` 与 `v11+` 8 Bpp HDR/2× MSAA，并在多 RT 场景优先保护最高 Bpp 附件。
 - **WSI 与 Zink**：X11 DRI3 路径对 `dma_buf_fd` 执行 `DMA_BUF_IOCTL_SYNC` 修复非一致性读回，并启用 `IMMEDIATE` 合并与 6 缓冲加深；Zink 新增 `zink_can_reorder()` 按需惰性重排，消除非 renderpass 场景每帧多余 `ALL_COMMANDS` 全局重屏障。
 
@@ -96,7 +96,8 @@
 | `PANVK_KBASE_MTK_PROFILE` | `auto` | 天玑能效调速档位：`auto`（7 档自适应 + 250 ms 空闲回落）、`balanced`（封顶 `T4 ~1,040 MHz / 7,488 MHz` 控温档）、`max`（立即满血锁频）、`off`（关闭）。 |
 | `PANVK_KBASE_MTK_BOOST` | 天玑 G720/G925 默认 `1` | 联发科 DVFS 总开关；设 `0` 禁用，设 `1` 强制开启（含桌面壳白名单进程）。 |
 | `PANVK_KBASE_DDR_BOOST` | `1`（随 `MTK_BOOST`） | 控制 `mtk-dvfsrc-devfreq/userspace/set_freq` 随档位调节 LPDDR5X 频率；设 `0` 仅调 GPU 不调 DDR。 |
-| `PANVK_KBASE_MTK_BOOST_REFRESH_MS` | `500`（毫秒） | 活跃期周期检查间隔，防御 Android 电源守护进程（如 `urcc-service`）运行中冲刷当前档位；设 `0` 关闭保活检查。 |
+| `PANVK_KBASE_POWERD` | 自动探测（同目录 / `/usr/lib/aarch64-linux-gnu`） | 覆盖 `panvk-kbase-powerd` 功耗仲裁器可执行文件路径；未找到时安全退回平台默认 DVFS。 |
+| `PANVK_KBASE_POWERD_VERBOSE` | 未设置 | 设 `1` 开启 `panvk-kbase-powerd` 档位切换与客户端连接 syslog 诊断日志。 |
 | `PANVK_KBASE_DVFS` | 未设置 | 通用 GPU devfreq 策略覆盖：`auto` / `default` / `max` / `none` / 指定 Hz。 |
 | `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `0`（r44 单 CSG 禁用） | `power_policy=always_on` 空闲回滞毫秒数（默认关闭以规避 MCU `CS_FAULT 0x69`）。 |
 | `PANVK_CSF_FAU_PUSH_UBO` | `1` | Valhall `arch >= 11` 静态 UBO 提升至 FAU Push Constant；设 `0` 回退。 |
