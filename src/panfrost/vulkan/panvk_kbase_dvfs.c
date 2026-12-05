@@ -373,6 +373,7 @@ struct kbase_ged_bridge_package {
 };
 
 struct panvk_kbase_dvfs_state {
+   struct panvk_kbase_dvfs_state *next;
    pthread_mutex_t power_lock;
    pthread_cond_t power_cond;
    pthread_t power_thread;
@@ -399,6 +400,37 @@ struct panvk_kbase_dvfs_state {
    char active_lock_path[256];
    char orig_power_policy[64];
 };
+
+static pthread_mutex_t g_dvfs_list_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct panvk_kbase_dvfs_state *g_dvfs_list_head = NULL;
+
+static void
+kbase_dvfs_list_add(struct panvk_kbase_dvfs_state *state)
+{
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   state->next = g_dvfs_list_head;
+   g_dvfs_list_head = state;
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+}
+
+static bool
+kbase_dvfs_list_remove(struct panvk_kbase_dvfs_state *state)
+{
+   bool found = false;
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   struct panvk_kbase_dvfs_state **pp = &g_dvfs_list_head;
+   while (*pp) {
+      if (*pp == state) {
+         *pp = state->next;
+         state->next = NULL;
+         found = true;
+         break;
+      }
+      pp = &(*pp)->next;
+   }
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+   return found;
+}
 
 static bool
 kbase_ged_ioctl(int fd, uint32_t request, const void *in_buf, int32_t in_size,
@@ -775,6 +807,7 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
    }
 
    state->mtk_boost_enabled = true;
+   kbase_dvfs_list_add(state);
    return state;
 }
 
@@ -850,38 +883,13 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    pthread_mutex_unlock(&state->power_lock);
 }
 
-void
-panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
+static void
+kbase_restore_mtk_boost_if_last(struct panvk_kbase_dvfs_state *state)
 {
-   if (!state)
-      return;
-
-   if (state->power_lock_init) {
-      pthread_mutex_lock(&state->power_lock);
-      state->power_stop = true;
-      bool need_join = state->power_thread_started;
-      pthread_cond_signal(&state->power_cond);
-      pthread_mutex_unlock(&state->power_lock);
-
-      if (need_join) {
-         pthread_join(state->power_thread, NULL);
-         state->power_thread_started = false;
-      }
-
-      if (state->power_always_on || state->active_lock_held) {
-         state->power_always_on = false;
-         kbase_restore_power_policy_if_last(state);
-      }
-
-      pthread_cond_destroy(&state->power_cond);
-      pthread_mutex_destroy(&state->power_lock);
-      state->power_lock_init = false;
-   }
-
    state->mtk_boost_enabled = false;
 
    if (state->mtk_boost_applied || state->boost_lock_held) {
-      state->mtk_boost_applied = false;
+      __atomic_store_n(&state->mtk_boost_applied, false, __ATOMIC_RELEASE);
 
       int probe = kbase_lock_release_and_probe_last(
          state->boost_lock_path, KBASE_MTK_BOOST_LOCK_FALLBACK,
@@ -925,6 +933,61 @@ panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
             close(probe);
       }
    }
+}
 
+__attribute__((destructor)) static void
+panvk_kbase_dvfs_process_cleanup(void)
+{
+   /* Safety net for applications (e.g. benchmarks/games) that exit without
+    * calling vkDestroyInstance(), ensuring DCS/GED/DDR boost is restored when
+    * the last process exits. */
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   struct panvk_kbase_dvfs_state *head = g_dvfs_list_head;
+   g_dvfs_list_head = NULL;
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+
+   while (head) {
+      struct panvk_kbase_dvfs_state *next = head->next;
+      head->next = NULL;
+      if (head->power_always_on || head->active_lock_held) {
+         head->power_always_on = false;
+         kbase_restore_power_policy_if_last(head);
+      }
+      kbase_restore_mtk_boost_if_last(head);
+      head = next;
+   }
+}
+
+void
+panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
+{
+   if (!state)
+      return;
+
+   kbase_dvfs_list_remove(state);
+
+   if (state->power_lock_init) {
+      pthread_mutex_lock(&state->power_lock);
+      state->power_stop = true;
+      bool need_join = state->power_thread_started;
+      pthread_cond_signal(&state->power_cond);
+      pthread_mutex_unlock(&state->power_lock);
+
+      if (need_join) {
+         pthread_join(state->power_thread, NULL);
+         state->power_thread_started = false;
+      }
+
+      if (state->power_always_on || state->active_lock_held) {
+         state->power_always_on = false;
+         kbase_restore_power_policy_if_last(state);
+      }
+
+      pthread_cond_destroy(&state->power_cond);
+      pthread_mutex_destroy(&state->power_lock);
+      state->power_lock_init = false;
+   }
+
+   kbase_restore_mtk_boost_if_last(state);
    free(state);
 }
