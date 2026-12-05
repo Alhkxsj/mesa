@@ -6,16 +6,29 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器 + **纯 GPU 光线追踪** + DVFS 保活 + Bifrost BFS 加速） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 7 档自适应 DVFS + CRC/TE 扩容） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `a5462f88499d2e772619a9a59de984368e8a6d3c424e19fee7643284ee1ea6a9`（38,696,656 bytes） |
-| 同期调试版（`-O0` + KRAID） | `60fd738fe4cb4ab78ffe7f247cfaa3918640cb3e55d3d4b37a8675a524422ddc`（181,745,864 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `ec73ab465f655ffb875a9d7ef58da1b3c0a29fe17bbd389f9f30b55ce10457f4`（38,689,288 bytes） |
+| 同期调试版（`-O0` + KRAID） | `ecf3f43ccc73751c29539aa2e72a05624610ea8c8cad6ded0c2ce28733f88443`（181,697,792 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → **`a5462f88…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → **`ec73ab46…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-1` + Zink `88d41428…`）
+### 当前安装包（`20261206-2` + Zink `88d41428…`）
+
+本版相对上一版（`a5462f88…` / `20261206-1`）的核心增量（云端 arm64 KRAID CI Run **`47564667242`**，`d06b562`）：
+
+1. **TBDR 硬件剔除与带宽（`bf5fde4`）**：Mali-G925（v13+）硬件 HSR Prepass 默认开启（`PANVK_DEBUG=no_hsr_prepass` 可关）；修复 `hsr_can_be_culled` 先读后写；KRAID 片元着色器补齐 `fs.hsr` 元数据；修复 `tile_z_budget` 差一（恢复 4× MSAA HSR / Z-pipelining）；AFBC YTR 接受 sRGB 色彩空间。
+2. **7 档核数优先自适应 MTK DVFS + 低功耗等待（`ca927cd`）**：`PANVK_KBASE_MTK_PROFILE=auto|balanced|max|off`（默认 `auto`），解析 MT6991 OPP 表，先在低压区打开 12 核再爬高压 OPP，轻负载稳帧回落 `442–572 MHz`、空闲 250 ms 衰减到 T0，多进程地板保护；AArch64 `WFE` 等待默认开启，`ppoll` 切片 1→8 ms，`reader_lock` 指数退避。
+3. **CRC 事务消除扩容 + Resolve 修复（`d06b562`）**：`MUTABLE_FORMAT` 与 v11+ ≤8 Bpp（HDR `RGBA16F` / 2× MSAA）启用 CRC，按最大 Bpp 选择 CRC RT；修复 `fold_resolve_into_store_target()` 的 `border` 拷贝错误；`VkSubpassResolvePerformanceQueryEXT::optimal` 回报 `VK_TRUE`。
+4. **装机实机验收（`run-acceptance.sh --fast` 全绿）**：195 扩展 + 4 档回退；`DVFS_DDR_PROBE PASS`（探针固定 `max` 档验证满频/恢复/防踩）；1280×720 光追 `180.78 FPS / 401 MRays/s`，Bifrost vs KRAID **0 差异**，严格 VVL `0 errors`；Fast CTS **411 / 411**；`fd_delta=0`、`RESIZE 0/20`、15s X11 DRI3 504 帧 0 丢帧；`-O0` 定向 CTS（HSR/MSAA/sRGB AFBC/CRC/mutable/resolve，4,900+ 用例）`Fail=0`。
+5. **Godot 4.7 TPS Demo（1080p 内部分辨率 VoxelGI High，未锁帧）**：`max` 23.67 FPS @ 平均 1335 MHz / DDR 7441 MHz；`auto` 24.38 FPS @ 1336 MHz / 7180 MHz；**`balanced` 24.52 FPS @ 1048 MHz / 5677 MHz**——降低约 22% GPU 频率与 24% DDR 频率而帧率不降，说明该负载并非受 GPU 核心频率限制。
+
+> [!WARNING]
+> 进程被 `SIGKILL` 强杀时析构不会运行，GED `custom_boost_gpu_freq` / DDR `set_freq` 会停留在高档，直到下一个 PanVK 进程启动并退出。计划后续加入随父进程死亡自动还原的看门狗。
+
+### 上一版（`a5462f88…` / `20261206-1`）
 
 本版相对上一版（`2c734df4…` / `20261205-5`）的核心增量（云端 arm64 KRAID CI Run **`47558577675`**，`5b0160f`）：
 
