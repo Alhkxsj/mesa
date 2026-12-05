@@ -72,7 +72,8 @@
 - **纯 GPU Compute BC1–BC7 透明解码**：双平面计算着色器在 GPU 端透明解码 S3TC / RGTC / BPTC，解锁 `textureCompressionBC` 及 Zink OpenGL 4.6 桌面压缩纹理。
 
 ### 2.6 天玑平台集成与 WSI / Zink 显示优化
-- **联发科 DVFS 与 SLC（`panvk_kbase_dvfs.c`）**：在 Mali-G720（天玑 9300+）与 Mali-G925（天玑 9400/9400+）上默认启用惰性提频——首次提交时拉起 GED `custom_boost_gpu_freq=0`、`dcs_mode=0`（12/12 满核）与 `mtk-dvfsrc-devfreq/userspace/set_freq`（LPDDR5X-9600 `9,594 MHz`）；以双 `flock` 防止多进程误恢复，并挂 `__attribute__((destructor))` 确保异常退出自动还原；写失败输出 `mesa_logw` 不静默吞错。内存分配自动绑定天玑 SLC `group 6`。
+- **联发科 DVFS 与 SLC（`panvk_kbase_dvfs.c`）**：在 Mali-G720（天玑 9300+）与 Mali-G925（天玑 9400/9400+）上默认启用 **7 档“先 12 核后拉频”自适应能效调速器（`auto`）**——结合 `/proc/gpufreqv2/stack_working_opp_table`、`mtk-dvfsrc-devfreq/available_frequencies`、`panvk_QueuePresentKHR` 帧率传感与 `/sys/module/ged/parameters/gpu_loading`，锁帧/轻量场景自动下探至 `442–572 MHz` + 6 核 DCS + 中低频 DDR（`T1–T2`，较满频降功耗 4×–12×），无载 `250 ms` 自动回落 `T0`，满载/跑分场景 160 ms 内拉至满血 `T6`；内置 `balanced`（封顶 `1,040 MHz / 7,488 MHz`）与 `max`（立即满血）档位、双 `flock` 多进程防误恢复、`500 ms` 抗 `urcc-service` 保活及 `__attribute__((destructor))` 退出自动还原。内存分配自动绑定天玑 SLC `group 6`。
+- **硬件 HSR Prepass、AFBC YTR 与 Transaction Elimination（CRC）**：在 Mali-G925（v13）上默认启用硬件 HSR Prepass（`PANVK_DEBUG=no_hsr_prepass` 可关，同时覆盖 Bifrost 与 KRAID 着色器）；修复 `pan_afbc_can_ytr()` 支持 sRGB 交换链无损压缩；扩展 CRC 写回消除至 `MUTABLE_FORMAT` 与 `v11+` 8 Bpp HDR/2× MSAA，并在多 RT 场景优先保护最高 Bpp 附件。
 - **WSI 与 Zink**：X11 DRI3 路径对 `dma_buf_fd` 执行 `DMA_BUF_IOCTL_SYNC` 修复非一致性读回，并启用 `IMMEDIATE` 合并与 6 缓冲加深；Zink 新增 `zink_can_reorder()` 按需惰性重排，消除非 renderpass 场景每帧多余 `ALL_COMMANDS` 全局重屏障。
 
 ---
@@ -92,15 +93,16 @@
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `PANVK_KBASE_MTK_BOOST` | 天玑 G720/G925 默认 `1` | 联发科 GED GPU / DCS 12 核 / LPDDR5X 惰性提频总开关；设 `0` 禁用，设 `1` 强制开启（含桌面壳白名单进程）。 |
-| `PANVK_KBASE_DDR_BOOST` | `1`（随 `MTK_BOOST`） | 控制 `mtk-dvfsrc-devfreq/userspace/set_freq` 拉满 LPDDR5X 频率；设 `0` 仅提 GPU 不提 DDR。 |
-| `PANVK_KBASE_MTK_BOOST_REFRESH_MS` | `500`（毫秒） | 活跃提交期 `cntvct_el0` 无锁周期检查间隔，防御 Android 电源守护进程（如 `urcc-service`）运行中冲刷 DDR/GPU 提频；设 `0` 关闭保活检查。 |
+| `PANVK_KBASE_MTK_PROFILE` | `auto` | 天玑能效调速档位：`auto`（7 档自适应 + 250 ms 空闲回落）、`balanced`（封顶 `T4 ~1,040 MHz / 7,488 MHz` 控温档）、`max`（立即满血锁频）、`off`（关闭）。 |
+| `PANVK_KBASE_MTK_BOOST` | 天玑 G720/G925 默认 `1` | 联发科 DVFS 总开关；设 `0` 禁用，设 `1` 强制开启（含桌面壳白名单进程）。 |
+| `PANVK_KBASE_DDR_BOOST` | `1`（随 `MTK_BOOST`） | 控制 `mtk-dvfsrc-devfreq/userspace/set_freq` 随档位调节 LPDDR5X 频率；设 `0` 仅调 GPU 不调 DDR。 |
+| `PANVK_KBASE_MTK_BOOST_REFRESH_MS` | `500`（毫秒） | 活跃期周期检查间隔，防御 Android 电源守护进程（如 `urcc-service`）运行中冲刷当前档位；设 `0` 关闭保活检查。 |
 | `PANVK_KBASE_DVFS` | 未设置 | 通用 GPU devfreq 策略覆盖：`auto` / `default` / `max` / `none` / 指定 Hz。 |
 | `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `0`（r44 单 CSG 禁用） | `power_policy=always_on` 空闲回滞毫秒数（默认关闭以规避 MCU `CS_FAULT 0x69`）。 |
 | `PANVK_CSF_FAU_PUSH_UBO` | `1` | Valhall `arch >= 11` 静态 UBO 提升至 FAU Push Constant；设 `0` 回退。 |
 | `PANVK_PRINTF_FAST_SKIP` | `1` | 无 `printf` 着色器零开销跳过 `vk_check_printf_status()`；设 `0` 回退。 |
-| `PANVK_KBASE_WAIT_SPIN_US` | `250` | CSF 等待完成前的用户态短自旋微秒数（`kbase_csf.c`）。 |
-| `PANVK_KBASE_WAIT_WFE` | `0` | 设 `1` 在 `IO_COHERENT` 自旋中使用 `sevl/wfe`（默认 `4× ISB` 吞吐更高且无热降频）。 |
+| `PANVK_KBASE_WAIT_SPIN_US` | `250` | CSF 等待完成前的用户态低功耗等待窗口微秒数（`kbase_csf.c`）。 |
+| `PANVK_KBASE_WAIT_WFE` | `1`（默认开启） | AArch64 `IO_COHERENT` 等待默认使用低功耗 `sevl/wfe/ldaxr` 监视器指令（设 `0` 回退 `4× ISB` 忙等）。 |
 
 ### 3.3 WSI 显示与回退诊断开关
 
