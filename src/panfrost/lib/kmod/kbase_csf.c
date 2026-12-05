@@ -1511,6 +1511,30 @@ monotonic_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
+#if defined(__aarch64__)
+static inline uint64_t
+csf_arch_cntvct(void)
+{
+   uint64_t v;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+   return v;
+}
+
+static inline uint64_t
+csf_arch_cntfrq(void)
+{
+   static atomic_uint_least64_t cached_frq = ATOMIC_VAR_INIT(0);
+   uint64_t f = atomic_load_explicit(&cached_frq, memory_order_relaxed);
+   if (unlikely(!f)) {
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+      if (!f)
+         f = 13000000ull;
+      atomic_store_explicit(&cached_frq, f, memory_order_relaxed);
+   }
+   return f;
+}
+#endif
+
 static int
 check_notifications(struct kbase_csf_context *ctx)
 {
@@ -1686,10 +1710,100 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       if (complete)
          WAIT_RETURN(1);
 
-      /* Brief lock-free userspace spin before entering ppoll: Mali-G925 frames
+      /* Brief lock-free userspace spin before entering ppoll: Mali frames
        * commonly retire in 20-200 us, whereas ppoll/reader_lock contention adds
        * 300-1000 us of scheduler wakeup latency.  seqno_map remains valid for
        * the lifetime of the caller's queue reference. */
+#if defined(__aarch64__)
+      uint64_t now = 0;
+      if (wait_spin_us > 0 && abs_timeout_ns > start_ns) {
+         uint64_t budget_ns = MIN2(spin_until, abs_timeout_ns);
+         uint64_t cur_ns = monotonic_ns();
+         now = cur_ns;
+         if (cur_ns && cur_ns < budget_ns) {
+            /* Convert spin budget to AArch64 generic timer ticks once before the
+             * loop so spinning never calls vDSO __kernel_clock_gettime(). */
+            uint64_t rem_ns = budget_ns - cur_ns;
+            uint64_t frq = csf_arch_cntfrq();
+            uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+            uint64_t cur_ticks = csf_arch_cntvct();
+            uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
+            uint32_t spin_iter = 0;
+
+            while (cur_ticks < deadline_ticks) {
+               if (ctx_is_lost(ctx)) {
+                  errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                             ECANCELED : EIO;
+                  WAIT_RETURN(-1);
+               }
+               bool spin_complete = true;
+               struct kbase_csf_queue *wfe_q = NULL;
+               uint64_t wfe_target = 0;
+               for (uint32_t i = 0; i < count; i++) {
+                  struct kbase_csf_queue *q = queues[i];
+                  if (atomic_load_explicit(&q->cancelled, memory_order_acquire)) {
+                     errno = ECANCELED;
+                     WAIT_RETURN(-1);
+                  }
+                  if (!targets[i] || last_seen[i] >= targets[i])
+                     continue;
+                  uint64_t seqno;
+                  uint32_t error;
+                  read_seqno_pair(q, &seqno, &error);
+                  if (error) {
+                     ctx_mark_lost(ctx);
+                     errno = EIO;
+                     WAIT_RETURN(-1);
+                  }
+                  last_seen[i] = seqno;
+                  if (seqno < targets[i]) {
+                     spin_complete = false;
+                     if (!wfe_q && (q->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+                        wfe_q = q;
+                        wfe_target = targets[i];
+                     }
+                  } else if (unlikely(diag) && !first_done_ns[i]) {
+                     first_done_ns[i] = monotonic_ns();
+                  }
+               }
+               if (spin_complete)
+                  WAIT_RETURN(1);
+               if (use_wfe && wfe_q) {
+                  /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
+                   * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
+                   * the monitor (or the kernel arch-timer event stream wakes us). */
+                  uint64_t observed;
+                  __asm__ volatile(
+                     "sevl\n"
+                     "wfe\n"
+                     "ldaxr %0, [%1]\n"
+                     : "=&r"(observed)
+                     : "r"(wfe_q->seqno_map)
+                     : "memory");
+                  if (observed < wfe_target &&
+                      !__atomic_load_n(
+                         (const uint32_t *)((const uint8_t *)wfe_q->seqno_map + 8),
+                         __ATOMIC_RELAXED)) {
+                     __asm__ volatile("wfe" ::: "memory");
+                  } else {
+                     __asm__ volatile("clrex" ::: "memory");
+                  }
+                  cur_ticks = csf_arch_cntvct();
+               } else {
+                  /* Use 4x ISB backoff instead of bare yield (NOP on Cortex-X4/A720)
+                   * to cut busy-spin issue rate, power, and cache snooping traffic
+                   * while preserving sub-microsecond wakeup latency. */
+                  __asm__ volatile("isb; isb; isb; isb" ::: "memory");
+                  if ((++spin_iter & 7u) == 0)
+                     cur_ticks = csf_arch_cntvct();
+               }
+            }
+            now = monotonic_ns();
+         }
+      } else {
+         now = monotonic_ns();
+      }
+#else
       uint64_t now = monotonic_ns();
       uint32_t spin_iter = 0;
       while (now && now < spin_until && now < abs_timeout_ns) {
@@ -1699,8 +1813,6 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             WAIT_RETURN(-1);
          }
          bool spin_complete = true;
-         struct kbase_csf_queue *wfe_q = NULL;
-         uint64_t wfe_target = 0;
          for (uint32_t i = 0; i < count; i++) {
             struct kbase_csf_queue *q = queues[i];
             if (atomic_load_explicit(&q->cancelled, memory_order_acquire)) {
@@ -1720,48 +1832,16 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             last_seen[i] = seqno;
             if (seqno < targets[i]) {
                spin_complete = false;
-               if (!wfe_q && (q->seqno->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
-                  wfe_q = q;
-                  wfe_target = targets[i];
-               }
             } else if (unlikely(diag) && !first_done_ns[i]) {
                first_done_ns[i] = monotonic_ns();
             }
          }
          if (spin_complete)
             WAIT_RETURN(1);
-#if defined(__aarch64__)
-         if (use_wfe && wfe_q) {
-            /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
-             * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
-             * the monitor (or the kernel arch-timer event stream wakes us). */
-            uint64_t observed;
-            __asm__ volatile(
-               "sevl\n"
-               "wfe\n"
-               "ldaxr %0, [%1]\n"
-               : "=&r"(observed)
-               : "r"(wfe_q->seqno_map)
-               : "memory");
-            if (observed < wfe_target &&
-                !__atomic_load_n(
-                   (const uint32_t *)((const uint8_t *)wfe_q->seqno_map + 8),
-                   __ATOMIC_RELAXED)) {
-               __asm__ volatile("wfe" ::: "memory");
-            } else {
-               __asm__ volatile("clrex" ::: "memory");
-            }
-            now = monotonic_ns();
-         } else {
-            __asm__ volatile("yield" ::: "memory");
-            if ((++spin_iter & 15u) == 0)
-               now = monotonic_ns();
-         }
-#else
          if ((++spin_iter & 15u) == 0)
             now = monotonic_ns();
-#endif
       }
+#endif
 
       if (!now) {
          errno = EIO;
