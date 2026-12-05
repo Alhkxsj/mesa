@@ -3,7 +3,8 @@
 # Mesa PanVK — Arm Mali `mali_kbase` CSF Backend
 
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.4%20(195%20ext)-AC162C)](#verified-scorecard-main)
-[![Target GPUs](https://img.shields.io/badge/GPU-Immortalis--G925%20MC12%20%7C%20Immortalis--G720%20MC12-0091BD)](#maintainers--verified-hardware)
+[![Primary GPU](https://img.shields.io/badge/Primary%20GPU-Immortalis--G925%20MC12-0091BD)](#maintainers--hardware-support)
+[![Also Supported](https://img.shields.io/badge/Supported-Immortalis--G720%20MC12-4B7BEC)](#maintainers--hardware-support)
 [![Compilers](https://img.shields.io/badge/Compilers-Bifrost%20%2B%20KRAID%20(Rust)-CE422B)](#architecture-at-a-glance)
 [![Zink](https://img.shields.io/badge/Zink-OpenGL%204.6%20%7C%20GLES%203.2-5586A4)](#verified-scorecard-main)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F.svg)](docs/panvk-kbase/LICENSING.md)
@@ -46,12 +47,12 @@ A production-tested **Mesa `26.3.0-devel`** fork delivering a standalone **PanVK
 
 ---
 
-## Maintainers & Verified Hardware
+## Maintainers & Hardware Support
 
-| Maintainer | Primary Branch(es) | Verified GPU | SoC / Device | Kernel Interface |
-|---|---|---|---|---|
-| **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`, `termux` | **Immortalis-G925 MC12** (`Mali-G925-Immortalis MC12`, `PAN_PROD_ID(13,8,0)`) | MediaTek Dimensity 9400+ (`MT6991`, OnePlus Ace 5 Supreme / `PLC110`) | `mali_kbase` r49p1 CSF (UAPI `1.30`) |
-| **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(merged into `main`)* | **Immortalis-G720 MC12** (`Mali-G720-Immortalis MC12`, `PAN_PROD_ID(12,8,0)`) | MediaTek Dimensity 9300+ (`MT6989`) | `mali_kbase` r44 CSF (UAPI `1.21` / `>= 1.18`) |
+| Tier | Maintainer | Branch(es) | GPU | SoC / Device | Kernel Interface | Verification Scope |
+|---|---|---|---|---|---|---|
+| **Primary Target** | **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`, `termux` | **Immortalis-G925 MC12** (`Mali-G925-Immortalis MC12`, `PAN_PROD_ID(13,8,0)`) | MediaTek Dimensity 9400+ (`MT6991`, OnePlus Ace 5 Supreme / `PLC110`) | `mali_kbase` r49p1 CSF (UAPI `1.30`) | Full CI + on-device acceptance (195 ext, KRAID, Batch 1–3, GPU RT, DVFS, VVL) |
+| **Supported (Co-maintained)** | **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(core patches merged into `main`)* | **Immortalis-G720 MC12** (`Mali-G720-Immortalis MC12`, `PAN_PROD_ID(12,8,0)`) | MediaTek Dimensity 9300+ (`MT6989`) | `mali_kbase` r44 CSF (UAPI `1.21` / `>= 1.18`) | Runtime-compatible in `main` (G720 ID, r44 UAPI, SLC, GED/DDR DVFS); Batch 1–3 / RT pending G720 validation |
 
 ---
 
@@ -59,11 +60,11 @@ A production-tested **Mesa `26.3.0-devel`** fork delivering a standalone **PanVK
 
 Different branches target distinct libc runtimes and SoCs. Full decision tree & merge policy: **[docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md)**.
 
-| Branch / Tag | Userspace / libc | Target GPU & Kernel | Purpose |
+| Branch / Tag | Userspace / libc | Primary Target (and Compatibility) | Purpose |
 |---|---|---|---|
-| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | **Immortalis-G925 MC12** + **Immortalis-G720 MC12** (r44–r49p1) | Primary release trunk: 195 extensions, KRAID CI, Batch 1–3 (incl. 100% GPU RT), BC1–BC7, MTK GED/DDR DVFS |
-| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12** (Dimensity 9300+, r44) | Dimensity 9300+ staging & tuning branch (core DVFS/wait/WSI/compiler patches consolidated into `main`) |
-| **`termux`** (`termux-26.3.0-devel` · `g925-adpkg-26.3.0-devel`) | Android **Termux native (Bionic)** | **Immortalis-G925 MC12** / Valhall CSF | Native Termux/Bionic & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
+| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | **Primary: Immortalis-G925 MC12** (r49p1); runtime-compatible with Immortalis-G720 MC12 (r44) | Primary release trunk: 195 extensions, KRAID CI, Batch 1–3 (incl. 100% GPU RT), BC1–BC7, MTK GED/DDR DVFS |
+| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12** (Dimensity 9300+, r44) | Dimensity 9300+ bring-up & tuning branch (core DVFS/wait/WSI/compiler patches consolidated into `main`) |
+| **`termux`** (`termux-26.3.0-devel` · `g925-adpkg-26.3.0-devel`) | Android **Termux native (Bionic)** | **Primary: Immortalis-G925 MC12** (Valhall CSF) | Native Termux/Bionic & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
 
 ---
 

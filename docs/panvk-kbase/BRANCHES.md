@@ -8,11 +8,11 @@
 
 ## 1. 活跃分支总览
 
-| 分支 | 维护者 | 状态 | 目标平台 / C 库 | 目标硬件与内核 | 核心差异与定位 |
+| 分支 | 维护者 | 状态 | 目标平台 / C 库 | 主目标硬件（及兼容范围） | 核心差异与定位 |
 |---|---|---|---|---|---|
-| **`main`** | **@Alhkxsj**（合入 **@fengyun-shaohua** 平台优化） | **主线（推荐）** | **Linux arm64 glibc**（Debian 13 Trixie chroot / 桌面容器） | **Immortalis-G925 MC12（天玑 9400+，r49p1 / UAPI 1.30）** + **Immortalis-G720 MC12（天玑 9300+，r44 / UAPI ≥ 1.18）** | **最全、最新特性主干**：已合入 `dimensity-9300` 全部核心优化；内置 **KRAID** Rust 编译器与 arm64 CI；含 BC1–BC7 GPU 软解、Batch 1–2（ASTC 3D / 原生 VRS / 4 流 GS / Multiview GS·TES）、**Batch 3 纯 GPU 光追（195 扩展）** 与 MTK GED/DCS/LPDDR5X DVFS。 |
-| **`dimensity-9300`** | **@fengyun-shaohua** | **平台特化 / 孵化分支** | Linux arm64 glibc（Debian / Anland 容器） | **Immortalis-G720 MC12（天玑 9300+ / MT6989，kbase r44 / UAPI 1.21）** | 天玑 9300+ 真机调试与提频实验分支（引入 G720 ID、r44 WSI KCPU fence opt-in、MTK GED/DDR 提频、`cntvct_el0 + 4×ISB` 自旋、X11 `IMMEDIATE` 6 缓冲、Valhall 64-bit split 去重）。上述核心提交均已合入 `main`；仅保留 `PANVK_FORCE_BC` 兼容开关等少量 9300 专属实验提交。 |
-| **`termux`** | **@Alhkxsj** | **Termux 原生（Bionic）分支** | **Android Termux 原生（Bionic libc，非 chroot）** | **Immortalis-G925 MC12** / Valhall `mali_kbase` CSF | 在 `20261203-5`（`ccb8bdf`）基线上叠加 **Termux/Bionic 原生适配层**（`6ef838e`：Bionic 头文件/符号兼容、无 glibc 依赖、适配 Termux 与 `adpkg` 打包体系）。尚未同步 `main` 后续的 KRAID、Batch 1–3 与光追提交；需在 Termux 原生环境运行时选用。 |
+| **`main`** | **@Alhkxsj**（合入 **@fengyun-shaohua** 平台优化） | **主线（推荐）** | **Linux arm64 glibc**（Debian 13 Trixie chroot / 桌面容器） | **主目标：Immortalis-G925 MC12（天玑 9400+，r49p1 / UAPI 1.30）**；运行时兼容 Immortalis-G720 MC12（天玑 9300+，r44 / UAPI ≥ 1.18） | **最全、最新特性主干**：以 G925 为主开发与验收平台，并已合入 `dimensity-9300` 核心平台优化；内置 **KRAID** Rust 编译器与 arm64 CI；含 BC1–BC7 GPU 软解、Batch 1–2（ASTC 3D / 原生 VRS / 4 流 GS / Multiview GS·TES）、**Batch 3 纯 GPU 光追（195 扩展）** 与 MTK GED/DCS/LPDDR5X DVFS。 |
+| **`dimensity-9300`** | **@fengyun-shaohua** | **平台适配 / 协维分支** | Linux arm64 glibc（Debian / Anland 容器） | **Immortalis-G720 MC12（天玑 9300+ / MT6989，kbase r44 / UAPI 1.21）** | 天玑 9300+ 真机调试与提频适配分支（引入 G720 ID、r44 WSI KCPU fence opt-in、MTK GED/DDR 提频、`cntvct_el0 + 4×ISB` 自旋、X11 `IMMEDIATE` 6 缓冲、Valhall 64-bit split 去重）。上述核心提交均已合入 `main`；仅保留 `PANVK_FORCE_BC` 兼容开关等少量 9300 专属实验提交。 |
+| **`termux`** | **@Alhkxsj** | **Termux 原生（Bionic）分支** | **Android Termux 原生（Bionic libc，非 chroot）** | **主目标：Immortalis-G925 MC12**（Valhall `mali_kbase` CSF） | 在 `20261203-5`（`ccb8bdf`）基线上叠加 **Termux/Bionic 原生适配层**（`6ef838e`：Bionic 头文件/符号兼容、无 glibc 依赖、适配 Termux 与 `adpkg` 打包体系）。尚未同步 `main` 后续的 KRAID、Batch 1–3 与光追提交；需在 Termux 原生环境运行时选用。 |
 
 ---
 

@@ -3,7 +3,8 @@
 # PanVK `mali_kbase` CSF Backend
 
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.4%20(195%20ext)-AC162C)](#executive-capability-summary-main)
-[![Target GPUs](https://img.shields.io/badge/GPU-Immortalis--G925%20MC12%20%7C%20Immortalis--G720%20MC12-0091BD)](#maintainers--verified-hardware)
+[![Primary GPU](https://img.shields.io/badge/Primary%20GPU-Immortalis--G925%20MC12-0091BD)](#maintainers--hardware-support)
+[![Also Supported](https://img.shields.io/badge/Supported-Immortalis--G720%20MC12-4B7BEC)](#maintainers--hardware-support)
 [![Compilers](https://img.shields.io/badge/Compilers-Bifrost%20%2B%20KRAID%20(Rust)-CE422B)](#executive-capability-summary-main)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F.svg)](LICENSING.md)
 
@@ -26,12 +27,12 @@ Production-tested Mesa `26.3.0-devel` fork providing a standalone **PanVK Vulkan
 
 ---
 
-## Maintainers & Verified Hardware
+## Maintainers & Hardware Support
 
-| Maintainer | Primary Branch(es) | Verified GPU | SoC / Device | Kernel Interface |
-|---|---|---|---|---|
-| **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`, `termux` | **Immortalis-G925 MC12** (`Mali-G925-Immortalis MC12`) | Dimensity 9400+ (`MT6991`, OnePlus Ace 5 Supreme / `PLC110`) | `mali_kbase` r49p1 CSF (UAPI `1.30`) |
-| **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(merged into `main`)* | **Immortalis-G720 MC12** (`Mali-G720-Immortalis MC12`) | Dimensity 9300+ (`MT6989`) | `mali_kbase` r44 CSF (UAPI `1.21` / `>= 1.18`) |
+| Tier | Maintainer | Branch(es) | GPU | SoC / Device | Kernel Interface | Verification Scope |
+|---|---|---|---|---|---|---|
+| **Primary Target** | **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`, `termux` | **Immortalis-G925 MC12** (`Mali-G925-Immortalis MC12`) | Dimensity 9400+ (`MT6991`, OnePlus Ace 5 Supreme / `PLC110`) | `mali_kbase` r49p1 CSF (UAPI `1.30`) | Full CI + on-device acceptance (195 ext, KRAID, Batch 1–3, GPU RT, DVFS, VVL) |
+| **Supported (Co-maintained)** | **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(core patches merged into `main`)* | **Immortalis-G720 MC12** (`Mali-G720-Immortalis MC12`) | Dimensity 9300+ (`MT6989`) | `mali_kbase` r44 CSF (UAPI `1.21` / `>= 1.18`) | Runtime-compatible in `main` (G720 ID, r44 UAPI, SLC, GED/DDR DVFS); Batch 1–3 / RT pending G720 validation |
 
 ---
 
@@ -39,11 +40,11 @@ Production-tested Mesa `26.3.0-devel` fork providing a standalone **PanVK Vulkan
 
 Different branches serve different libc/SoC targets. See **[BRANCHES.md](BRANCHES.md)** for full divergence details and selection rules:
 
-| Branch / Tag | Target Userspace | Target SoC / GPU | Role |
+| Branch / Tag | Target Userspace | Primary Target (and Compatibility) | Role |
 |---|---|---|---|
-| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | **Immortalis-G925 MC12** (Dimensity 9400+, r49p1) + **Immortalis-G720 MC12** (Dimensity 9300+, r44) | Primary branch: all 195 extensions, KRAID, Batch 1–3 (incl. GPU RT), MTK DVFS |
-| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12** (Dimensity 9300+, kbase r44) | Staging branch for Dimensity 9300+ tuning (core patches merged into `main`) |
-| **`termux`** (`termux-26.3.0-devel`) | Android **Termux native (Bionic libc)** | **Immortalis-G925 MC12** / Valhall CSF | Bionic compatibility & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
+| **`main`** *(recommended)* | Linux arm64 **glibc** (Debian 13 chroot / Linux containers) | **Primary: Immortalis-G925 MC12** (r49p1); runtime-compatible with Immortalis-G720 MC12 (r44) | Primary branch: all 195 extensions, KRAID, Batch 1–3 (incl. GPU RT), MTK DVFS |
+| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12** (Dimensity 9300+, kbase r44) | Dimensity 9300+ bring-up & tuning branch (core patches merged into `main`) |
+| **`termux`** (`termux-26.3.0-devel`) | Android **Termux native (Bionic libc)** | **Primary: Immortalis-G925 MC12** (Valhall CSF) | Bionic compatibility & `adpkg` snapshot based on `debian-13-26.3.0-devel` (`20261203-5`) |
 
 ---
 

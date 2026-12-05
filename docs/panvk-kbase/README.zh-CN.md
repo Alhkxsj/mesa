@@ -3,7 +3,8 @@
 # PanVK `mali_kbase` CSF 后端驱动
 
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.4%20(195%20ext)-AC162C)](#核心能力总览main-分支)
-[![Target GPUs](https://img.shields.io/badge/GPU-Immortalis--G925%20MC12%20%7C%20Immortalis--G720%20MC12-0091BD)](#维护者与实机验证矩阵)
+[![Primary GPU](https://img.shields.io/badge/Primary%20GPU-Immortalis--G925%20MC12-0091BD)](#维护者与硬件支持层级)
+[![Also Supported](https://img.shields.io/badge/Supported-Immortalis--G720%20MC12-4B7BEC)](#维护者与硬件支持层级)
 [![Compilers](https://img.shields.io/badge/Compilers-Bifrost%20%2B%20KRAID%20(Rust)-CE422B)](#核心能力总览main-分支)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F.svg)](LICENSING.md)
 
@@ -26,12 +27,12 @@
 
 ---
 
-## 维护者与实机验证矩阵
+## 维护者与硬件支持层级
 
-| 维护者 | 主导分支 | 验证 GPU 型号 | SoC / 实机设备 | 内核接口 |
-|---|---|---|---|---|
-| **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`、`termux` | **Immortalis-G925 MC12**（`Mali-G925-Immortalis MC12`） | 天玑 9400+（`MT6991`，一加 Ace 5 至尊版 / `PLC110`） | `mali_kbase` r49p1 CSF（UAPI `1.30`） |
-| **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(已合入 `main`)* | **Immortalis-G720 MC12**（`Mali-G720-Immortalis MC12`） | 天玑 9300+（`MT6989`） | `mali_kbase` r44 CSF（UAPI `1.21` / `>= 1.18`） |
+| 支持层级 | 维护者 | 负责分支 | GPU 型号 | SoC / 实机设备 | 内核接口 | 验证范围 |
+|---|---|---|---|---|---|---|
+| **主目标（Primary）** | **[@Alhkxsj](https://github.com/Alhkxsj)** | `main`、`termux` | **Immortalis-G925 MC12**（`Mali-G925-Immortalis MC12`） | 天玑 9400+（`MT6991`，一加 Ace 5 至尊版 / `PLC110`） | `mali_kbase` r49p1 CSF（UAPI `1.30`） | 全套 CI + 真机验收（195 扩展、KRAID、Batch 1–3、纯 GPU 光追、DVFS、VVL） |
+| **兼容支持（协维）** | **[@fengyun-shaohua](https://github.com/fengyun-shaohua)** | `dimensity-9300` *(核心补丁已合入 `main`)* | **Immortalis-G720 MC12**（`Mali-G720-Immortalis MC12`） | 天玑 9300+（`MT6989`） | `mali_kbase` r44 CSF（UAPI `1.21` / `>= 1.18`） | `main` 运行时兼容（G720 ID、r44 UAPI、SLC、GED/DDR DVFS）；Batch 1–3 与光追待 G720 实机复核 |
 
 ---
 
@@ -39,11 +40,11 @@
 
 仓库各分支对应不同的目标 C 库、SoC 与验证阶段。完整差异、标签说明与选型决策树详见 **[BRANCHES.md](BRANCHES.md)**：
 
-| 分支 / 标签 | 目标用户态 | 目标硬件与内核 | 定位 |
+| 分支 / 标签 | 目标用户态 | 主目标硬件（及兼容范围） | 定位 |
 |---|---|---|---|
-| **`main`** *(推荐)* | Linux arm64 **glibc**（Debian 13 chroot / Linux 容器） | **Immortalis-G925 MC12**（天玑 9400+，r49p1）+ **Immortalis-G720 MC12**（天玑 9300+，r44） | 主开发与发布干线：完整 195 扩展、KRAID、Batch 1–3（含纯 GPU 光追）、MTK DVFS |
-| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12**（天玑 9300+，kbase r44） | 天玑 9300+ 平台特化与调优孵化分支（核心补丁均已合入 `main`） |
-| **`termux`**（`termux-26.3.0-devel`） | Android **Termux 原生（Bionic libc）** | **Immortalis-G925 MC12** / Valhall CSF | 基于 `debian-13-26.3.0-devel`（`20261203-5`）的 Bionic 兼容与 `adpkg` 打包分支 |
+| **`main`** *(推荐)* | Linux arm64 **glibc**（Debian 13 chroot / Linux 容器） | **主目标：Immortalis-G925 MC12**（天玑 9400+，r49p1）；运行时兼容 Immortalis-G720 MC12（r44） | 主开发与发布干线：完整 195 扩展、KRAID、Batch 1–3（含纯 GPU 光追）、MTK DVFS |
+| **`dimensity-9300`** | Linux arm64 **glibc** | **Immortalis-G720 MC12**（天玑 9300+，kbase r44） | 天玑 9300+ 平台适配与调优分支（核心补丁均已合入 `main`） |
+| **`termux`**（`termux-26.3.0-devel`） | Android **Termux 原生（Bionic libc）** | **主目标：Immortalis-G925 MC12**（Valhall CSF） | 基于 `debian-13-26.3.0-devel`（`20261203-5`）的 Bionic 兼容与 `adpkg` 打包分支 |
 
 ---
 

@@ -10,8 +10,9 @@ production-tested Mesa ``26.3.0-devel`` fork implementing a standalone
 driver (``/dev/mali0``, UAPI ``1.18``–``1.30``), without requiring kernel
 DRM/``panthor``.
 
-Key highlights on **main** (verified on Mali-G925-Immortalis MC12 / Dimensity
-9400+ and Mali-G720 / Dimensity 9300+):
+Key highlights on **main** (primary target & full on-device verification on
+**Immortalis-G925 MC12** / Dimensity 9400+, with runtime support for
+**Immortalis-G720 MC12** / Dimensity 9300+):
 
 - **Vulkan 1.4 · 195 Device Extensions** + OpenGL 4.6 / GLES 3.2 via Zink.
 - **Dual Valhall Compilers**: Bifrost (default) + **KRAID** Rust compiler
@@ -34,11 +35,13 @@ Different branches target distinct runtime environments and SoCs. See
 branch & tag matrix:
 
 - ``main`` — **Primary development & release branch** (Debian/glibc arm64
-  chroot, Mali-G925 + Mali-G720, KRAID, Batch 1–3 incl. GPU Ray Tracing).
-- ``dimensity-9300`` — **Dimensity 9300+ (Mali-G720, kbase r44) staging
-  branch** (platform patches consolidated back into ``main``).
-- ``termux`` — **Android Termux native (Bionic libc) branch** (``termux`` /
-  ``adpkg`` packaging layer; snapshot tagged ``termux-26.3.0-devel``).
+  chroot; primary target **Immortalis-G925 MC12**, runtime-compatible with
+  Immortalis-G720 MC12; KRAID, Batch 1–3 incl. GPU Ray Tracing).
+- ``dimensity-9300`` — **Dimensity 9300+ (Immortalis-G720 MC12, kbase r44)
+  bring-up & tuning branch** (core platform patches consolidated into ``main``).
+- ``termux`` — **Android Termux native (Bionic libc) branch** (primary target
+  **Immortalis-G925 MC12**; ``termux`` / ``adpkg`` packaging layer; snapshot
+  tagged ``termux-26.3.0-devel``).
 
 Documentation
 -------------
