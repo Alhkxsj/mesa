@@ -436,6 +436,12 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->KHR_external_fence_fd = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_semaphore = !rollback_1_0 || kbase_experiment("externalFence");
       extensions->KHR_external_semaphore_fd = !rollback_1_0 || kbase_experiment("externalFence");
+#ifdef PANVK_HAS_RT
+      extensions->KHR_deferred_host_operations = api14;
+      extensions->KHR_acceleration_structure = api14;
+      extensions->KHR_ray_query = api14;
+      extensions->KHR_ray_tracing_position_fetch = api14;
+#endif
    }
 
    if (features) {
@@ -728,6 +734,15 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->descriptorBuffer = api14;
       features->descriptorBufferPushDescriptors = api14;
       features->descriptorBufferImageLayoutIgnored = api14;
+#ifdef PANVK_HAS_RT
+      features->accelerationStructure = api14;
+      features->accelerationStructureCaptureReplay = false;
+      features->accelerationStructureIndirectBuild = false;
+      features->accelerationStructureHostCommands = false;
+      features->descriptorBindingAccelerationStructureUpdateAfterBind = api14;
+      features->rayQuery = api14;
+      features->rayTracingPositionFetch = api14;
+#endif
 
       if (wsi_enabled) {
          features->presentId = api13;

@@ -36,6 +36,8 @@ panvk_per_arch(cmd_prepare_dispatch_sysvals)(
    set_compute_sysval(cmdbuf, dirty_sysvals, base.x, info->wg_base.x);
    set_compute_sysval(cmdbuf, dirty_sysvals, base.y, info->wg_base.y);
    set_compute_sysval(cmdbuf, dirty_sysvals, base.z, info->wg_base.z);
+   set_compute_sysval(cmdbuf, dirty_sysvals, unaligned_invocations_x,
+                      cmdbuf->state.compute.unaligned_invocations_x);
    set_compute_sysval(cmdbuf, dirty_sysvals, local_group_size.x,
                       cs->cs.local_size.x);
    set_compute_sysval(cmdbuf, dirty_sysvals, local_group_size.y,

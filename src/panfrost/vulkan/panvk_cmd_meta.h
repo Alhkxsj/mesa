@@ -86,6 +86,18 @@ struct panvk_cmd_meta_graphics_save_ctx {
    bool cond_render_inherited;
 };
 
+void panvk_per_arch(meta_compute_start)(
+   struct panvk_cmd_buffer *cmdbuf,
+   struct panvk_cmd_meta_compute_save_ctx *save_ctx);
+
+void panvk_per_arch(meta_compute_end)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_cmd_meta_compute_save_ctx *save_ctx);
+
+void panvk_per_arch(cmd_fill_buffer_addr)(VkCommandBuffer commandBuffer,
+                                          VkDeviceAddress devAddr,
+                                          VkDeviceSize size, uint32_t data);
+
 void panvk_per_arch(cmd_meta_resolve_attachments)(
    struct panvk_cmd_buffer *cmdbuf);
 

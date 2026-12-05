@@ -26,6 +26,7 @@
 
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
+#include "panvk_acceleration_structure.h"
 #include "panvk_cmd_buffer.h"
 #include <stdlib.h>
 
@@ -843,6 +844,10 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    result = panvk_meta_init(device);
    if (result != VK_SUCCESS)
       goto err_free_draw_ctx;
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   panvk_per_arch(device_init_accel_struct_state)(device);
+#endif
 
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       const VkDeviceQueueCreateInfo *queue_create =

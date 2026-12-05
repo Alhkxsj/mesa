@@ -390,6 +390,12 @@ test_policy(void)
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
+#ifdef PANVK_HAS_RT
+      .KHR_deferred_host_operations = true,
+      .KHR_acceleration_structure = true,
+      .KHR_ray_query = true,
+      .KHR_ray_tracing_position_fetch = true,
+#endif
    };
    assert(!memcmp(&ext, &expected_ext, sizeof(ext)));
    const struct vk_features kbase_features = {
@@ -639,6 +645,12 @@ test_policy(void)
       .descriptorBuffer = true,
       .descriptorBufferPushDescriptors = true,
       .descriptorBufferImageLayoutIgnored = true,
+#ifdef PANVK_HAS_RT
+      .accelerationStructure = true,
+      .descriptorBindingAccelerationStructureUpdateAfterBind = true,
+      .rayQuery = true,
+      .rayTracingPositionFetch = true,
+#endif
       .pipelineExecutableInfo = true,
       .shaderModuleIdentifier = true,
       .shaderCoreBuiltins = true,

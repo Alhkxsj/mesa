@@ -54,6 +54,12 @@ panvk_per_arch(get_physical_device_extensions)(
    *ext = (struct vk_device_extension_table){
       .KHR_8bit_storage = true,
       .KHR_16bit_storage = true,
+#ifdef PANVK_HAS_RT
+      .KHR_acceleration_structure = PAN_ARCH >= 10,
+      .KHR_deferred_host_operations = PAN_ARCH >= 10,
+      .KHR_ray_query = PAN_ARCH >= 10,
+      .KHR_ray_tracing_position_fetch = PAN_ARCH >= 10,
+#endif
       .KHR_shader_atomic_int64 = PAN_ARCH >= 9,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
@@ -839,6 +845,17 @@ panvk_per_arch(get_physical_device_features)(
       .descriptorBufferCaptureReplay = false,
       .descriptorBufferPushDescriptors = PAN_ARCH >= 9,
       .descriptorBufferImageLayoutIgnored = PAN_ARCH >= 9,
+
+#ifdef PANVK_HAS_RT
+      /* VK_KHR_acceleration_structure / VK_KHR_ray_query / position_fetch */
+      .accelerationStructure = PAN_ARCH >= 10,
+      .accelerationStructureCaptureReplay = false,
+      .accelerationStructureIndirectBuild = false,
+      .accelerationStructureHostCommands = false,
+      .descriptorBindingAccelerationStructureUpdateAfterBind = PAN_ARCH >= 10,
+      .rayQuery = PAN_ARCH >= 10,
+      .rayTracingPositionFetch = PAN_ARCH >= 10,
+#endif
    };
 }
 
@@ -1477,7 +1494,27 @@ panvk_per_arch(get_physical_device_properties)(
          PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
       .inputAttachmentDescriptorSize =
          PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+#ifdef PANVK_HAS_RT
+      .accelerationStructureDescriptorSize =
+         PAN_ARCH >= 10 ? PANVK_DESCRIPTOR_SIZE : 0,
+
+      /* VK_KHR_acceleration_structure */
+      .maxGeometryCount = PAN_ARCH >= 10 ? (1u << 24) - 1 : 0,
+      .maxInstanceCount = PAN_ARCH >= 10 ? (1u << 24) - 1 : 0,
+      .maxPrimitiveCount = PAN_ARCH >= 10 ? (1u << 29) - 1 : 0,
+      .maxPerStageDescriptorAccelerationStructures =
+         PAN_ARCH >= 10 ? MAX_PER_SET_STORAGE_BUFFERS : 0,
+      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures =
+         PAN_ARCH >= 10 ? MAX_PER_SET_STORAGE_BUFFERS : 0,
+      .maxDescriptorSetAccelerationStructures =
+         PAN_ARCH >= 10 ? MAX_PER_SET_STORAGE_BUFFERS : 0,
+      .maxDescriptorSetUpdateAfterBindAccelerationStructures =
+         PAN_ARCH >= 10 ? MAX_PER_SET_STORAGE_BUFFERS : 0,
+      .minAccelerationStructureScratchOffsetAlignment =
+         PAN_ARCH >= 10 ? 128 : 0,
+#else
       .accelerationStructureDescriptorSize = 0,
+#endif
       .maxSamplerDescriptorBufferRange =
          PAN_ARCH >= 9 ? UINT32_MAX : 0,
       .maxResourceDescriptorBufferRange =

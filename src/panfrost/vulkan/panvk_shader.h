@@ -296,7 +296,7 @@ struct panvk_compute_sysvals {
       uint32_t x, y, z;
    } base;
 
-   uint32_t _pad;
+   uint32_t unaligned_invocations_x;
 
    /* This must be at the same offset for both compute and graphics */
    struct panvk_common_sysvals_inner common;

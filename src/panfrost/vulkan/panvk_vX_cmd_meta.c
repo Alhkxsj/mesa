@@ -75,9 +75,10 @@ copy_image_touches_crc(const struct panvk_image *dst_img,
 }
 #endif /* PAN_ARCH >= 10 */
 
-static void
-meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
-                   struct panvk_cmd_meta_compute_save_ctx *save_ctx)
+void
+panvk_per_arch(meta_compute_start)(
+   struct panvk_cmd_buffer *cmdbuf,
+   struct panvk_cmd_meta_compute_save_ctx *save_ctx)
 {
    const struct panvk_descriptor_set *set0 =
       cmdbuf->state.compute.desc_state.sets[0];
@@ -112,9 +113,10 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
 #endif
 }
 
-static void
-meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
-                 const struct panvk_cmd_meta_compute_save_ctx *save_ctx)
+void
+panvk_per_arch(meta_compute_end)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_cmd_meta_compute_save_ctx *save_ctx)
 {
    struct panvk_descriptor_set *push_set0 =
       cmdbuf->state.compute.desc_state.push_sets[0];
@@ -443,9 +445,9 @@ panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   panvk_per_arch(meta_compute_start)(cmdbuf, &save);
    vk_meta_copy_memory(&cmdbuf->vk, &dev->meta, pCopyMemoryInfo);
-   meta_compute_end(cmdbuf, &save);
+   panvk_per_arch(meta_compute_end)(cmdbuf, &save);
 }
 
 static bool
@@ -550,7 +552,7 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    } else {
       struct panvk_cmd_meta_compute_save_ctx save = {0};
 
-      meta_compute_start(cmdbuf, &save);
+      panvk_per_arch(meta_compute_start)(cmdbuf, &save);
 #if PAN_ARCH >= 10
       if (copy_buffer_to_image_touches_crc(img, pCopyMemoryInfo)) {
          struct cs_builder *b =
@@ -563,7 +565,7 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
       vk_meta_copy_memory_to_image(&cmdbuf->vk, &dev->meta,
                                    pCopyMemoryInfo, &img_props,
                                    VK_PIPELINE_BIND_POINT_COMPUTE);
-      meta_compute_end(cmdbuf, &save);
+      panvk_per_arch(meta_compute_end)(cmdbuf, &save);
    }
 
 #if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
@@ -585,13 +587,13 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
       panvk_per_arch(CmdPipelineBarrier2)(commandBuffer, &dep_info);
 
       struct panvk_cmd_meta_compute_save_ctx decode_save = {0};
-      meta_compute_start(cmdbuf, &decode_save);
+      panvk_per_arch(meta_compute_start)(cmdbuf, &decode_save);
       for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
          const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
          panvk_per_arch(meta_decode_bc_region)(
             cmdbuf, img, &r->imageSubresource, r->imageOffset, r->imageExtent);
       }
-      meta_compute_end(cmdbuf, &decode_save);
+      panvk_per_arch(meta_compute_end)(cmdbuf, &decode_save);
    }
 #endif
 }
@@ -608,24 +610,23 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
       panvk_meta_copy_get_image_properties(img, false, false);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   panvk_per_arch(meta_compute_start)(cmdbuf, &save);
    vk_meta_copy_image_to_memory(&cmdbuf->vk, &dev->meta, pCopyMemoryInfo,
                                 &img_props);
-   meta_compute_end(cmdbuf, &save);
+   panvk_per_arch(meta_compute_end)(cmdbuf, &save);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdFillBuffer)(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
-                              VkDeviceSize dstOffset, VkDeviceSize fillSize,
-                              uint32_t data)
+void
+panvk_per_arch(cmd_fill_buffer_addr)(VkCommandBuffer commandBuffer,
+                                     VkDeviceAddress devAddr,
+                                     VkDeviceSize size, uint32_t data)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, buffer, dstBuffer);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
 
-   uint64_t addr = panvk_buffer_gpu_ptr(buffer, dstOffset);
-   uint64_t range = panvk_buffer_range(buffer, dstOffset, fillSize) & ~3ULL;
+   uint64_t addr = devAddr;
+   uint64_t range = size & ~3ULL;
    if (!range)
       return;
 
@@ -666,6 +667,18 @@ panvk_per_arch(CmdFillBuffer)(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdFillBuffer)(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+                              VkDeviceSize dstOffset, VkDeviceSize fillSize,
+                              uint32_t data)
+{
+   VK_FROM_HANDLE(panvk_buffer, buffer, dstBuffer);
+
+   uint64_t addr = panvk_buffer_gpu_ptr(buffer, dstOffset);
+   uint64_t range = panvk_buffer_range(buffer, dstOffset, fillSize);
+   panvk_per_arch(cmd_fill_buffer_addr)(commandBuffer, addr, range, data);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
                                 VkBuffer dstBuffer, VkDeviceSize dstOffset,
                                 VkDeviceSize dataSize, const void *pData)
@@ -674,10 +687,10 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   panvk_per_arch(meta_compute_start)(cmdbuf, &save);
    vk_meta_update_buffer(&cmdbuf->vk, &dev->meta, dstBuffer, dstOffset,
                          dataSize, pData);
-   meta_compute_end(cmdbuf, &save);
+   panvk_per_arch(meta_compute_end)(cmdbuf, &save);
 }
 
 static bool
@@ -783,7 +796,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    } else {
       struct panvk_cmd_meta_compute_save_ctx save = {0};
 
-      meta_compute_start(cmdbuf, &save);
+      panvk_per_arch(meta_compute_start)(cmdbuf, &save);
 #if PAN_ARCH >= 10
       if (copy_image_touches_crc(dst_img, pCopyImageInfo)) {
          struct cs_builder *b =
@@ -796,7 +809,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       vk_meta_copy_image(&cmdbuf->vk, &dev->meta, pCopyImageInfo,
                          &src_img_props, &dst_img_props,
                          VK_PIPELINE_BIND_POINT_COMPUTE);
-      meta_compute_end(cmdbuf, &save);
+      panvk_per_arch(meta_compute_end)(cmdbuf, &save);
    }
 
 #if PAN_ARCH >= 10 && defined(PANVK_HAS_BC_EMU)
@@ -818,7 +831,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       panvk_per_arch(CmdPipelineBarrier2)(commandBuffer, &dep_info);
 
       struct panvk_cmd_meta_compute_save_ctx decode_save = {0};
-      meta_compute_start(cmdbuf, &decode_save);
+      panvk_per_arch(meta_compute_start)(cmdbuf, &decode_save);
       for (uint32_t i = 0; i < pCopyImageInfo->regionCount; i++) {
          const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
          VkExtent3D dst_extent = r->extent;
@@ -833,7 +846,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
          panvk_per_arch(meta_decode_bc_region)(
             cmdbuf, dst_img, &r->dstSubresource, r->dstOffset, dst_extent);
       }
-      meta_compute_end(cmdbuf, &decode_save);
+      panvk_per_arch(meta_compute_end)(cmdbuf, &decode_save);
    }
 #endif
 }

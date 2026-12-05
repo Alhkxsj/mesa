@@ -1,0 +1,79 @@
+/*
+ * Copyright © 2026 Alhkxsj / PanVK contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#include "panvk_bvh_defines.h"
+
+layout(push_constant) uniform CONSTS {
+   panvk_bvh_copy_args args;
+};
+
+void
+main(void)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t lanes = gl_NumWorkGroups.x * 128u;
+   uint64_t increment = uint64_t(lanes) * 16ul;
+
+   uint64_t copy_src_addr = args.src_addr;
+   uint64_t copy_dst_addr = args.dst_addr;
+
+   if (args.mode == PANVK_COPY_MODE_DESERIALIZE) {
+      uint64_t ser_inst_cnt =
+         DEREF(REF(vk_accel_struct_serialization_header)(args.src_addr)).instance_count;
+      copy_src_addr += uint64_t(SIZEOF(vk_accel_struct_serialization_header)) +
+                       ser_inst_cnt * uint64_t(SIZEOF(uint64_t));
+   }
+
+   REF(panvk_bvh_header) header = REF(panvk_bvh_header)(copy_src_addr);
+   uint64_t size = DEREF(header).compacted_size;
+   uint32_t inst_cnt = DEREF(header).instance_count;
+   uint64_t inst_offset = uint64_t(DEREF(header).leaf_nodes_offset);
+   uint64_t inst_end =
+      inst_cnt > 0u ? (inst_offset + uint64_t(inst_cnt) * uint64_t(SIZEOF(panvk_bvh_instance_node))) : 0ul;
+
+   uint64_t instance_base = args.src_addr + uint64_t(SIZEOF(vk_accel_struct_serialization_header));
+
+   if (args.mode == PANVK_COPY_MODE_SERIALIZE) {
+      copy_dst_addr += uint64_t(SIZEOF(vk_accel_struct_serialization_header)) +
+                       uint64_t(inst_cnt) * uint64_t(SIZEOF(uint64_t));
+      if (global_id == 0u) {
+         REF(vk_accel_struct_serialization_header) ser_hdr =
+            REF(vk_accel_struct_serialization_header)(args.dst_addr);
+         for (uint32_t u = 0u; u < VK_UUID_SIZE; u++) {
+            DEREF(ser_hdr).driver_uuid[u] = args.driver_uuid[u];
+            DEREF(ser_hdr).accel_struct_compat[u] = args.accel_struct_compat[u];
+         }
+         DEREF(ser_hdr).serialization_size = DEREF(header).serialization_size;
+         DEREF(ser_hdr).deserialization_size = size;
+         DEREF(ser_hdr).instance_count = uint64_t(inst_cnt);
+      }
+      instance_base = args.dst_addr + uint64_t(SIZEOF(vk_accel_struct_serialization_header));
+   } else if (args.mode == PANVK_COPY_MODE_COPY) {
+      inst_end = 0ul;
+   }
+
+   for (uint64_t offset = uint64_t(global_id) * 16ul; offset < size; offset += increment) {
+      DEREF(REF(uint64_t)(copy_dst_addr + offset)) =
+         DEREF(REF(uint64_t)(copy_src_addr + offset));
+      DEREF(REF(uint64_t)(copy_dst_addr + offset + 8ul)) =
+         DEREF(REF(uint64_t)(copy_src_addr + offset + 8ul));
+
+      if (offset >= inst_offset && offset < inst_end &&
+          ((offset - inst_offset) % uint64_t(SIZEOF(panvk_bvh_instance_node))) == 0ul) {
+         uint64_t idx = (offset - inst_offset) / uint64_t(SIZEOF(panvk_bvh_instance_node));
+         if (args.mode == PANVK_COPY_MODE_SERIALIZE) {
+            DEREF(INDEX(uint64_t, instance_base, idx)) =
+               DEREF(REF(panvk_bvh_instance_node)(copy_src_addr + offset)).bvh_ptr;
+         } else {
+            uint64_t blas_addr = DEREF(INDEX(uint64_t, instance_base, idx));
+            DEREF(REF(panvk_bvh_instance_node)(copy_dst_addr + offset)).bvh_ptr = blas_addr;
+         }
+      }
+   }
+}

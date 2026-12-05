@@ -17,6 +17,9 @@
 #include "panvk_instance.h"
 #include "panvk_mempool.h"
 #include "panvk_nir.h"
+#ifdef PANVK_HAS_RT
+#include "panvk_nir_ray_tracing.h"
+#endif
 #include "panvk_physical_device.h"
 #include "panvk_sampler.h"
 #include "panvk_shader.h"
@@ -35,6 +38,7 @@
 
 #include "shader_enums.h"
 #include "vk_graphics_state.h"
+#include "vk_internal_exts.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_shader_module.h"
 #include "vk_ycbcr_conversion.h"
@@ -1060,6 +1064,10 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   NIR_PASS(_, nir, panvk_nir_lower_ray_queries);
+#endif
 
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -5794,9 +5802,31 @@ panvk_compile_shader(struct panvk_device *dev,
 
       nir_shader *nir = info->nir;
 
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+      if (info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_builder ub = nir_builder_at(nir_before_impl(impl));
+         nir_def *global_x =
+            nir_channel(&ub, nir_load_global_invocation_id(&ub, 32), 0);
+         nir_def *max_x =
+            load_sysval(&ub, compute, 32, unaligned_invocations_x);
+         nir_push_if(&ub, nir_uge(&ub, global_x, max_x));
+         nir_jump(&ub, nir_jump_return);
+         nir_pop_if(&ub, NULL);
+         nir_progress(true, impl, nir_metadata_none);
+
+         NIR_PASS(_, nir, nir_lower_returns);
+         nir_lower_compute_system_values_options csv_opts = {
+            .has_base_workgroup_id = true,
+         };
+         NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
+      }
+#endif
+
 #if PAN_ARCH >= 9
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       variant->info.cs.allow_merging_workgroups =
+         !(info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) &&
          valhall_can_merge_workgroups(nir);
 
       /* With merged workgroups, we need to use different divergence analysis

@@ -1,0 +1,221 @@
+/*
+ * Copyright © 2026 Alhkxsj / PanVK contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "panvk_bvh_defines.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS {
+   panvk_bvh_encode_args args;
+};
+
+uint32_t
+pack_sbt_offset_and_flags(uint32_t raw)
+{
+   uint32_t ret = raw & 0xFFFFFFu;
+   uint32_t flags = raw >> 24u;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0u)
+      ret |= PANVK_INSTANCE_FORCE_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) == 0u)
+      ret |= PANVK_INSTANCE_NO_FORCE_NOT_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0u)
+      ret |= PANVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0u)
+      ret |= PANVK_INSTANCE_TRIANGLE_FLIP_FACING;
+   return ret;
+}
+
+uint32_t
+src_ir_leaf_node_size(uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(vk_ir_triangle_node);
+   if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(vk_ir_aabb_node);
+   return SIZEOF(vk_ir_instance_node);
+}
+
+uint32_t
+dst_leaf_node_size(uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(panvk_bvh_triangle_node);
+   if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(panvk_bvh_aabb_node);
+   return SIZEOF(panvk_bvh_instance_node);
+}
+
+uint32_t
+dst_leaf_node_type(uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return PANVK_BVH_NODE_TRIANGLE;
+   if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return PANVK_BVH_NODE_AABB;
+   return PANVK_BVH_NODE_INSTANCE;
+}
+
+vk_aabb
+expand_watertight(vk_aabb box)
+{
+   const float eps = 1.1920928955078125e-7;
+   box.min.x -= max(abs(box.min.x), 1.0) * eps;
+   box.min.y -= max(abs(box.min.y), 1.0) * eps;
+   box.min.z -= max(abs(box.min.z), 1.0) * eps;
+   box.max.x += max(abs(box.max.x), 1.0) * eps;
+   box.max.y += max(abs(box.max.y), 1.0) * eps;
+   box.max.z += max(abs(box.max.z), 1.0) * eps;
+   return box;
+}
+
+void
+encode_leaf(uint64_t src_addr, uint64_t dst_addr, uint32_t parent_id, uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      vk_ir_triangle_node src = DEREF(REF(vk_ir_triangle_node)(src_addr));
+      REF(panvk_bvh_triangle_node) dst = REF(panvk_bvh_triangle_node)(dst_addr);
+      DEREF(dst).coords[0][0] = src.coords[0][0];
+      DEREF(dst).coords[0][1] = src.coords[0][1];
+      DEREF(dst).coords[0][2] = src.coords[0][2];
+      DEREF(dst).coords[1][0] = src.coords[1][0];
+      DEREF(dst).coords[1][1] = src.coords[1][1];
+      DEREF(dst).coords[1][2] = src.coords[1][2];
+      DEREF(dst).coords[2][0] = src.coords[2][0];
+      DEREF(dst).coords[2][1] = src.coords[2][1];
+      DEREF(dst).coords[2][2] = src.coords[2][2];
+      DEREF(dst).parent = parent_id;
+      DEREF(dst).primitive_id = src.triangle_id;
+      DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+   } else if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+      vk_ir_aabb_node src = DEREF(REF(vk_ir_aabb_node)(src_addr));
+      REF(panvk_bvh_aabb_node) dst = REF(panvk_bvh_aabb_node)(dst_addr);
+      DEREF(dst).bounds = src.base.aabb;
+      DEREF(dst).parent = parent_id;
+      DEREF(dst).primitive_id = src.primitive_id;
+      DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+   } else {
+      vk_ir_instance_node src = DEREF(REF(vk_ir_instance_node)(src_addr));
+      REF(panvk_bvh_instance_node) dst = REF(panvk_bvh_instance_node)(dst_addr);
+      DEREF(dst).bvh_ptr = src.base_ptr;
+      DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
+      DEREF(dst).sbt_offset_and_flags = pack_sbt_offset_and_flags(src.sbt_offset_and_flags);
+      mat4 transform = mat4(src.otw_matrix);
+      mat4 inv_transform = transpose(inverse(transpose(transform)));
+      DEREF(dst).wto_matrix = mat3x4(inv_transform);
+      DEREF(dst).instance_id = src.instance_id;
+      DEREF(dst).parent = parent_id;
+      DEREF(dst).otw_matrix = mat3x4(transform);
+   }
+}
+
+void
+main(void)
+{
+   uint32_t gid = gl_GlobalInvocationID.x;
+   REF(vk_ir_header) ir_hdr = REF(vk_ir_header)(args.ir_header);
+
+   uint32_t active_leaf_count = DEREF(ir_hdr).active_leaf_count;
+   uint32_t ir_internal_count = DEREF(ir_hdr).ir_internal_node_count;
+
+   uint32_t ir_leaf_size = src_ir_leaf_node_size(args.geometry_type);
+   uint32_t out_leaf_size = dst_leaf_node_size(args.geometry_type);
+   uint32_t leaf_type = dst_leaf_node_type(args.geometry_type);
+   uint32_t root_offset = args.leaf_node_count * ir_leaf_size;
+   uint32_t leaf_nodes_offset =
+      SIZEOF(panvk_bvh_header) + ir_internal_count * SIZEOF(panvk_bvh_box_node);
+
+   if (gid == 0u) {
+      REF(panvk_bvh_header) out_hdr = REF(panvk_bvh_header)(args.output_bvh);
+      if (active_leaf_count == 0u || ir_internal_count == 0u) {
+         DEREF(out_hdr).aabb.min = vec3(0.0 / 0.0);
+         DEREF(out_hdr).aabb.max = vec3(0.0 / 0.0);
+         DEREF(out_hdr).root_node = PANVK_BVH_INVALID_NODE;
+         DEREF(out_hdr).leaf_nodes_offset = SIZEOF(panvk_bvh_header);
+         uint64_t comp_size = uint64_t(SIZEOF(panvk_bvh_header));
+         DEREF(out_hdr).compacted_size = comp_size;
+         DEREF(out_hdr).serialization_size =
+            uint64_t(SIZEOF(vk_accel_struct_serialization_header)) + comp_size;
+         DEREF(out_hdr).instance_count = 0u;
+         DEREF(out_hdr).copy_dispatch_size[0] = 1u;
+         DEREF(out_hdr).copy_dispatch_size[1] = 1u;
+         DEREF(out_hdr).copy_dispatch_size[2] = 1u;
+      } else {
+         uint64_t root_ir_addr =
+            args.intermediate_bvh + root_offset +
+            uint64_t(ir_internal_count - 1u) * SIZEOF(vk_ir_box_node);
+         vk_aabb root_aabb = DEREF(REF(vk_ir_box_node)(root_ir_addr)).base.aabb;
+         DEREF(out_hdr).aabb = root_aabb;
+         DEREF(out_hdr).root_node =
+            SIZEOF(panvk_bvh_header) | PANVK_BVH_NODE_INTERNAL;
+         DEREF(out_hdr).leaf_nodes_offset = leaf_nodes_offset;
+
+         uint64_t comp_size =
+            uint64_t(leaf_nodes_offset) + uint64_t(active_leaf_count) * uint64_t(out_leaf_size);
+         uint32_t inst_cnt =
+            (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) ? active_leaf_count : 0u;
+         DEREF(out_hdr).compacted_size = comp_size;
+         DEREF(out_hdr).serialization_size =
+            uint64_t(SIZEOF(vk_accel_struct_serialization_header)) +
+            uint64_t(inst_cnt) * uint64_t(SIZEOF(uint64_t)) + comp_size;
+         DEREF(out_hdr).instance_count = inst_cnt;
+         uint32_t copy_wgs = uint32_t((comp_size + (16u * 128u - 1u)) / (16u * 128u));
+         DEREF(out_hdr).copy_dispatch_size[0] = max(copy_wgs, 1u);
+         DEREF(out_hdr).copy_dispatch_size[1] = 1u;
+         DEREF(out_hdr).copy_dispatch_size[2] = 1u;
+
+         /* Root box node has no parent */
+         REF(panvk_bvh_box_node) root_box =
+            REF(panvk_bvh_box_node)(args.output_bvh + SIZEOF(panvk_bvh_header));
+         DEREF(root_box).parent = PANVK_BVH_INVALID_NODE;
+      }
+   }
+
+   if (active_leaf_count == 0u || gid >= ir_internal_count)
+      return;
+
+   uint32_t src_idx = ir_internal_count - 1u - gid;
+   uint64_t src_box_addr =
+      args.intermediate_bvh + root_offset + uint64_t(src_idx) * SIZEOF(vk_ir_box_node);
+   vk_ir_box_node ir_box = DEREF(REF(vk_ir_box_node)(src_box_addr));
+
+   uint32_t my_offset = SIZEOF(panvk_bvh_header) + gid * SIZEOF(panvk_bvh_box_node);
+   uint32_t my_id = my_offset | PANVK_BVH_NODE_INTERNAL;
+   REF(panvk_bvh_box_node) out_box = REF(panvk_bvh_box_node)(args.output_bvh + my_offset);
+
+   for (uint32_t c = 0u; c < 2u; c++) {
+      uint32_t ir_child_id = ir_box.children[c];
+      if (ir_child_id == VK_BVH_INVALID_NODE) {
+         DEREF(out_box).bounds[c].min = vec3(0.0 / 0.0);
+         DEREF(out_box).bounds[c].max = vec3(0.0 / 0.0);
+         DEREF(out_box).children[c] = PANVK_BVH_INVALID_NODE;
+         continue;
+      }
+
+      uint32_t ir_child_off = ir_id_to_offset(ir_child_id);
+      vk_aabb child_aabb = DEREF(REF(vk_ir_node)(args.intermediate_bvh + ir_child_off)).aabb;
+      DEREF(out_box).bounds[c] = expand_watertight(child_aabb);
+
+      if (ir_child_off < root_offset) {
+         /* Allocate compacted leaf slot and encode leaf inline */
+         uint32_t dst_leaf_idx = atomicAdd(DEREF(ir_hdr).dst_leaf_node_offset, 1u);
+         uint32_t dst_leaf_off = leaf_nodes_offset + dst_leaf_idx * out_leaf_size;
+         encode_leaf(args.intermediate_bvh + ir_child_off,
+                     args.output_bvh + dst_leaf_off,
+                     my_id, args.geometry_type);
+         DEREF(out_box).children[c] = dst_leaf_off | leaf_type;
+      } else {
+         uint32_t child_src_idx = (ir_child_off - root_offset) / SIZEOF(vk_ir_box_node);
+         uint32_t child_dst_idx = ir_internal_count - 1u - child_src_idx;
+         uint32_t child_dst_off =
+            SIZEOF(panvk_bvh_header) + child_dst_idx * SIZEOF(panvk_bvh_box_node);
+         DEREF(out_box).children[c] = child_dst_off | PANVK_BVH_NODE_INTERNAL;
+         DEREF(REF(panvk_bvh_box_node)(args.output_bvh + child_dst_off)).parent = my_id;
+      }
+   }
+}
