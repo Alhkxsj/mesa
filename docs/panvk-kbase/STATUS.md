@@ -6,16 +6,43 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-1`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-2`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版） | `6f8c0f0fbc9808c4377bbcb014a2c57320d65c6f1bd6b13904a8e236db8f8ae2`（22,986,008 bytes） |
-| 同期调试版（`-O0`） | `a8e57507b0baee5e9d9ba3ba9412dae290c1c49bdd73808441c1d02931a0394c`（136,266,992 bytes） |
-| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`9d100678…`）、`dri/libdril_dri.so`（`63127a91…`） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `a3b5426cc5ee27a6d0454e268bd5bf0a7ed4e05e57c56818676edf686a9141ff`（38,083,128 bytes） |
+| 同期调试版（`-O0` + KRAID） | `2285ceabb4aad24a93fc94642cbdc5c9c20767c05f2938c8d9a804be45b2fa42`（179,139,296 bytes） |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → **`6f8c0f0f…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → **`a3b5426c…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261205-1`）
+### 当前安装包（`20261205-2` + Zink `88d41428…`）
+
+本版相对上一版（`6f8c0f0f…` / `20261205-1`）的核心增量（**合入 `dimensity-9300` 最新 3 笔核心优化 + 集成 KRAID 新一代 Rust Valhall 编译器 + 修复 DVFS 进程退出兜底恢复 + 根治 Zink 每帧多余 `reordered_cmdbuf` 全局排空瓶颈**）：
+
+1. **合入 `origin/dimensity-9300` 最新 3 笔提交（`d69f559` + `ee8d647` + `34e35c6`）**：
+   - `kbase_csf.c`：`kbase_csf_wait()` 内层自旋改用 AArch64 `cntvct_el0` + `cntfrq_el0`（零 `clock_gettime` vDSO 开销）与 `4× ISB` 退避（替代在 Cortex-X4/A720 上为 NOP 的 `yield`）；
+   - `wsi_common_x11.c`：为 kbase `async_present_fence_wait` 启用 `IMMEDIATE` 合并呈现、获取图像时优先轮询挑选已完成的帧（避免阻塞在未完成 fence），并将 X11 `IMMEDIATE`/`MAILBOX` 交换链缓冲加深至 6 张；
+   - `va_lower_split_64bit.c`：块内缓存去重重复不变的 64-bit split 源（如模糊卷积 `TEX_SINGLE` 反复重载的纹理/采样器描述符对），消除冗余 `MOV`。
+2. **正式内置 KRAID（`-Dpanfrost-rust=true`）与 Debian 13 arm64 云端 CI**：
+   - 补齐 `subprojects/.gitignore` / `subprojects/packagefiles/` 与 `.github/workflows/build-panvk-kraid.yml`（Run `47478430288` `-O3`/`-O0` 双档均过 `pan-kmod-host` 87/87、`bifrost_tests`、`valhall_tests`、`kraid_test`）；
+   - 运行时通过 `PAN_USE_KRAID=0`（默认 Bifrost）/`vs,fs`/`cs`/`all` 零风险切换；`-O0` 全断言 `PAN_USE_KRAID=all` 实测 `present-draw-probe` 0/20、`cache-submit-bench` 0 错、CTS `synchronization.basic` 24/24 + `ubo` 6/6 + `compute.pipeline.basic` 80/80 全部 0 Fail。
+3. **修复 `panvk_kbase_dvfs.c` 进程退出兜底恢复**：
+   - 维护进程级活跃 DVFS 状态链表并添加 `__attribute__((destructor))` 钩子，即使程序（如 `geekbench6`）未调用 `vkDestroyInstance()` 直接退出，也能自动释放 `flock` 并干净恢复 `dcs_mode=1`、`custom_boost_gpu_freq=51`、`ddr_set_freq=0`（3/3 轮实测通过）。
+4. **根治 Zink 每帧多余 `reordered_cmdbuf` 全局排空瓶颈（`zink_context.h` / `zink_synchronization.cpp` / `zink_context.c`）**：
+   - 剖析 X11 `glmark2` 发现即便不在 render pass 内（`!ctx->in_rp`），每帧 swapchain 布局切换屏障仍会被推入 `reordered_cmdbuf`，触发 `zink_batch.c` 尾部 `ALL_COMMANDS → ALL_COMMANDS` 全局重屏障与双 wave 提交，摧毁 Mali 跨帧流水线；
+   - 新增 `zink_can_reorder(ctx)` 按需惰性重排（仅在 `in_rp || has_reordered_work || unordered_blitting` 时启用 `reordered_cmdbuf`，100% 保留 renderpass 中途上传重排能力）；Khronos Vulkan Validation Layer 在 `build`/`texture`/`phong`/`blur`/`clear`/`buffer:subdata`/`buffer:map`/`shadow`/`refract`/`desktop`/`jellyfish`/`ideas`/`terrain` 全部 **0 VUID 错误**。
+5. **实机 10× / 5× 基准再破全线纪录（默认系统安装态）**：
+   - **`vkmark --winsys xcb :1`（6 场景，10×）**：Bifrost 中位 **`22,497.0`** / KRAID-all 中位 **`22,643.5`**（均值 `22,634.3`，峰值 **`22,829`**，较 `20261203-5` **+24.8%**，`cube` `33,950`、`clear` `28,553`、`texture` `26,435`、`blur` `11,380` +8.2%）；
+   - **`vkmark --winsys xcb :1`（全 11 场景默认命令，5×）**：Bifrost 中位 **`20,575.0`** / KRAID-all 中位 **`20,787.0`**（均值 `20,841.2`，峰值 **`21,099`**，X11 全 11 场景首破 21,000！`effect2d:edge` `22,123` +9.9%、`blur` `11,300` +8.4%）；
+   - **`glmark2` X11 `:1`（Zink GL 4.6，5 场景，5×，零环境变量）**：中位数 **`9,875 → 13,864.0`（+40.4%！峰值 `13,942`）**，`clear` `15,870`（峰值 `16,012`）、`blur` `15,780`（峰值 `15,988`）、`texture` `15,776`、`build` `13,171`、`shading:phong` `8,825`；
+   - **`glmark2-es2` X11 `:1`（Zink GLES 3.2，5 场景，5×，零环境变量）**：中位数首破 14,000——**`14,029.0`**（峰值 **`14,059`**，`texture` `16,356`、`blur` `15,907`、`clear` `15,776`、`build` `13,248`）；
+   - **冷机 Geekbench 6 Vulkan Compute 全线刷新本机历史新高**（较此前 `15,195` 净涨 `+588` 分）：
+     - Run A（`7003590`，`MTK_BOOST=1` + Bifrost）：**`15,783`**（Background Blur `8,071` / Face `5,098` / Horizon `22,660` / Edge `29,307` / Gaussian `19,882` / Feature `5,408` / Stereo `33,443` / Particle `39,179`）；
+     - Run B（`7003595`，`MTK_BOOST=1` + KRAID-cs）：**`15,756`**（Background Blur `8,193` / Face `5,133` / Horizon `23,118` / Feature `5,434` 创子项新高）；
+     - Run C（`7003600`，`MTK_BOOST=0` 纯驱动）：**`15,699`**（纯驱动优化净涨 `+504` 分，Background Blur `8,223` / Gaussian `20,058` / Stereo `33,921`）；
+   - 核心探针 `cache-submit-bench 512 64` 0 错、`timestamp-queues 64` 64/64、`present-draw-probe 200/500` 0 错、`run-acceptance.sh --check` OK。
+
+### 上一版（`6f8c0f0f…` / `20261205-1`）已合入的核心增量
 
 本版相对上一版（`3821ded1…` / `20261203-5`）的核心增量（**`kbase_csf_wait` `IO_COHERENT` 热路径修复 + `printf` 零开销跳过 + Valhall CSF FAU Push-UBO + 合并并针对天玑 9400+ 升级 `dimensity-9300` 全部改动与 MTK 动态 DVFS/DCS/LPDDR5X 提频**）：
 
