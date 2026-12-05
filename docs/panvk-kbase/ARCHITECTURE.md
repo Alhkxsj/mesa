@@ -101,6 +101,7 @@
 | `PANVK_KBASE_DVFS` | 未设置 | 通用 GPU devfreq 策略覆盖：`auto` / `default` / `max` / `none` / 指定 Hz。 |
 | `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `0`（r44 单 CSG 禁用） | `power_policy=always_on` 空闲回滞毫秒数（默认关闭以规避 MCU `CS_FAULT 0x69`）。 |
 | `PANVK_CSF_FAU_PUSH_UBO` | `1` | Valhall `arch >= 11` 静态 UBO 提升至 FAU Push Constant；设 `0` 回退。 |
+| `PANVK_KBASE_SUBMIT_BATCH` | `1` | 合并单次提交多 CmdBuf 波次（单 ring entry / 单 doorbell），跳过 Secondary CmdBuf 冗余 L2 清理并将提交尾清收敛为单次 `CLEAN(L2, LSC, OTHER=NONE)` 保留 L2/纹理 L1 热度；设 `0` 回退。 |
 | `PANVK_PRINTF_FAST_SKIP` | `1` | 无 `printf` 着色器零开销跳过 `vk_check_printf_status()`；设 `0` 回退。 |
 | `PANVK_KBASE_WAIT_SPIN_US` | `250` | CSF 等待完成前的用户态低功耗等待窗口微秒数（`kbase_csf.c`）。 |
 | `PANVK_KBASE_WAIT_WFE` | `1`（默认开启） | AArch64 `IO_COHERENT` 等待默认使用低功耗 `sevl/wfe/ldaxr` 监视器指令（设 `0` 回退 `4× ISB` 忙等）。 |

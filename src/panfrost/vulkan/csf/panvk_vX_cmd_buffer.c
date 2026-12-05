@@ -285,6 +285,14 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    flush_sync_points(cmdbuf);
 
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool is_secondary =
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   /* Secondary command buffers run inline via cs_call inside a primary; never
+    * drain L2+LSC mid-frame at secondary end. On kbase with submit batching,
+    * cs_pool/desc_pool are ACE-Lite IO_COHERENT and a single submit-end CLEAN
+    * is emitted in the ring epilogue right before seqno publication. */
+   const bool defer_clean_to_submit =
+      is_secondary || (kbase_compute && PANVK_PERF(KBASE_SUBMIT_BATCH));
    const bool skip_vt_clean =
       kbase_compute &&
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
@@ -308,10 +316,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
              b->root_chunk.size != 0 || b->cur_chunk.pos != 0)
             cs_end(b);
          else
-            finish_cs(cmdbuf, i, false);
+            finish_cs(cmdbuf, i, defer_clean_to_submit);
       } else {
          finish_cs(cmdbuf, i,
-                   i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean);
+                   defer_clean_to_submit ||
+                      (i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean));
       }
    }
 

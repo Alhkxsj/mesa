@@ -31,6 +31,8 @@ get_resource_mask(uint32_t subqueue)
 
 #include "../csf/panvk_kbase_compute_queue.inc"
 
+uint32_t panvk_perf_knobs = ~0u;
+
 void
 panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
 {

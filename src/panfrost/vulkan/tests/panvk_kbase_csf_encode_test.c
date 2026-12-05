@@ -265,5 +265,43 @@ main(void)
          skip_flush_count++;
    }
    assert(skip_flush_count == 0);
+
+   /* Multi-stream batching + submit-end post_clean (L2+LSC CLEAN, OTHER=NONE). */
+   const struct panvk_kbase_csf_stream batch[3] = {
+      { .address = 0x310000, .size = 64 },
+      { .address = 0x320000, .size = 128 },
+      { .address = 0x330000, .size = 256 },
+   };
+   info.skip_pre_flush = false;
+   info.post_clean = true;
+   info.stream_address = 0;
+   info.stream_size = 0;
+   info.streams = batch;
+   info.stream_count = 3;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned batch_calls = 0;
+   unsigned post_clean_count = 0;
+   unsigned last_call_idx = 0;
+   unsigned post_clean_idx = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      uint8_t opcode = commands[i] >> 56;
+      if (opcode == MALI_CS_OPCODE_CALL) {
+         batch_calls++;
+         last_call_idx = i;
+      } else if (opcode == MALI_CS_OPCODE_FLUSH_CACHE2) {
+         struct MALI_CS_FLUSH_CACHE2 packet;
+         MALI_CS_FLUSH_CACHE2_unpack(
+            (const struct mali_cs_flush_cache2_packed *)&commands[i], &packet);
+         if (packet.l2_flush_mode == MALI_CS_FLUSH_MODE_CLEAN &&
+             packet.lsc_flush_mode == MALI_CS_FLUSH_MODE_CLEAN &&
+             packet.other_flush_mode == MALI_CS_OTHER_FLUSH_MODE_NONE) {
+            post_clean_count++;
+            post_clean_idx = i;
+         }
+      }
+   }
+   assert(batch_calls == 3);
+   assert(post_clean_count == 1);
+   assert(post_clean_idx > last_call_idx);
    return 0;
 }

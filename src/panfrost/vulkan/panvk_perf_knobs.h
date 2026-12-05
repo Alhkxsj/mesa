@@ -33,6 +33,8 @@ enum panvk_perf_knob {
    PANVK_PERF_PRINTF_FAST_SKIP = 1 << 7,
    /* Promote small static Valhall CSF UBO loads into unused FAU slots. */
    PANVK_PERF_CSF_FAU_PUSH_UBO = 1 << 8,
+   /* Batch multi-cmdbuf kbase CSF submits and move L2+LSC clean to submit end. */
+   PANVK_PERF_KBASE_SUBMIT_BATCH = 1 << 9,
 };
 
 extern uint32_t panvk_perf_knobs;
