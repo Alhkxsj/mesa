@@ -3512,9 +3512,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.async_present_fence_wait =
       !wsi_device->sw &&
       !chain->base.image_info.explicit_sync &&
-      (chain->no_present_idle_fence ||
-       wsi_device->x11.use_raw_fd_modifier ||
-       wsi_device->wait_present_before_queue);
+      (chain->no_present_idle_fence || wsi_device->x11.use_raw_fd_modifier);
 
    /* When images in the swapchain don't fit the window, X can still present them, but it won't
     * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change

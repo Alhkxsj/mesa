@@ -2803,10 +2803,12 @@ zink_buffer_map(struct pipe_context *pctx,
    } else if ((usage & PIPE_MAP_WRITE) &&
               !(usage & (PIPE_MAP_READ | PIPE_MAP_PERSISTENT | PIPE_MAP_DIRECTLY |
                          PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE |
-                         PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_CLIENT_POINTER)) &&
+                         PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_CLIENT_POINTER |
+                         PIPE_MAP_THREAD_SAFE | TC_TRANSFER_MAP_THREADED_UNSYNC)) &&
               res->obj->host_visible &&
               !res->base.is_user_ptr &&
               !res->base.b.clientptr_heap &&
+              !(res->base.b.flags & (PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY | PIPE_RESOURCE_FLAG_SPARSE)) &&
               box->width > 0 && box->width <= 4 * 1024 * 1024 &&
               box->x >= 0 && (uint64_t)box->x + box->width <= res->base.b.width0 &&
               !zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_READ) &&
