@@ -94,6 +94,7 @@
 |---|---|---|
 | `PANVK_KBASE_MTK_BOOST` | 天玑 G720/G925 默认 `1` | 联发科 GED GPU / DCS 12 核 / LPDDR5X 惰性提频总开关；设 `0` 禁用，设 `1` 强制开启（含桌面壳白名单进程）。 |
 | `PANVK_KBASE_DDR_BOOST` | `1`（随 `MTK_BOOST`） | 控制 `mtk-dvfsrc-devfreq/userspace/set_freq` 拉满 LPDDR5X 频率；设 `0` 仅提 GPU 不提 DDR。 |
+| `PANVK_KBASE_MTK_BOOST_REFRESH_MS` | `500`（毫秒） | 活跃提交期 `cntvct_el0` 无锁周期检查间隔，防御 Android 电源守护进程（如 `urcc-service`）运行中冲刷 DDR/GPU 提频；设 `0` 关闭保活检查。 |
 | `PANVK_KBASE_DVFS` | 未设置 | 通用 GPU devfreq 策略覆盖：`auto` / `default` / `max` / `none` / 指定 Hz。 |
 | `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `0`（r44 单 CSG 禁用） | `power_policy=always_on` 空闲回滞毫秒数（默认关闭以规避 MCU `CS_FAULT 0x69`）。 |
 | `PANVK_CSF_FAU_PUSH_UBO` | `1` | Valhall `arch >= 11` 静态 UBO 提升至 FAU Push Constant；设 `0` 回退。 |

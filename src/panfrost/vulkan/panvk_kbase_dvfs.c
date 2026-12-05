@@ -393,6 +393,9 @@ struct panvk_kbase_dvfs_state {
    int boost_lock_fd;
    int active_lock_fd;
    uint32_t mtk_idle_opp_idx;
+   uint64_t ddr_max_freq_hz;
+   uint64_t boost_refresh_interval_ticks;
+   uint64_t last_boost_refresh_ticks;
    int64_t last_active_ns;
    int64_t hysteresis_ns;
    char ddr_max_freq_str[32];
@@ -463,8 +466,34 @@ kbase_mtk_detect_idle_opp_index(void)
    return KBASE_MTK_GED_FALLBACK_IDLE_OPP;
 }
 
+static inline uint64_t
+kbase_dvfs_now_ticks(void)
+{
+#if defined(__aarch64__)
+   uint64_t cnt;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+   return cnt;
+#else
+   return (uint64_t)os_time_get_nano();
+#endif
+}
+
+static uint64_t
+kbase_dvfs_ms_to_ticks(uint64_t ms)
+{
+   if (ms == 0)
+      return 0;
+#if defined(__aarch64__)
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   if (freq > 0)
+      return (freq * ms) / 1000ull;
+#endif
+   return ms * 1000000ull;
+}
+
 static bool
-kbase_mtk_detect_ddr_max_freq(char *out, size_t out_size)
+kbase_mtk_detect_ddr_max_freq(char *out, size_t out_size, uint64_t *out_hz)
 {
    char buf[KBASE_FREQUENCY_LIST_SIZE];
    uint64_t best = 0;
@@ -494,6 +523,9 @@ kbase_mtk_detect_ddr_max_freq(char *out, size_t out_size)
 
    if (best == 0)
       return false;
+
+   if (out_hz)
+      *out_hz = best;
 
    int n = snprintf(out, out_size, "%" PRIu64 "\n", best);
    return n > 0 && (size_t)n < out_size;
@@ -682,7 +714,54 @@ kbase_apply_mtk_boost_hw(struct panvk_kbase_dvfs_state *state)
       }
    }
 
+   __atomic_store_n(&state->last_boost_refresh_ticks, kbase_dvfs_now_ticks(),
+                    __ATOMIC_RELAXED);
    __atomic_store_n(&state->mtk_boost_applied, true, __ATOMIC_RELEASE);
+}
+
+static void
+kbase_refresh_mtk_boost_if_clobbered(struct panvk_kbase_dvfs_state *state)
+{
+   /* Android vendor power daemons (e.g. OPlus urcc-service) periodically reset
+    * DVFSRC set_freq and GED custom_boost_gpu_freq while a chroot/container
+    * Vulkan app is actively rendering. Check the lightweight sysfs nodes at
+    * low cadence and re-assert only when clobbered. */
+   if (state->ddr_boosted && state->ddr_max_freq_str[0] &&
+       state->ddr_max_freq_hz > 0) {
+      char buf[64];
+      if (kbase_sysfs_read("/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace",
+                           "set_freq", buf, sizeof(buf))) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long long cur = strtoull(buf, &end, 10);
+         if (errno || end == buf || cur < state->ddr_max_freq_hz) {
+            kbase_sysfs_write("/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace",
+                              "set_freq", state->ddr_max_freq_str);
+         }
+      }
+   }
+
+   if (state->custom_boost_written) {
+      char buf[128];
+      if (kbase_sysfs_read("/sys/kernel/ged/hal", "custom_boost_gpu_freq", buf,
+                           sizeof(buf))) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long cur_opp = strtoul(buf, &end, 10);
+         if (errno || end == buf || cur_opp != 0)
+            kbase_sysfs_write("/sys/kernel/ged/hal", "custom_boost_gpu_freq",
+                              "0\n");
+      }
+   }
+
+   if (state->dcs_mode_written) {
+      char buf[128];
+      if (kbase_sysfs_read("/sys/kernel/ged/hal", "dcs_mode", buf,
+                           sizeof(buf))) {
+         if (!strstr(buf, "disabled"))
+            kbase_sysfs_write("/sys/kernel/ged/hal", "dcs_mode", "0\n");
+      }
+   }
 }
 
 static void *
@@ -783,9 +862,23 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
    state->ddr_boost_enabled = (!ddr_opt || strcmp(ddr_opt, "0") != 0);
    if (state->ddr_boost_enabled) {
       if (!kbase_mtk_detect_ddr_max_freq(state->ddr_max_freq_str,
-                                         sizeof(state->ddr_max_freq_str)))
+                                         sizeof(state->ddr_max_freq_str),
+                                         &state->ddr_max_freq_hz))
          state->ddr_boost_enabled = false;
    }
+
+   /* Re-check sysfs every 500 ms on active submits to counter Android power
+    * daemons clobbering DVFSRC/GED mid-workload (0 disables). */
+   uint64_t refresh_ms = 500;
+   const char *refresh_env = getenv("PANVK_KBASE_MTK_BOOST_REFRESH_MS");
+   if (refresh_env && refresh_env[0]) {
+      char *end = NULL;
+      errno = 0;
+      unsigned long parsed = strtoul(refresh_env, &end, 10);
+      if (!errno && end != refresh_env && end && !*end && parsed <= 60000)
+         refresh_ms = (uint64_t)parsed;
+   }
+   state->boost_refresh_interval_ticks = kbase_dvfs_ms_to_ticks(refresh_ms);
 
    const char *hyst_env = getenv("PANVK_KBASE_IDLE_HYSTERESIS_MS");
    /* Default 0 on r44 single-CSG: live power_policy writes race MCU eviction (CS_FAULT 0x69). */
@@ -831,8 +924,29 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    /* Lock-free hot-path exit once lazy boost is applied and no power_policy
     * hysteresis timer needs refreshing. */
    if (likely(state->hysteresis_ns == 0 &&
-              __atomic_load_n(&state->mtk_boost_applied, __ATOMIC_ACQUIRE)))
+              __atomic_load_n(&state->mtk_boost_applied, __ATOMIC_ACQUIRE))) {
+      uint64_t interval = state->boost_refresh_interval_ticks;
+      if (likely(interval == 0))
+         return;
+
+      uint64_t now_ticks = kbase_dvfs_now_ticks();
+      uint64_t last_ticks =
+         __atomic_load_n(&state->last_boost_refresh_ticks, __ATOMIC_RELAXED);
+      if (likely((uint64_t)(now_ticks - last_ticks) < interval))
+         return;
+
+      if (!__atomic_compare_exchange_n(
+             &state->last_boost_refresh_ticks, &last_ticks, now_ticks, false,
+             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+         return;
+
+      pthread_mutex_lock(&state->power_lock);
+      if (!state->power_stop &&
+          __atomic_load_n(&state->mtk_boost_applied, __ATOMIC_RELAXED))
+         kbase_refresh_mtk_boost_if_clobbered(state);
+      pthread_mutex_unlock(&state->power_lock);
       return;
+   }
 
    int64_t now = state->hysteresis_ns > 0 ? os_time_get_nano() : 0;
    pthread_mutex_lock(&state->power_lock);
@@ -841,8 +955,19 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
       return;
    }
 
-   if (!__atomic_load_n(&state->mtk_boost_applied, __ATOMIC_RELAXED))
+   if (!__atomic_load_n(&state->mtk_boost_applied, __ATOMIC_RELAXED)) {
       kbase_apply_mtk_boost_hw(state);
+   } else if (state->boost_refresh_interval_ticks > 0) {
+      uint64_t now_ticks = kbase_dvfs_now_ticks();
+      uint64_t last_ticks =
+         __atomic_load_n(&state->last_boost_refresh_ticks, __ATOMIC_RELAXED);
+      if ((uint64_t)(now_ticks - last_ticks) >=
+          state->boost_refresh_interval_ticks) {
+         __atomic_store_n(&state->last_boost_refresh_ticks, now_ticks,
+                          __ATOMIC_RELAXED);
+         kbase_refresh_mtk_boost_if_clobbered(state);
+      }
+   }
 
    if (state->hysteresis_ns > 0) {
       state->last_active_ns = now;
