@@ -962,6 +962,10 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info,
       cfg.tiler = PAN_ARCH >= 9 ? info->tiler_ctx->valhall.desc
                                 : info->tiler_ctx->bifrost.desc;
 #endif
+#if PAN_ARCH >= 11
+      cfg.vrs_image_rate = (enum mali_vrs_image_rate)info->vrs_image_rate;
+      cfg.vrs_image_plane = info->vrs_image_plane;
+#endif
    }
 
 #if PAN_ARCH <= 5

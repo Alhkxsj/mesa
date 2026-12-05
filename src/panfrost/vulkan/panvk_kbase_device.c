@@ -384,12 +384,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->EXT_zero_initialize_device_memory = api14;
       extensions->EXT_memory_budget = api14;
       extensions->EXT_texture_compression_astc_hdr = api13;
+      extensions->EXT_texture_compression_astc_3d = api14;
       extensions->EXT_device_memory_report = api14;
       extensions->EXT_device_address_binding_report = api14;
       extensions->EXT_external_memory_acquire_unmodified = api14;
       extensions->EXT_queue_family_foreign = api14;
 
       extensions->KHR_cooperative_matrix = api14;
+      extensions->KHR_fragment_shading_rate = api14;
       extensions->KHR_compute_shader_derivatives = api14;
       extensions->KHR_workgroup_memory_explicit_layout = api14;
       extensions->KHR_shader_subgroup_uniform_control_flow = api14;
@@ -572,6 +574,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->robustImageAccess = api13;
       features->texelBufferAlignment = api13;
       features->textureCompressionASTC_HDR = api13;
+      features->textureCompressionASTC_3D = api14;
       /* Batch 3: 1.2/1.3 & ecosystem features */
       features->samplerMirrorClampToEdge = api12;
       features->samplerFilterMinmax = api12;
@@ -637,12 +640,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->extendedDynamicState3ColorBlendEnable = api14;
       features->extendedDynamicState3ColorBlendEquation = api14;
       features->extendedDynamicState3ColorWriteMask = api14;
+      features->extendedDynamicState3RasterizationStream = api14;
       features->extendedDynamicState3ConservativeRasterizationMode = api14;
       features->extendedDynamicState3DepthClipEnable = api14;
       features->extendedDynamicState3DepthClipNegativeOneToOne = api14;
       features->extendedDynamicState3LineRasterizationMode = api14;
       features->graphicsPipelineLibrary = api14;
       features->robustBufferAccess2 = api14;
+      features->robustImageAccess2 = api14;
       features->nullDescriptor = api14 || kbase_experiment("nullDescriptor");
       features->mutableDescriptorType = api14;
       features->depthBiasControl = api14;
@@ -655,6 +660,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->customBorderColorWithoutFormat = api14;
       features->provokingVertexLast = api14;
       features->transformFeedback = api14;
+      features->geometryStreams = api14;
       features->transformFeedbackPreservesProvokingVertex = api14;
       features->primitiveTopologyListRestart = api14;
       features->primitiveTopologyPatchListRestart = api14;
@@ -683,6 +689,9 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->reportAddressBinding = api14;
 
       features->cooperativeMatrix = api14;
+      features->cooperativeMatrixRobustBufferAccess = api14;
+      features->pipelineFragmentShadingRate = api14;
+      features->attachmentFragmentShadingRate = api14;
       features->computeDerivativeGroupQuads = api14;
       features->computeDerivativeGroupLinear = api14;
       features->workgroupMemoryExplicitLayout = api14;

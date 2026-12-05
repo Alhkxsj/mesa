@@ -80,6 +80,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
+      .KHR_fragment_shading_rate = PAN_ARCH >= 11 && PAN_ARCH <= 13,
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,
@@ -238,6 +239,9 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_texel_buffer_alignment = true,
       .EXT_astc_decode_mode = PAN_ARCH >= 7,
       .EXT_texture_compression_astc_hdr = true,
+      .EXT_texture_compression_astc_3d =
+         !!(pan_query_compressed_formats(&device->kmod.dev->props) &
+            BITFIELD_BIT(MALI_ASTC_3D_LDR)),
       .EXT_tooling_info = true,
       .EXT_transform_feedback = PAN_ARCH >= 10,
       .EXT_vertex_attribute_divisor = true,
@@ -296,6 +300,12 @@ static bool
 has_texture_compression_astc_hdr(const struct panvk_physical_device *physical_device)
 {
    return has_compressed_formats(physical_device, BITFIELD_BIT(MALI_ASTC_2D_HDR));
+}
+
+static bool
+has_texture_compression_astc_3d(const struct panvk_physical_device *physical_device)
+{
+   return has_compressed_formats(physical_device, BITFIELD_BIT(MALI_ASTC_3D_LDR));
 }
 
 static bool
@@ -466,6 +476,7 @@ panvk_per_arch(get_physical_device_features)(
       .computeFullSubgroups = true,
       .synchronization2 = true,
       .textureCompressionASTC_HDR = has_texture_compression_astc_hdr(device),
+      .textureCompressionASTC_3D = has_texture_compression_astc_3d(device),
       .shaderZeroInitializeWorkgroupMemory = true,
 
       /* VK_EXT_astc_decode_mode */
@@ -507,7 +518,12 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrix = PAN_ARCH >= 11,
-      .cooperativeMatrixRobustBufferAccess = false,
+      .cooperativeMatrixRobustBufferAccess = PAN_ARCH >= 11,
+
+      /* VK_KHR_fragment_shading_rate */
+      .pipelineFragmentShadingRate = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .primitiveFragmentShadingRate = false,
+      .attachmentFragmentShadingRate = PAN_ARCH >= 11 && PAN_ARCH <= 13,
 
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
@@ -571,7 +587,7 @@ panvk_per_arch(get_physical_device_features)(
       .extendedDynamicState3ColorBlendEnable = true,
       .extendedDynamicState3ColorBlendEquation = true,
       .extendedDynamicState3ColorWriteMask = true,
-      .extendedDynamicState3RasterizationStream = false,
+      .extendedDynamicState3RasterizationStream = PAN_ARCH >= 10,
       .extendedDynamicState3ConservativeRasterizationMode = PAN_ARCH >= 11,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
@@ -642,7 +658,7 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_transform_feedback */
       .transformFeedback = PAN_ARCH >= 10,
-      .geometryStreams = false,
+      .geometryStreams = PAN_ARCH >= 10,
 
       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
        * make it work, which forces us to apply the same swizzle on the border
@@ -659,7 +675,7 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_KHR_robustness2 */
       .robustBufferAccess2 = PAN_ARCH >= 11,
-      .robustImageAccess2 = false,
+      .robustImageAccess2 = PAN_ARCH >= 11,
       .nullDescriptor = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_tile_image */
@@ -1260,8 +1276,30 @@ panvk_per_arch(get_physical_device_properties)(
       .nonStrictWideLinesUseParallelogram = false,
       .blockTexelViewCompatibleMultipleLayers = true,
       .maxCombinedImageSamplerDescriptorCount = 3,
-      /* We don't implement VK_KHR_fragment_shading_rate */
-      .fragmentShadingRateClampCombinerInputs = false,
+      /* VK_KHR_fragment_shading_rate */
+      .minFragmentShadingRateAttachmentTexelSize =
+         PAN_ARCH >= 11 && PAN_ARCH <= 13 ? (VkExtent2D){ 8, 8 } : (VkExtent2D){ 0, 0 },
+      .maxFragmentShadingRateAttachmentTexelSize =
+         PAN_ARCH >= 11 && PAN_ARCH <= 13 ? (VkExtent2D){ 32, 32 } : (VkExtent2D){ 0, 0 },
+      .maxFragmentShadingRateAttachmentTexelSizeAspectRatio =
+         PAN_ARCH >= 11 && PAN_ARCH <= 13 ? 1 : 0,
+      .primitiveFragmentShadingRateWithMultipleViewports = false,
+      .layeredShadingRateAttachments = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateNonTrivialCombinerOps = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .maxFragmentSize =
+         PAN_ARCH >= 11 && PAN_ARCH <= 13 ? (VkExtent2D){ 4, 4 } : (VkExtent2D){ 0, 0 },
+      .maxFragmentSizeAspectRatio = PAN_ARCH >= 11 && PAN_ARCH <= 13 ? 2 : 0,
+      .maxFragmentShadingRateCoverageSamples = PAN_ARCH >= 11 && PAN_ARCH <= 13 ? 16 : 0,
+      .maxFragmentShadingRateRasterizationSamples =
+         PAN_ARCH >= 11 && PAN_ARCH <= 13 ? VK_SAMPLE_COUNT_4_BIT : 0,
+      .fragmentShadingRateWithShaderDepthStencilWrites = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateWithSampleMask = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateWithShaderSampleMask = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateWithConservativeRasterization = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateWithFragmentShaderInterlock = false,
+      .fragmentShadingRateWithCustomSampleLocations = false,
+      .fragmentShadingRateStrictMultiplyCombiner = PAN_ARCH >= 11 && PAN_ARCH <= 13,
+      .fragmentShadingRateClampCombinerInputs = PAN_ARCH >= 11 && PAN_ARCH <= 13,
       .defaultRobustnessStorageBuffers =
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
       .defaultRobustnessUniformBuffers =
@@ -1351,15 +1389,15 @@ panvk_per_arch(get_physical_device_properties)(
       .transformFeedbackPreservesTriangleFanProvokingVertex = PAN_ARCH >= 10,
 
       /* VK_EXT_transform_feedback */
-      .maxTransformFeedbackStreams = PAN_ARCH >= 10 ? 1 : 0,
+      .maxTransformFeedbackStreams = PAN_ARCH >= 10 ? PANVK_MAX_XFB_STREAMS : 0,
       .maxTransformFeedbackBuffers = PAN_ARCH >= 10 ? PANVK_MAX_XFB_BUFFERS : 0,
       .maxTransformFeedbackBufferSize = PAN_ARCH >= 10 ? UINT32_MAX : 0,
       .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 10 ? 2048 : 0,
       .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 10 ? 2048 : 0,
       .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 10 ? 2048 : 0,
       .transformFeedbackQueries = PAN_ARCH >= 10,
-      .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 10,
+      .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 10,
       .transformFeedbackDraw = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_tile_image */

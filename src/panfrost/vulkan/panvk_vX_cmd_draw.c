@@ -825,6 +825,9 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
           sizeof(render->color_attachments));
    memset(&render->z_attachment, 0, sizeof(render->z_attachment));
    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+#if PAN_ARCH >= 11
+   memset(&render->vrs_attachment, 0, sizeof(render->vrs_attachment));
+#endif
    memset(&render->fb, 0, sizeof(render->fb));
    render->bound_attachments = 0;
 
@@ -899,6 +902,18 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
 
    if (z_att || s_att)
       render_state_set_zs_attachments(cmdbuf, z_att, s_att);
+
+#if PAN_ARCH >= 11
+   const VkRenderingFragmentShadingRateAttachmentInfoKHR *vrs_info =
+      vk_find_struct_const(pRenderingInfo->pNext,
+                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
+   if (vrs_info && vrs_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(panvk_image_view, vrs_iview, vrs_info->imageView);
+      render->vrs_attachment.iview = vrs_iview;
+      render->vrs_attachment.texel_size =
+         vrs_info->shadingRateAttachmentTexelSize;
+   }
+#endif
 
    const struct pan_fb_bbox ra_px =
       pan_fb_bbox_from_xywh(pRenderingInfo->renderArea.offset.x,

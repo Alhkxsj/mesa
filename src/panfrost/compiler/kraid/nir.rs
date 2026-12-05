@@ -2268,6 +2268,27 @@ impl<'a> ShaderFromNir<'a> {
                     accum_op: CmpAccumOp::None,
                 });
             }
+            nir_intrinsic_load_frag_shading_rate => {
+                assert_eq!(intrin.def.bit_size, 32);
+                assert_eq!(intrin.def.num_components, 1);
+
+                let dst = self.alloc_ssa(b, &intrin.def).into();
+                if b.arch() >= 11 {
+                    let raw_reg = self.preload(b, PreloadReg::PrimitiveFlags);
+                    b.push_op(OpShiftLop {
+                        dst,
+                        dst_type: DataType::U32,
+                        shift_op: ShiftOp::RShift,
+                        logic_op: LogicOp::And,
+                        not_result: false,
+                        src0: raw_reg.into(),
+                        shift: 8_u8.into(),
+                        src2: 0xf_u32.into(),
+                    });
+                } else {
+                    b.copy_i32_to(dst, 0_u32.into());
+                }
+            }
             nir_intrinsic_load_shader_output_pan => {
                 assert_eq!(intrin.def.bit_size, 32);
                 assert_eq!(intrin.def.num_components, 1);

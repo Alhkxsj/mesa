@@ -254,7 +254,7 @@ bool pan_nir_lower_fs_inputs(nir_shader *shader, unsigned arch,
                              struct pan_shader_info *info);
 
 bool pan_nir_lower_helper_invocation(nir_shader *shader);
-bool pan_nir_lower_sample_pos(nir_shader *shader);
+bool pan_nir_lower_sample_pos(nir_shader *shader, unsigned arch);
 bool pan_nir_remove_xfb(nir_shader *nir);
 
 bool pan_nir_lower_image_index(nir_shader *shader,

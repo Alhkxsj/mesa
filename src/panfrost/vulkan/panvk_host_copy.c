@@ -107,6 +107,7 @@ panvk_copy_image_to_from_memory(struct image_params img,
 
    unsigned block_width_px = fmt->block.width;
    unsigned block_height_px = fmt->block.height;
+   unsigned block_depth_px = fmt->block.depth;
    assert(fmt->block.bits % 8 == 0);
    unsigned block_size_B = fmt->block.bits / 8;
    /* With stencil interleave, the memory element size will be smaller than the
@@ -137,13 +138,14 @@ panvk_copy_image_to_from_memory(struct image_params img,
          continue;
       }
 
-      for (unsigned z = 0; z < extent.depth; z++) {
-         unsigned img_z = z + img.offset.z;
+      for (unsigned z = 0; z < extent.depth; z += block_depth_px) {
+         unsigned img_z_bl = (z + img.offset.z) / block_depth_px;
+         unsigned mem_z_bl = z / block_depth_px;
          void *img_depth_ptr = img_layer_ptr +
-            img_z * slice_layout->tiled_or_linear.surface_stride_B;
+            img_z_bl * slice_layout->tiled_or_linear.surface_stride_B;
          /* There is no distinction between array and 3D images in the memory
           * layout, image_stride_B applies to both */
-         void *mem_depth_ptr = mem_layer_ptr + z * mem.layout.image_stride_B;
+         void *mem_depth_ptr = mem_layer_ptr + mem_z_bl * mem.layout.image_stride_B;
 
          if (linear) {
             for (unsigned y = 0; y < extent.height; y += block_height_px) {
@@ -436,6 +438,7 @@ panvk_copy_image_to_image(struct panvk_image *dst,
 
    unsigned block_width_px = src_fmt->block.width;
    unsigned block_height_px = src_fmt->block.height;
+   unsigned block_depth_px = src_fmt->block.depth;
    assert(src_fmt->block.bits % 8 == 0);
    unsigned block_size_B = src_fmt->block.bits / 8;
 
@@ -443,6 +446,7 @@ panvk_copy_image_to_image(struct panvk_image *dst,
     * probably unintentional */
    assert(dst_fmt->block.width == block_width_px);
    assert(dst_fmt->block.height == block_height_px);
+   assert(dst_fmt->block.depth == block_depth_px);
    assert(dst_fmt->block.bits == src_fmt->block.bits);
 
    unsigned row_size_bl = DIV_ROUND_UP(region->extent.width, block_width_px);
@@ -481,9 +485,9 @@ panvk_copy_image_to_image(struct panvk_image *dst,
          continue;
       }
 
-      for (unsigned z = 0; z < depth; z++) {
-         unsigned src_z = z + region->srcOffset.z;
-         unsigned dst_z = z + region->dstOffset.z;
+      for (unsigned z = 0; z < depth; z += block_depth_px) {
+         unsigned src_z = (z + region->srcOffset.z) / block_depth_px;
+         unsigned dst_z = (z + region->dstOffset.z) / block_depth_px;
          void *src_depth_ptr = src_layer_ptr +
             src_z * src_slice_layout->tiled_or_linear.surface_stride_B;
          void *dst_depth_ptr = dst_layer_ptr +

@@ -452,7 +452,7 @@ midgard_lower_texture_nir(nir_shader *nir, unsigned arch)
       NIR_PASS(_, nir, nir_lower_helper_writes, true);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pan_nir_lower_helper_invocation);
-      NIR_PASS(_, nir, pan_nir_lower_sample_pos);
+      NIR_PASS(_, nir, pan_nir_lower_sample_pos, 4);
    }
 }
 
