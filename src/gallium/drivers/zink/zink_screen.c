@@ -3242,6 +3242,7 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_LLVMPIPE:
    case VK_DRIVER_ID_MESA_NVK:
    case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
+   case VK_DRIVER_ID_MESA_PANVK:
    case VK_DRIVER_ID_MESA_TURNIP:
    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
       screen->driver_workarounds.general_layout = true;
@@ -3303,8 +3304,10 @@ init_optimal_keys(struct zink_screen *screen)
                           screen->info.have_EXT_non_seamless_cube_map &&
                           screen->info.have_EXT_provoking_vertex &&
                           !screen->driconf.inline_uniforms &&
-                          /* Bypassing missing native line stippling support for Turnip as it shows no regressions */
-                          (!screen->driver_workarounds.no_linestipple || zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
+                          /* Bypassing missing native line stippling support for Turnip and PanVK as it shows no regressions */
+                          (!screen->driver_workarounds.no_linestipple ||
+                           zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP ||
+                           zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK) &&
                           !screen->driver_workarounds.no_linesmooth &&
                           screen->info.maint5_props.polygonModePointSize &&
                           !screen->driver_compiler_workarounds.lower_robustImageAccess2 &&
