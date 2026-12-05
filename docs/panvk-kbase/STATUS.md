@@ -6,16 +6,33 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器 + **纯 GPU 光线追踪**） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `09e70191e26246c3f233896d66c0e4f99949bdd9b85bfef551a79526f1bad811`（38,149,200 bytes） |
-| 同期调试版（`-O0` + KRAID） | `2573f7de191c77dac5ec666acf4b0a6cc5a2e473a1fe4b9a7eb767c1a99ed0b9`（179,289,192 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `2c734df49a467fc22bc746f05190b5973b1df96ddfac8915fb7c8e84efa998f3`（38,688,184 bytes） |
+| 同期调试版（`-O0` + KRAID） | `c820e2c56c022d8e352a4eb0e43f8a4a79e299d56444151c574c15183ebbcb79`（181,684,640 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → **`09e70191…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → **`2c734df4…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261205-4` + Zink `88d41428…`）
+### 当前安装包（`20261205-5` + Zink `88d41428…`）
+
+本版相对上一版（`09e70191…` / `20261205-4`）的核心增量（**完成 Batch 3 全部 4 项纯 GPU 光线追踪扩展，`Device Extensions` 增至 `195`**，`5d79d9b`）：
+
+1. **100% GPU Compute BVH + 加速结构（`VK_KHR_deferred_host_operations` rev 4 + `VK_KHR_acceleration_structure` rev 13）**：
+   - 接入 Mesa `vk_acceleration_structure` LBVH 计算管线与 PanVK 纯 GPU `panvk_bvh_encode.comp` / `panvk_bvh_copy.comp`（支持 `COPY` / `COMPACT` / `SERIALIZE` / `DESERIALIZE` 及 8B 对齐序列化头与实例 VA 修正），并在 CSF 侧实现 `CmdWriteAccelerationStructuresPropertiesKHR`（`COMPACTED_SIZE` / `SERIALIZATION_SIZE`）；零 CPU 构建/遍历回退；
+   - 复用 `panvk_compute_sysvals` 填充槽新增 `unaligned_invocations_x` 下沉 `VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA`，原生支持任意图元数 `leaf.comp` 精确非对齐派发；
+   - 修复 Mesa 上游 `src/vulkan/runtime/bvh/morton_sort.comp` 中 `merge_shared_kv_list()` 对 `shared_kvs[512]` 的越界读取（该缺陷在 Mali MMU 支撑的 WLS 边界触发 Level-3 MMU 翻译缺页）；
+   - 完整打通 `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`（32B 槽位存 64-bit AS GPU VA），覆盖常规描述符集、Push Descriptor、Update-After-Bind、模板更新、描述符拷贝、`VK_EXT_descriptor_buffer` 及动态/非均匀数组索引。
+2. **纯 GPU 着色器光线查询与位置提取（`VK_KHR_ray_query` rev 1 + `VK_KHR_ray_tracing_position_fetch` rev 1）**：
+   - 新增 `panvk_nir_ray_tracing.{c,h}` 与 `panvk_nir_lower_ray_queries.c`，采用 128-bit 向量化 BVH 节点读取、水密 Woop 光线-三角形求交、Slab 光线-AABB 求交、32 槽环形短栈 + `parent` 指针下溢重启（BLAS/TLAS 双层支持），与 Bifrost 及 **KRAID** Rust 编译器 100% 兼容。
+3. **实机门禁与云端 KRAID 双档全量光追 CTS 验证（Run `47525409789`）**：
+   - 本地 `-O0`/`-O3` 与 CI arm64 KRAID `-O0`（6m25s）/`-O3`（9m50s）全部通过 `pan-kmod-host` **87/87** + `bifrost_tests` + `valhall_tests` + `kraid_test`；
+   - 本地 `-O0` 全断言（`nir_validate` 开启）Khronos Vulkan RT/AS/描述符缓冲 CTS **678/678 Pass（0 Fail / 0 Warnings）**；`-O0` KRAID 预检 `ray_query.misc.*` **52/52 Pass**（11s）；
+   - 装机态 **`PAN_USE_KRAID=all`** 全量光追 CTS **730/730 Pass（0 Fail / 0 Warnings，16s）**（`api_feat` 3/3、`misc` 52/52、`barycentric` 1/1、`procedural_geometry`/`non_uniform_args`/`multiple_ray_queries`/`watertightness`/`traversal_control`/`direction_length`/`position_fetch`/`inside_aabbs`/`ray_flags`/`advanced`/`stress` 269/269、`builtin`/`helper_invocations`/`dynamic_indexing`/`function_argument`/`instance_update`/`operations`/`empty`/`instance_triangle_culling` 228/228、全顶点格式 `format` 120/120、`descriptor_buffer`/`mutable_descriptor` 57/57），默认安装态 Bifrost 冒烟 **102/102 Pass（0 Fail）**；
+   - 装机后 `run-acceptance.sh --check` OK（`frozen/` `f111a22a…` 完好）、`timestamp-queues` **64/64（`failures=0/7`）**、`cache-submit-bench 512 64` **`mismatches=0`（`submit_us_p50=2.46 µs`，`fence_us_p50=41.00 µs`）**、`present-draw-probe 200` **`0/200`**。
+
+### 上一版（`09e70191…` / `20261205-4` + Zink `88d41428…`）已合入的核心增量
 
 本版相对上一版（`76878b2b…` / `20261205-3`）的核心增量（**完成 Batch 2 全部 5 项 Mali-G925 硬件原生支持特性，`Device Extensions` 增至 `191`**，`63ac84a`）：
 
