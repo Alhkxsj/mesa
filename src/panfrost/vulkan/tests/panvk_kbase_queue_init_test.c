@@ -39,6 +39,12 @@ panvk_per_arch(event_unref)(struct panvk_device *device,
 
 #include "../csf/panvk_kbase_compute_queue.inc"
 
+void
+panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
+{
+   (void)state;
+}
+
 static bool
 experiment_enabled(const char *name)
 {

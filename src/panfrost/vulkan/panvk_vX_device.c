@@ -385,7 +385,7 @@ static VkResult
 panvk_device_check_status(struct vk_device *vk_dev)
 {
    struct panvk_device *dev = to_panvk_device(vk_dev);
-   VkResult result = vk_check_printf_status(&dev->vk, &dev->printf.ctx);
+   VkResult result = panvk_common_check_status(dev);
 
    vk_foreach_queue(queue, vk_dev) {
       if (panvk_queue_check_status(queue) != VK_SUCCESS)

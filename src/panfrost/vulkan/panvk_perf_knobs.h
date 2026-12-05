@@ -29,6 +29,10 @@ enum panvk_perf_knob {
    PANVK_PERF_LOGICOP_FPK = 1 << 5,
    /* Device-wide command buffer CS/descriptor/TLS slab cache. */
    PANVK_PERF_CMD_SLAB_CACHE = 1 << 6,
+   /* Skip vk_check_printf_status/u_printf drain when no shader uses printf. */
+   PANVK_PERF_PRINTF_FAST_SKIP = 1 << 7,
+   /* Promote small static Valhall CSF UBO loads into unused FAU slots. */
+   PANVK_PERF_CSF_FAU_PUSH_UBO = 1 << 8,
 };
 
 extern uint32_t panvk_perf_knobs;

@@ -2484,6 +2484,122 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static void
+emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+                   const struct panvk_shader_variant *shader,
+                   uint64_t push_uniforms_gpu, uint32_t repeat_count,
+                   bool is_fs)
+{
+#if PAN_ARCH < 11
+   return;
+#else
+   if (!shader->fau.push_ubo_count || !push_uniforms_gpu)
+      return;
+
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   const uint32_t repeat_stride = shader->fau.total_count * sizeof(uint64_t);
+
+   struct cs_index desc_addr = cs_scratch_reg64(b, 0);
+   struct cs_index desc_addr_hi = cs_scratch_reg32(b, 1);
+   struct cs_index desc_type = cs_scratch_reg32(b, 2);
+   struct cs_index buf_size = cs_scratch_reg32(b, 3);
+   struct cs_index ubo_ptr = cs_scratch_reg64(b, 4);
+   struct cs_index fau_dst = cs_scratch_reg64(b, 6);
+   struct cs_index tmp_mask = cs_scratch_reg32(b, 12);
+   struct cs_index rem_size = cs_scratch_reg32(b, 13);
+
+   cs_move64_to(b, fau_dst, push_uniforms_gpu);
+
+   for (uint32_t u = 0; u < shader->fau.push_ubo_count; u++) {
+      const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[u];
+      uint64_t desc_gpu = 0;
+
+      const struct panvk_descriptor_set *set = desc_state->sets[pu->set];
+      if (set && set->descs.dev) {
+         desc_gpu =
+            set->descs.dev + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
+      } else if (desc_state->active_model == PANVK_DESCRIPTOR_MODEL_BUFFERS) {
+         uint64_t base = desc_state->descriptor_buffers[pu->set].dev_addr;
+         if (base)
+            desc_gpu = base + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
+      }
+
+      if (desc_gpu) {
+         cs_move64_to(b, desc_addr, desc_gpu);
+      } else if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         /* Inherited secondary command buffer: resolve set address from SRT. */
+         struct cs_index srt = is_fs ? cs_sr_reg64(b, IDVS, FRAGMENT_SRT)
+                                     : cs_sr_reg64(b, IDVS, VERTEX_SRT);
+         cs_move_reg64(b, desc_addr, srt);
+         cs_move32_to(b, tmp_mask, 0x00ffffffu);
+         cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
+         cs_load64_to(b, desc_addr, desc_addr, (pu->set + 1) * 16);
+         cs_flush_loads(b);
+         cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
+         if (pu->desc_idx)
+            cs_add_imm64(b, desc_addr, desc_addr,
+                         (int32_t)((uint32_t)pu->desc_idx *
+                                   PANVK_DESCRIPTOR_SIZE));
+      } else {
+         continue;
+      }
+
+      cs_load32_to(b, desc_type, desc_addr, 0);
+      cs_load32_to(b, buf_size, desc_addr, 4);
+      cs_load64_to(b, ubo_ptr, desc_addr, 8);
+      cs_flush_loads(b);
+
+      /* Verify MALI_DESCRIPTOR_TYPE_BUFFER (low 4 bits == 1). */
+      cs_move32_to(b, tmp_mask, 0xfu);
+      cs_and32(b, desc_type, desc_type, tmp_mask);
+      cs_add_imm32(b, desc_type, desc_type, -(int32_t)MALI_DESCRIPTOR_TYPE_BUFFER);
+      cs_if(b, MALI_CS_CONDITION_EQUAL, desc_type) {
+         const uint32_t total_bytes = (uint32_t)pu->qword_count * 8u;
+         const uint32_t end_bytes = (uint32_t)pu->ubo_offset + total_bytes;
+         const uint32_t dst_base = (uint32_t)pu->fau_offset * 8u;
+
+         /* Fast path: entire pushed span fits inside the bound UBO range.
+          * Copy in 32-byte (8x32-bit reg) bursts using scratch regs 8..15. */
+         cs_add_imm32(b, rem_size, buf_size, -(int32_t)end_bytes);
+         cs_if(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
+            for (uint32_t off = 0; off < total_bytes; off += 32) {
+               uint32_t chunk = MIN2(32u, total_bytes - off);
+               uint32_t nwords = chunk / 4;
+               struct cs_index data = cs_scratch_reg_tuple(b, 8, nwords);
+               cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
+                          pu->ubo_offset + off);
+               cs_flush_loads(b);
+               for (uint32_t r = 0; r < repeat_count; r++)
+                  cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                           r * repeat_stride + dst_base + off);
+            }
+         } cs_else(b) {
+            /* Partial-OOB robustness fallback: copy each in-bounds 16B chunk
+             * and leave out-of-bounds FAU slots at their zero-initialized value. */
+            for (uint32_t off = 0; off < total_bytes; off += 16) {
+               uint32_t chunk = MIN2(16u, total_bytes - off);
+               uint32_t nwords = chunk / 4;
+               uint32_t chunk_end = (uint32_t)pu->ubo_offset + off + chunk;
+               cs_add_imm32(b, rem_size, buf_size, -(int32_t)chunk_end);
+               cs_if(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
+                  struct cs_index data = cs_scratch_reg_tuple(b, 8, nwords);
+                  cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
+                             pu->ubo_offset + off);
+                  cs_flush_loads(b);
+                  for (uint32_t r = 0; r < repeat_count; r++)
+                     cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                              r * repeat_stride + dst_base + off);
+               }
+            }
+         }
+      }
+   }
+
+   cs_flush_stores(b);
+#endif
+}
+
 static VkResult
 prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
                       const struct panvk_draw_info *draw,
@@ -2493,6 +2609,11 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    VkResult result;
+
+   if (vs->fau.push_ubo_count && vs_desc_dirty(cmdbuf))
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   if (fs && fs->fau.push_ubo_count && fs_desc_dirty(cmdbuf))
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
 
    uint32_t vs_repeat_count = 1;
    if (draw->indirect.buffer_dev_addr) {
@@ -2513,6 +2634,10 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          return result;
       cmdbuf->state.gfx.vs.push_uniforms = push_uniforms.gpu;
 
+      if (vs->fau.push_ubo_count)
+         emit_fau_push_ubos(cmdbuf, b, vs, push_uniforms.gpu, vs_repeat_count,
+                            false);
+
       cs_update_vt_ctx(b) {
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_FAU),
                       cmdbuf->state.gfx.vs.push_uniforms |
@@ -2530,6 +2655,9 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          if (result != VK_SUCCESS)
             return result;
          cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
+
+         if (fs->fau.push_ubo_count)
+            emit_fau_push_ubos(cmdbuf, b, fs, push_uniforms.gpu, 1, true);
 
          if (cmdbuf->state.gfx.fs.stats_active &&
              cmdbuf->state.pipeline_stats.inherited &&

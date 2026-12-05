@@ -13,6 +13,7 @@
 #include "util/os_time.h"
 
 #include "panvk_kbase_device.h"
+#include "panvk_kbase_dvfs.h"
 #include "panvk_event.h"
 
 #include "vk_sync_timeline.h"
@@ -290,6 +291,13 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
                          " expect=%" PRIu64 " fd=%d\n",
                  seqno_va, expect, kcpu_probe_fd);
       }
+   }
+
+   {
+      struct panvk_physical_device *phys_dev =
+         to_panvk_physical_device(dev->vk.physical);
+      if (phys_dev->kbase_dvfs)
+         panvk_kbase_dvfs_notify_active(phys_dev->kbase_dvfs);
    }
 
    while (kbase_csf_submit(submit, count)) {

@@ -799,6 +799,178 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
             nir_metadata_control_flow, shader);
 }
 
+#if PAN_ARCH >= 10
+struct fau_push_ubo_cand {
+   uint8_t set;
+   uint16_t desc_idx;
+   uint16_t min_qw;
+   uint16_t max_qw;
+   uint32_t load_count;
+};
+
+struct fau_push_ubo_collect {
+   struct fau_push_ubo_cand cands[16];
+   uint32_t count;
+};
+
+static bool
+collect_fau_push_ubo(struct nir_builder *b, nir_intrinsic_instr *intr,
+                     void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+
+   if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+      return false;
+
+   if (intr->def.bit_size < 32)
+      return false;
+
+   uint32_t handle = nir_src_as_uint(intr->src[0]);
+   uint32_t table = handle >> 24;
+   uint32_t desc_idx = handle & 0xffffffu;
+
+   /* Only standard user descriptor sets (tables 1..MAX_SETS).
+    * Table 0 holds dynamic buffers; table 62 holds IUBs/resource tables. */
+   if (table < 1 || table > MAX_SETS || desc_idx > UINT16_MAX)
+      return false;
+
+   uint32_t offset = nir_src_as_uint(intr->src[1]);
+   uint32_t bytes = (intr->def.bit_size / 8) * intr->def.num_components;
+   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 384)
+      return false;
+
+   uint8_t set = (uint8_t)(table - 1);
+   uint16_t min_qw = (uint16_t)(offset / 8);
+   uint16_t max_qw = (uint16_t)DIV_ROUND_UP(offset + bytes, 8);
+
+   struct fau_push_ubo_collect *c = data;
+   for (uint32_t i = 0; i < c->count; i++) {
+      if (c->cands[i].set == set && c->cands[i].desc_idx == desc_idx) {
+         c->cands[i].min_qw = MIN2(c->cands[i].min_qw, min_qw);
+         c->cands[i].max_qw = MAX2(c->cands[i].max_qw, max_qw);
+         c->cands[i].load_count++;
+         return false;
+      }
+   }
+
+   if (c->count < ARRAY_SIZE(c->cands)) {
+      c->cands[c->count++] = (struct fau_push_ubo_cand){
+         .set = set,
+         .desc_idx = (uint16_t)desc_idx,
+         .min_qw = min_qw,
+         .max_qw = max_qw,
+         .load_count = 1,
+      };
+   }
+   return false;
+}
+
+static bool
+rewrite_fau_push_ubo(struct nir_builder *b, nir_intrinsic_instr *intr,
+                     void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+
+   if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+      return false;
+
+   if (intr->def.bit_size < 32)
+      return false;
+
+   uint32_t handle = nir_src_as_uint(intr->src[0]);
+   uint32_t table = handle >> 24;
+   uint32_t desc_idx = handle & 0xffffffu;
+   if (table < 1 || table > MAX_SETS || desc_idx > UINT16_MAX)
+      return false;
+
+   uint32_t offset = nir_src_as_uint(intr->src[1]);
+   uint32_t bytes = (intr->def.bit_size / 8) * intr->def.num_components;
+   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 384)
+      return false;
+
+   uint8_t set = (uint8_t)(table - 1);
+   const struct panvk_shader_variant *shader = data;
+
+   for (uint32_t i = 0; i < shader->fau.push_ubo_count; i++) {
+      const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[i];
+      uint32_t pu_end = (uint32_t)pu->ubo_offset + (uint32_t)pu->qword_count * 8u;
+      if (pu->set == set && pu->desc_idx == desc_idx &&
+          offset >= pu->ubo_offset && offset + bytes <= pu_end) {
+         uint32_t fau_byte_off =
+            (uint32_t)pu->fau_offset * FAU_WORD_SIZE + (offset - pu->ubo_offset);
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def *val = nir_load_push_constant(
+            b, intr->def.num_components, intr->def.bit_size,
+            nir_imm_int(b, fau_byte_off), .base = 0, .range = 0);
+         nir_def_replace(&intr->def, val);
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static void
+lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
+{
+#if PAN_ARCH < 11
+   return;
+#endif
+   if (!PANVK_PERF(CSF_FAU_PUSH_UBO))
+      return;
+
+   if (nir->info.stage != MESA_SHADER_VERTEX &&
+       nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+
+   /* Reserve 8 FAU slots (16 32-bit words) for compiler-promoted immediates. */
+   const uint32_t max_fau = FAU_WORD_COUNT - 8;
+   if (shader->fau.total_count >= max_fau)
+      return;
+
+   struct fau_push_ubo_collect col = {0};
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, collect_fau_push_ubo,
+            nir_metadata_all, &col);
+   if (col.count == 0)
+      return;
+
+   for (uint32_t i = 0;
+        i < col.count && shader->fau.push_ubo_count < PANVK_MAX_FAU_PUSH_UBOS;
+        i++) {
+      const struct fau_push_ubo_cand *cand = &col.cands[i];
+      /* Align start down to 16 bytes (2 qwords) and end up to 16 bytes so
+       * UBO size (which is always 16-byte aligned in MALI_BUFFER) aligns with
+       * CSF 16-byte chunk copies for exact robustBufferAccess behavior. */
+      uint16_t start_qw = cand->min_qw & ~1u;
+      uint16_t end_qw = ALIGN_POT(cand->max_qw, 2);
+      uint32_t qwords = end_qw - start_qw;
+      if (qwords == 0 || qwords > 44)
+         continue;
+      if (shader->fau.total_count + qwords > max_fau)
+         continue;
+
+      struct panvk_fau_push_ubo *pu =
+         &shader->fau.push_ubos[shader->fau.push_ubo_count++];
+      *pu = (struct panvk_fau_push_ubo){
+         .set = cand->set,
+         .fau_offset = (uint8_t)shader->fau.total_count,
+         .qword_count = (uint8_t)qwords,
+         .desc_idx = cand->desc_idx,
+         .ubo_offset = (uint16_t)(start_qw * 8u),
+      };
+      shader->fau.push_ubo_set_mask |= (uint8_t)BITFIELD_BIT(cand->set);
+      shader->fau.total_count += qwords;
+   }
+
+   if (shader->fau.push_ubo_count > 0) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, rewrite_fau_push_ubo,
+               nir_metadata_control_flow, shader);
+   }
+}
+#endif
+
 struct lower_ycbcr_state {
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
@@ -1037,6 +1209,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, &lower_sysvals_ctx);
 
    lower_load_push_consts(nir, shader);
+#if PAN_ARCH >= 10
+   lower_fau_push_ubos(nir, shader);
+#endif
 
    /* Reserve sysvals/push-const, the compiler may fill the remaining space with
     * promoted constants. */
@@ -1209,6 +1384,12 @@ panvk_shader_upload(struct panvk_device *dev,
 
    if (!shader->bin_size)
       return VK_SUCCESS;
+
+   const unsigned printf_fau_idx =
+      offsetof(struct panvk_common_sysvals, common.printf_buffer_address) /
+      FAU_WORD_SIZE;
+   if (BITSET_TEST(shader->fau.used_sysvals, printf_fau_idx))
+      p_atomic_set(&dev->printf.used, true);
 
    shader->code_mem = panvk_pool_upload_aligned(
       &dev->mempools.exec, shader->bin_ptr, shader->bin_size, 128);
