@@ -2609,6 +2609,12 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
       cs_load64_to(b, ubo_ptr, desc_addr, 8);
       cs_flush_loads(b);
 
+      /* Clamp buf_size >= 2 GiB (negative as int32) to INT32_MAX so signed
+       * 32-bit GEQUAL range checks stay exact for the full unsigned range. */
+      cs_if(b, MALI_CS_CONDITION_LESS, buf_size) {
+         cs_move32_to(b, buf_size, 0x7fffffffu);
+      }
+
       /* Verify MALI_DESCRIPTOR_TYPE_BUFFER (low 4 bits == 1). */
       cs_move32_to(b, tmp_mask, 0xfu);
       cs_and32(b, desc_type, desc_type, tmp_mask);
@@ -2617,6 +2623,10 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          const uint32_t total_bytes = (uint32_t)pu->qword_count * 8u;
          const uint32_t end_bytes = (uint32_t)pu->ubo_offset + total_bytes;
          const uint32_t dst_base = (uint32_t)pu->fau_offset * 8u;
+         const bool wide_repeat =
+            repeat_count > 1 &&
+            ((uint64_t)(repeat_count - 1) * repeat_stride + dst_base +
+             total_bytes) > 32767ull;
 
          /* Fast path: entire pushed span fits inside the bound UBO range.
           * Copy in 32-byte (8x32-bit reg) bursts using scratch regs 8..15. */
@@ -2629,9 +2639,20 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
                           pu->ubo_offset + off);
                cs_flush_loads(b);
-               for (uint32_t r = 0; r < repeat_count; r++)
-                  cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
-                           r * repeat_stride + dst_base + off);
+               if (!wide_repeat) {
+                  for (uint32_t r = 0; r < repeat_count; r++)
+                     cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                              (int32_t)(r * repeat_stride + dst_base + off));
+               } else {
+                  for (uint32_t r = 0; r < repeat_count; r++) {
+                     cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                              (int32_t)(dst_base + off));
+                     if (r + 1 < repeat_count)
+                        cs_add_imm64(b, fau_dst, fau_dst,
+                                     (int32_t)repeat_stride);
+                  }
+                  cs_move64_to(b, fau_dst, push_uniforms_gpu);
+               }
             }
          } cs_else(b) {
             /* Partial-OOB robustness fallback: copy each in-bounds 16B chunk
@@ -2646,9 +2667,20 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                   cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
                              pu->ubo_offset + off);
                   cs_flush_loads(b);
-                  for (uint32_t r = 0; r < repeat_count; r++)
-                     cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
-                              r * repeat_stride + dst_base + off);
+                  if (!wide_repeat) {
+                     for (uint32_t r = 0; r < repeat_count; r++)
+                        cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                                 (int32_t)(r * repeat_stride + dst_base + off));
+                  } else {
+                     for (uint32_t r = 0; r < repeat_count; r++) {
+                        cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                                 (int32_t)(dst_base + off));
+                        if (r + 1 < repeat_count)
+                           cs_add_imm64(b, fau_dst, fau_dst,
+                                        (int32_t)repeat_stride);
+                     }
+                     cs_move64_to(b, fau_dst, push_uniforms_gpu);
+                  }
                }
             }
          }
@@ -3164,7 +3196,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP);
 #if PAN_ARCH >= 13
-   dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+   dcd2_dirty |= gfx_state_dirty(cmdbuf, OQ) ||
+                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_WRITE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_COMPARE_OP) ||

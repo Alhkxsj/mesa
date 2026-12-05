@@ -453,6 +453,7 @@ void GENX(pan_align_fb_tiling_area)(struct pan_fb_layout *fb,
                                     const struct pan_fb_store *store);
 
 void GENX(pan_fb_fold_resolve_into_store)(const struct pan_fb_layout *fb,
+                                          uint8_t fb_sample_count,
                                           struct pan_fb_resolve *resolve,
                                           struct pan_fb_store *store);
 #endif

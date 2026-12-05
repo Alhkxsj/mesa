@@ -253,18 +253,19 @@ fold_resolve_into_store_target(enum pipe_format format,
 
 void
 GENX(pan_fb_fold_resolve_into_store)(const struct pan_fb_layout *fb,
+                                     uint8_t fb_sample_count,
                                      struct pan_fb_resolve *resolve,
                                      struct pan_fb_store *store)
 {
-   if (fb->sample_count == 1)
+   if (fb_sample_count <= 1)
       return;
 
-   fold_resolve_into_store_target(fb->z_format, fb->sample_count,
+   fold_resolve_into_store_target(fb->z_format, fb_sample_count,
                                   PAN_FB_RESOLVE_Z, &resolve->z, &store->zs);
-   fold_resolve_into_store_target(fb->s_format, fb->sample_count,
+   fold_resolve_into_store_target(fb->s_format, fb_sample_count,
                                   PAN_FB_RESOLVE_S, &resolve->s, &store->s);
    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
-      fold_resolve_into_store_target(fb->rt_formats[rt], fb->sample_count,
+      fold_resolve_into_store_target(fb->rt_formats[rt], fb_sample_count,
                                      PAN_FB_RESOLVE_RT(rt),
                                      &resolve->rts[rt], &store->rts[rt]);
    }
@@ -316,7 +317,7 @@ GENX(pan_fill_fb_info)(const struct pan_fb_desc_info *info,
       .sample_positions = info->sample_pos_array_pointer,
       .sprite_coord_origin = info->sprite_coord_origin_max_y,
       .first_provoking_vertex = info->provoking_vertex_first,
-      .allow_hsr_prepass = info->provoking_vertex_first,
+      .allow_hsr_prepass = info->allow_hsr_prepass,
    };
 
    /* There are cases where we only want to fill out a partial fb_info */

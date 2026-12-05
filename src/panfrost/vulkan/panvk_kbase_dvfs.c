@@ -562,16 +562,21 @@ kbase_powerd_spawn(void)
 
    pid_t pid;
    int rc = posix_spawn(&pid, path, &fa, &attr, argv, envp);
-   if (rc == 0) {
-      /* The arbiter binds its name, forks to detach and exits the first
-       * process right away; reap it so we never leave a zombie. */
-      int st;
-      while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-         ;
+   bool ok = (rc == 0);
+   if (ok) {
+      /* The arbiter probes hardware, binds its name, forks to detach and exits
+       * the first process right away; reap it so we never leave a zombie. */
+      int st = 0;
+      pid_t w;
+      do {
+         w = waitpid(pid, &st, 0);
+      } while (w < 0 && errno == EINTR);
+      if (w > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0))
+         ok = false;
    }
    posix_spawnattr_destroy(&attr);
    posix_spawn_file_actions_destroy(&fa);
-   return rc == 0;
+   return ok;
 }
 
 static bool
@@ -621,8 +626,11 @@ kbase_powerd_send(struct panvk_kbase_dvfs_state *state, uint64_t idle_us)
       .frame_us_ema = __atomic_load_n(&state->ema_frame_us, __ATOMIC_RELAXED),
       .idle_us = idle_us,
    };
-   if (send(state->sock, &s, sizeof(s), MSG_NOSIGNAL) == (ssize_t)sizeof(s))
+   ssize_t sent = send(state->sock, &s, sizeof(s), MSG_NOSIGNAL | MSG_DONTWAIT);
+   if (sent == (ssize_t)sizeof(s))
       return true;
+   if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+      return false;
 
    /* Arbiter went away (its guardian restored the baseline). Reconnect, and
     * respawn if needed, on the next sample. */
@@ -654,15 +662,15 @@ kbase_power_client_thread(void *arg)
       pthread_mutex_lock(&state->power_lock);
       if (sent && idle_us >= KBASE_POWER_IDLE_PARK_US) {
          /* The arbiter has dropped our vote; sleep until the next submit
-          * instead of waking every tick. */
-         __atomic_store_n(&state->client_parked, true, __ATOMIC_RELEASE);
-         /* Re-check to close the race with a concurrent notify_active(). */
-         last = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_RELAXED);
+          * instead of waking every tick. Use SEQ_CST Dekker ordering against
+          * notify_active() so ARM64 cannot reorder store-parked past load-submit. */
+         __atomic_store_n(&state->client_parked, true, __ATOMIC_SEQ_CST);
+         last = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_SEQ_CST);
          now_t = kbase_dvfs_now_ticks();
          uint64_t recheck_us =
             (last != 0 && now_t > last) ? kbase_dvfs_ticks_to_us(now_t - last) : 0;
          if (recheck_us < KBASE_POWER_IDLE_PARK_US)
-            __atomic_store_n(&state->client_parked, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&state->client_parked, false, __ATOMIC_SEQ_CST);
          continue;
       }
 
@@ -1005,12 +1013,13 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
       return;
 
    __atomic_store_n(&state->last_submit_ticks, kbase_dvfs_now_ticks(),
-                    __ATOMIC_RELAXED);
+                    __ATOMIC_SEQ_CST);
    __atomic_fetch_add(&state->submit_counter, 1, __ATOMIC_RELAXED);
 
-   /* Hot path: two relaxed atomics and one acquire load while busy. */
+   /* Hot path: SEQ_CST pair prevents missed wakeup on ARM64 when client_thread
+    * transitions to parked concurrently. */
    bool wake = __atomic_load_n(&state->arbiter_enabled, __ATOMIC_RELAXED) &&
-               __atomic_load_n(&state->client_parked, __ATOMIC_ACQUIRE);
+               __atomic_load_n(&state->client_parked, __ATOMIC_SEQ_CST);
    if (likely(!wake && state->hysteresis_ns == 0))
       return;
 
@@ -1043,8 +1052,10 @@ kbase_dvfs_stop(struct panvk_kbase_dvfs_state *state, bool join)
 
    bool locked = join ? pthread_mutex_lock(&state->power_lock) == 0
                       : pthread_mutex_trylock(&state->power_lock) == 0;
-   state->power_stop = true;
-   pthread_cond_broadcast(&state->power_cond);
+   if (locked) {
+      state->power_stop = true;
+      pthread_cond_broadcast(&state->power_cond);
+   }
    bool join_client = state->client_thread_started;
    bool join_power = state->power_thread_started;
    if (locked)
@@ -1059,7 +1070,7 @@ kbase_dvfs_stop(struct panvk_kbase_dvfs_state *state, bool join)
       state->power_thread_started = false;
    }
 
-   if (state->power_always_on || state->active_lock_held) {
+   if ((join || locked) && (state->power_always_on || state->active_lock_held)) {
       state->power_always_on = false;
       kbase_restore_power_policy_if_last(state);
    }

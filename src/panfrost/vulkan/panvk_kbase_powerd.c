@@ -14,11 +14,14 @@
  *  - Spawned on demand by the driver, exits after an idle grace period.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "panvk_kbase_power_proto.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -51,10 +54,13 @@
 #define MAX_OPPS         64u
 #define MAX_DDR_FREQS    32u
 #define MAX_CLIENTS      64u
+#define MAX_PER_PID      8u
 #define TICK_MS          80
 #define IDLE_DECAY_US    250000ull
 #define REFRESH_MS       500
 #define EXIT_GRACE_MS    10000
+#define THERM_CAP_T4_MC  78000
+#define THERM_CAP_T3_MC  85000
 
 struct tier {
    uint32_t opp_idx;
@@ -72,7 +78,9 @@ struct client {
    uint32_t cool_streak;
    bool have_sample;
    bool fresh;          /* new sample since last tick */
+   bool ticked_now;     /* already ticked on immediate transition this wakeup */
    uint64_t last_sample_ms;
+   uint64_t last_present_ms;
    struct panvk_power_sample last;
    uint64_t prev_submits;
    uint64_t prev_presents;
@@ -84,11 +92,16 @@ static struct {
    uint64_t ddr_max_hz;
    bool have_ddr;
    bool have_ged_hal;
+   char thermal_zone_dir[128];
 
    /* What we last wrote (applied state). */
    uint32_t cur_tier;
    uint64_t cur_ddr_hz;
+   uint32_t cur_pid;
    bool ged_ioctl_boosted;
+
+   struct sockaddr_un sock_addr;
+   socklen_t sock_alen;
 
    struct client clients[MAX_CLIENTS];
    unsigned nclients;
@@ -347,6 +360,40 @@ init_platform(void)
       else
          t->ddr_hz = nearest_ddr(ddr, ddr_count, target_ddr[i]);
    }
+
+   /* Discover readable SoC max thermal zone for thermal ceiling backoff. */
+   DIR *td = opendir("/sys/class/thermal");
+   if (td) {
+      struct dirent *de;
+      while ((de = readdir(td)) != NULL) {
+         if (strncmp(de->d_name, "thermal_zone", 12) != 0)
+            continue;
+         char zdir[128], ztype[64];
+         snprintf(zdir, sizeof(zdir), "/sys/class/thermal/%s", de->d_name);
+         if (sysfs_read(zdir, "type", ztype, sizeof(ztype)) &&
+             !strcmp(ztype, "soc_max")) {
+            snprintf(g.thermal_zone_dir, sizeof(g.thermal_zone_dir), "%s", zdir);
+            break;
+         }
+      }
+      closedir(td);
+   }
+}
+
+static int
+read_soc_temp_mc(void)
+{
+   if (!g.thermal_zone_dir[0])
+      return -1;
+   char buf[32];
+   if (!sysfs_read(g.thermal_zone_dir, "temp", buf, sizeof(buf)))
+      return -1;
+   char *end = NULL;
+   errno = 0;
+   long v = strtol(buf, &end, 10);
+   if (errno || end == buf || v <= 0 || v > 150000)
+      return -1;
+   return (int)v;
 }
 
 /* Hardware baseline == what the platform does with no PanVK client. */
@@ -398,17 +445,24 @@ apply_tier(uint32_t tier, uint64_t ddr_hz, uint32_t pid)
    logmsg(LOG_INFO, "tier %u -> %u (opp %u, dcs %d, ddr %" PRIu64 ")",
           g.cur_tier, tier, t->opp_idx, t->dcs_enable, g.cur_ddr_hz);
    g.cur_tier = tier;
+   g.cur_pid = pid;
 }
 
 /* Android vendor daemons (e.g. OPlus urcc-service) periodically reset these
- * nodes; re-assert only what was clobbered below the current tier. */
+ * nodes; re-assert only what was clobbered below the current tier, and never
+ * fight thermal throttling when the SoC is already hot. */
 static void
 refresh_if_clobbered(void)
 {
    if (g.cur_tier == 0)
       return;
+   int temp_mc = read_soc_temp_mc();
+   if (temp_mc >= THERM_CAP_T4_MC)
+      return;
    const struct tier *t = &g.tiers[g.cur_tier];
    uint64_t v;
+   if (g.cur_tier == NUM_TIERS - 1)
+      ged_set_boost(true, g.cur_pid);
    if (g.have_ddr && g.cur_ddr_hz > 0 &&
        sysfs_read_u64(DVFSRC_USER, "set_freq", &v) && v < g.cur_ddr_hz)
       write_u64(DVFSRC_USER, "set_freq", g.cur_ddr_hz);
@@ -433,48 +487,73 @@ read_gpu_loading(void)
    return (int)v;
 }
 
+static bool
+ema_in_clean_cap_band(uint64_t ema)
+{
+   /* Steady VSync / FPS-cap bands: 60/90/120 FPS (<=17.2 ms), 45 FPS
+    * (~22.2 ms), 40 FPS (~25.0 ms), 30 FPS (~33.3 ms). */
+   return ema <= 17200ull ||
+          (ema >= 21500ull && ema <= 23200ull) ||
+          (ema >= 24200ull && ema <= 26000ull) ||
+          (ema >= 32000ull && ema <= 35000ull);
+}
+
 static void
-client_tick(struct client *c, int loading)
+client_tick(struct client *c, int loading, int temp_mc, uint64_t now)
 {
    if (!c->have_sample)
       return;
    const struct panvk_power_sample *s = &c->last;
 
-   uint64_t sub_delta = c->fresh ? s->submits - c->prev_submits : 0;
-   uint64_t pres_delta = c->fresh ? s->presents - c->prev_presents : 0;
+   uint64_t sub_delta =
+      (c->fresh && s->submits >= c->prev_submits) ? (s->submits - c->prev_submits) : 0;
+   uint64_t pres_delta =
+      (c->fresh && s->presents >= c->prev_presents) ? (s->presents - c->prev_presents) : 0;
    c->prev_submits = s->submits;
    c->prev_presents = s->presents;
    c->fresh = false;
 
-   /* Idle decay: no submit for >= 250 ms releases this client's vote. Clients
-    * stream samples every tick while busy, so silence for longer than the
-    * decay window also means idle (or a wedged client thread). */
-   if (s->idle_us >= IDLE_DECAY_US ||
-       now_ms() - c->last_sample_ms >= IDLE_DECAY_US / 1000ull * 2) {
+   /* Extrapolate idle time by elapsed ms since the last sample so silent
+    * clients release their vote right at IDLE_DECAY_US (250 ms). */
+   uint64_t silence_us =
+      (now > c->last_sample_ms) ? ((now - c->last_sample_ms) * 1000ull) : 0;
+   uint64_t eff_idle_us = s->idle_us + silence_us;
+   if (eff_idle_us >= IDLE_DECAY_US) {
       c->tier = 0;
       c->cool_streak = 0;
       return;
    }
 
+   uint32_t eff_max = c->max_tier;
+   if (c->profile != PANVK_POWER_PROFILE_MAX && temp_mc > 0) {
+      if (temp_mc >= THERM_CAP_T3_MC && eff_max > 3)
+         eff_max = 3;
+      else if (temp_mc >= THERM_CAP_T4_MC && eff_max > 4)
+         eff_max = 4;
+   }
+
    if (c->tier == 0) {
       /* (Re)activation: max locks peak; adaptive profiles start at T3, the
        * first all-cores tier below the voltage cliff. */
-      c->tier = c->profile == PANVK_POWER_PROFILE_MAX ? c->max_tier
-                                                       : (c->max_tier < 3 ? c->max_tier : 3);
+      c->tier = c->profile == PANVK_POWER_PROFILE_MAX ? eff_max
+                                                       : (eff_max < 3 ? eff_max : 3);
       c->cool_streak = 0;
       return;
    }
    if (c->profile == PANVK_POWER_PROFILE_MAX) {
-      c->tier = c->max_tier;
+      c->tier = eff_max;
       return;
    }
 
    uint64_t ema = s->frame_us_ema;
    uint32_t target = c->tier;
-   bool paced = pres_delta > 0 && ema >= 6000;
+   /* Sliding 250 ms window eliminates the 80 ms client/tick beat-frequency
+    * jitter where a 60 FPS game temporarily saw pres_delta == 0. */
+   bool paced = c->last_present_ms != 0 && now >= c->last_present_ms &&
+                (now - c->last_present_ms) <= 250ull && ema >= 6000ull;
    if (!paced) {
       /* Unthrottled / headless / compute: ramp fast. */
-      if (loading >= 55 || (loading < 0 && sub_delta >= 4) || sub_delta >= 8) {
+      if (loading >= 55 || (loading <= 0 && sub_delta >= 4) || sub_delta >= 8) {
          target = c->tier + 2;
          c->cool_streak = 0;
       } else if (loading >= 0 && loading <= 30 && sub_delta <= 2) {
@@ -486,15 +565,18 @@ client_tick(struct client *c, int loading)
          c->cool_streak = 0;
       }
    } else {
-      /* Paced: ramp when missing 60 FPS, cool only when comfortably on time. */
-      if (loading >= 85 || ema > 22000) {
+      /* Paced gaming/UI: respect 30/40/45/60/90/120 FPS caps instead of
+       * locking capped games to T6, while still ramping when GPU load is high
+       * or frame times miss their VSync band. */
+      bool clean_cap = ema_in_clean_cap_band(ema);
+      if (loading >= 85 || (loading <= 0 && ema > 35000ull)) {
          target = c->tier + 2;
          c->cool_streak = 0;
-      } else if (loading >= 70 || ema > 17500) {
+      } else if (loading >= 70 || (loading <= 0 && !clean_cap && ema > 17500ull)) {
          target = c->tier + 1;
          c->cool_streak = 0;
-      } else if (ema <= 17200 && (loading < 0 || loading <= 45) &&
-                 sub_delta <= pres_delta * 3 + 2) {
+      } else if (clean_cap && (loading <= 45) &&
+                 sub_delta <= (pres_delta ? pres_delta * 3 + 2 : 5)) {
          if (++c->cool_streak >= 6) {
             target = c->tier > 1 ? c->tier - 1 : 1;
             c->cool_streak = 0;
@@ -503,7 +585,7 @@ client_tick(struct client *c, int loading)
          c->cool_streak = 0;
       }
    }
-   c->tier = target > c->max_tier ? c->max_tier : target;
+   c->tier = target > eff_max ? eff_max : target;
 }
 
 static void
@@ -554,8 +636,19 @@ start_guardian(int listen_fd)
          n = read(p[0], &c, 1);
       } while (n < 0 && errno == EINTR);
       if (n <= 0 || c != 'q') {
+         /* Claim the abstract socket name before touching hardware so we never
+          * clobber a freshly respawned arbiter that already took ownership. */
+         int probe = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+         if (probe >= 0 &&
+             bind(probe, (struct sockaddr *)&g.sock_addr, g.sock_alen) < 0 &&
+             errno == EADDRINUSE) {
+            close(probe);
+            _exit(0);
+         }
          logmsg(LOG_WARNING, "arbiter died unexpectedly, restoring baseline");
          restore_baseline();
+         if (probe >= 0)
+            close(probe);
       }
       _exit(0);
    }
@@ -593,32 +686,70 @@ drop_client(unsigned i)
 }
 
 static bool
-read_client(struct client *c)
+read_client(struct client *c, uint64_t now)
 {
-   struct panvk_power_sample s;
-   ssize_t n = recv(c->fd, &s, sizeof(s), MSG_DONTWAIT);
-   if (n == 0)
-      return false;
-   if (n < 0)
-      return errno == EAGAIN || errno == EINTR;
-   if ((size_t)n < sizeof(s) || s.magic != PANVK_POWER_MAGIC ||
-       s.version != PANVK_POWER_VERSION)
+   /* Drain all queued SEQPACKET samples so a busy client never falls behind. */
+   for (;;) {
+      struct panvk_power_sample s;
+      ssize_t n = recv(c->fd, &s, sizeof(s), MSG_DONTWAIT | MSG_TRUNC);
+      if (n == 0)
+         return false;
+      if (n < 0)
+         return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+      if ((size_t)n != sizeof(s) || s.size != sizeof(s) ||
+          s.magic != PANVK_POWER_MAGIC || s.version != PANVK_POWER_VERSION)
+         return false;
+
+      if (!c->have_sample) {
+         c->prev_submits = s.submits;
+         c->prev_presents = s.presents;
+         if (s.presents > 0)
+            c->last_present_ms = now;
+         logmsg(LOG_INFO, "client pid %u connected (profile %u)", c->pid,
+                s.profile);
+      } else if (s.presents > c->last.presents) {
+         c->last_present_ms = now;
+      }
+      c->profile = s.profile <= PANVK_POWER_PROFILE_MAX ? s.profile
+                                                         : PANVK_POWER_PROFILE_AUTO;
+      c->flags = s.flags;
+      c->max_tier = c->profile == PANVK_POWER_PROFILE_BALANCED ? 4 : NUM_TIERS - 1;
+      c->last = s;
+      c->have_sample = true;
+      c->fresh = true;
+      c->last_sample_ms = now;
+   }
+}
+
+static bool
+accept_client(int lfd)
+{
+   int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+   if (cfd < 0)
       return false;
 
-   if (!c->have_sample) {
-      c->pid = s.pid;
-      c->prev_submits = s.submits;
-      c->prev_presents = s.presents;
-      logmsg(LOG_INFO, "client pid %u connected (profile %u)", s.pid, s.profile);
+   struct ucred cred;
+   socklen_t clen = sizeof(cred);
+   if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0 ||
+       (cred.uid != geteuid() && cred.uid != 0)) {
+      close(cfd);
+      return false;
    }
-   c->profile = s.profile <= PANVK_POWER_PROFILE_MAX ? s.profile
-                                                      : PANVK_POWER_PROFILE_AUTO;
-   c->flags = s.flags;
-   c->max_tier = c->profile == PANVK_POWER_PROFILE_BALANCED ? 4 : NUM_TIERS - 1;
-   c->last = s;
-   c->have_sample = true;
-   c->fresh = true;
-   c->last_sample_ms = now_ms();
+
+   unsigned same_pid = 0;
+   for (unsigned i = 0; i < g.nclients; i++) {
+      if (g.clients[i].pid == (uint32_t)cred.pid)
+         same_pid++;
+   }
+   if (g.nclients >= MAX_CLIENTS || same_pid >= MAX_PER_PID) {
+      close(cfd);
+      return false;
+   }
+
+   g.clients[g.nclients++] = (struct client){
+      .fd = cfd,
+      .pid = (uint32_t)cred.pid,
+   };
    return true;
 }
 
@@ -644,19 +775,26 @@ main(int argc, char **argv)
          close(fd);
    }
 
+   /* Probe hardware BEFORE bind/daemonize so unsupported or unwritable
+    * platforms exit non-zero immediately without spawning a dead daemon. */
+   init_platform();
+   if (!g.have_ged_hal && !g.have_ddr)
+      return 1;
+
    int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
    if (lfd < 0)
       return 1;
    const char *sock_name = getenv("PANVK_KBASE_POWERD_SOCKET");
    if (!sock_name || !sock_name[0])
       sock_name = PANVK_POWER_SOCKET_NAME;
-   struct sockaddr_un addr = { .sun_family = AF_UNIX };
+   g.sock_addr = (struct sockaddr_un){ .sun_family = AF_UNIX };
    size_t nlen = strlen(sock_name);
-   if (nlen >= sizeof(addr.sun_path) - 1)
-      nlen = sizeof(addr.sun_path) - 2;
-   memcpy(addr.sun_path + 1, sock_name, nlen);
-   socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
-   if (bind(lfd, (struct sockaddr *)&addr, alen) < 0)
+   if (nlen >= sizeof(g.sock_addr.sun_path) - 1)
+      nlen = sizeof(g.sock_addr.sun_path) - 2;
+   memcpy(g.sock_addr.sun_path + 1, sock_name, nlen);
+   g.sock_alen =
+      (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
+   if (bind(lfd, (struct sockaddr *)&g.sock_addr, g.sock_alen) < 0)
       return errno == EADDRINUSE ? 0 : 1; /* another arbiter owns the name */
    if (listen(lfd, 16) < 0)
       return 1;
@@ -688,11 +826,6 @@ main(int argc, char **argv)
    sigaction(SIGTERM, &sa, NULL);
    sigaction(SIGINT, &sa, NULL);
 
-   init_platform();
-   if (!g.have_ged_hal && !g.have_ddr) {
-      logmsg(LOG_NOTICE, "no writable MTK GED/DVFSRC nodes, exiting");
-      return 0;
-   }
    /* Never trust leftover state (e.g. a previous arbiter that was killed
     * together with its guardian). */
    restore_baseline();
@@ -711,7 +844,8 @@ main(int argc, char **argv)
 
       int timeout;
       uint64_t now = now_ms();
-      if (g.cur_tier || g.nclients) {
+      bool was_active = (g.cur_tier || g.nclients);
+      if (was_active) {
          uint64_t next = last_tick + TICK_MS;
          timeout = next > now ? (int)(next - now) : 0;
       } else {
@@ -725,44 +859,49 @@ main(int argc, char **argv)
       if (r < 0 && errno != EINTR)
          break;
 
+      now = now_ms();
+      if (!was_active)
+         last_tick = now;
+
       bool changed = false;
+      int temp_mc = g.nclients ? read_soc_temp_mc() : -1;
       if (r > 0) {
          /* Walk backwards so drop_client()'s swap-remove is safe. */
          for (unsigned i = g.nclients; i-- > 0;) {
             if (!pfd[i + 1].revents)
                continue;
             struct client *c = &g.clients[i];
-            if (!read_client(c) ||
+            if (!read_client(c, now) ||
                 (pfd[i + 1].revents & (POLLHUP | POLLERR))) {
                drop_client(i);
                changed = true;
             } else if ((c->tier == 0 && c->last.idle_us < IDLE_DECAY_US) ||
                        (c->tier > 0 && c->last.idle_us >= IDLE_DECAY_US)) {
                /* Immediate activation / idle release without waiting for the
-                * next 80 ms policy tick. */
-               client_tick(c, -1);
+                * next 80 ms policy tick (avoid double-ticking below). */
+               client_tick(c, -1, temp_mc, now);
+               c->ticked_now = true;
                changed = true;
             }
          }
-         if (pfd[0].revents & POLLIN) {
-            int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-            if (cfd >= 0) {
-               if (g.nclients < MAX_CLIENTS) {
-                  g.clients[g.nclients++] = (struct client){ .fd = cfd };
-               } else {
-                  close(cfd);
-               }
-            }
-         }
+         if (pfd[0].revents & POLLIN)
+            accept_client(lfd);
       }
 
-      now = now_ms();
       if (now - last_tick >= TICK_MS) {
          last_tick = now;
          int loading = g.nclients ? read_gpu_loading() : -1;
-         for (unsigned i = 0; i < g.nclients; i++)
-            client_tick(&g.clients[i], loading);
+         for (unsigned i = 0; i < g.nclients; i++) {
+            if (g.clients[i].ticked_now) {
+               g.clients[i].ticked_now = false;
+               continue;
+            }
+            client_tick(&g.clients[i], loading, temp_mc, now);
+         }
          changed = true;
+      } else {
+         for (unsigned i = 0; i < g.nclients; i++)
+            g.clients[i].ticked_now = false;
       }
 
       if (changed) {

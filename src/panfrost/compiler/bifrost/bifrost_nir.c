@@ -1435,29 +1435,86 @@ bifrost_dump_shader(nir_shader *nir, struct util_dynarray *binary,
       fclose(dump_stream);
 }
 
-static bool
-kraid_hsr_scan_intrinsics(nir_builder *b, nir_intrinsic_instr *intrin,
-                          void *data)
-{
-   struct pan_shader_info *info = data;
+struct kraid_hsr_scan_state {
+   struct pan_shader_info *info;
+   bool seen_varying;
+   bool seen_wait_or_tile;
+   bool seen_atest_or_zs;
+};
 
+static bool
+kraid_hsr_scan_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct kraid_hsr_scan_state *st = data;
+   struct pan_shader_info *info = st->info;
+
+   if (instr->type == nir_instr_type_tex) {
+      st->seen_wait_or_tile = true;
+      return false;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_sample_mask_in:
       info->fs.hsr.rasterizer_coverage_read = true;
       break;
    case nir_intrinsic_load_output:
    case nir_intrinsic_load_tile_pan:
+   case nir_intrinsic_load_tile_res_pan:
       info->fs.hsr.ld_tile = true;
+      st->seen_wait_or_tile = true;
       break;
    case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_sample_centroid_pan:
       info->fs.hsr.centroid_interpolation = true;
+      st->seen_varying = true;
       break;
+   case nir_intrinsic_load_var_pan:
+   case nir_intrinsic_load_var_buf_pan:
+      if (nir_intrinsic_flags(intrin) == PAN_SAMPLE_LOC_CENTROID)
+         info->fs.hsr.centroid_interpolation = true;
+      st->seen_varying = true;
+      break;
+   case nir_intrinsic_load_var_special_pan: {
+      uint32_t raw = nir_intrinsic_flags(intrin);
+      struct pan_bi_var_special_flags flags;
+      memcpy(&flags, &raw, sizeof(flags));
+      if (flags.sample_loc == PAN_SAMPLE_LOC_CENTROID)
+         info->fs.hsr.centroid_interpolation = true;
+      st->seen_varying = true;
+      break;
+   }
+   case nir_intrinsic_load_var_flat_pan:
+   case nir_intrinsic_load_var_buf_flat_pan:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_input:
+      st->seen_varying = true;
+      break;
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_global_atomic:
+      st->seen_wait_or_tile = true;
+      break;
+   case nir_intrinsic_atest_pan:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
-      info->fs.hsr.varying_before_atest_zsemit = true;
-      info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
+      st->seen_atest_or_zs = true;
+      if (st->seen_varying)
+         info->fs.hsr.varying_before_atest_zsemit = true;
+      if (st->seen_wait_or_tile)
+         info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
       break;
    default:
       break;
@@ -1472,8 +1529,9 @@ kraid_gather_hsr_info_nir(nir_shader *nir, struct pan_shader_info *info)
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
       return;
 
-   nir_shader_intrinsics_pass(nir, kraid_hsr_scan_intrinsics,
-                              nir_metadata_all, info);
+   struct kraid_hsr_scan_state st = { .info = info };
+   nir_shader_instructions_pass(nir, kraid_hsr_scan_instr,
+                                nir_metadata_all, &st);
 
    if (nir->info.outputs_read != 0)
       info->fs.hsr.ld_tile = true;
@@ -1484,8 +1542,10 @@ kraid_gather_hsr_info_nir(nir_shader *nir, struct pan_shader_info *info)
         BITFIELD64_BIT(FRAG_RESULT_STENCIL) |
         BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))) != 0;
    if (has_zs_emit || nir->info.fs.uses_discard) {
-      info->fs.hsr.varying_before_atest_zsemit = true;
-      info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
+      if (st.seen_varying || !st.seen_atest_or_zs)
+         info->fs.hsr.varying_before_atest_zsemit = true;
+      if (st.seen_wait_or_tile || !st.seen_atest_or_zs)
+         info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
    }
 }
 

@@ -1727,6 +1727,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             uint64_t rem_ns = budget_ns - cur_ns;
             uint64_t frq = csf_arch_cntfrq();
             uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+            uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
             uint64_t cur_ticks = csf_arch_cntvct();
             uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
             uint32_t spin_iter = 0;
@@ -1769,7 +1770,13 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                }
                if (spin_complete)
                   WAIT_RETURN(1);
-               if (use_wfe && wfe_q) {
+               if (use_wfe && !wfe_q) {
+                  /* Non-coherent BO cannot wake WFE via snoop; avoid burning
+                   * CPU in a busy-spin fallback and sleep in ppoll instead. */
+                  break;
+               }
+               if (use_wfe && wfe_q &&
+                   (deadline_ticks - cur_ticks) >= wfe_min_ticks) {
                   /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
                    * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
                    * the monitor (or the kernel arch-timer event stream wakes us). */
