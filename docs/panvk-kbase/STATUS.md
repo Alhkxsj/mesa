@@ -1,6 +1,6 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [顺序路线图与上游对比](ROADMAP.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.md) | [架构与参数](ARCHITECTURE.md) | [开发与CI](DEVELOPMENT.md) | [状态与数据](STATUS.md) | [路线图](ROADMAP.md) | [许可证](LICENSING.md)
 
-# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-05）
+# PanVK kbase 当前状态、验收数据与能力矩阵（2026-12-06）
 
 ## 1. 当前交付身份
 
