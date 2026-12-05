@@ -1435,6 +1435,60 @@ bifrost_dump_shader(nir_shader *nir, struct util_dynarray *binary,
       fclose(dump_stream);
 }
 
+static bool
+kraid_hsr_scan_intrinsics(nir_builder *b, nir_intrinsic_instr *intrin,
+                          void *data)
+{
+   struct pan_shader_info *info = data;
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_sample_mask_in:
+      info->fs.hsr.rasterizer_coverage_read = true;
+      break;
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_tile_pan:
+      info->fs.hsr.ld_tile = true;
+      break;
+   case nir_intrinsic_load_barycentric_centroid:
+      info->fs.hsr.centroid_interpolation = true;
+      break;
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      info->fs.hsr.varying_before_atest_zsemit = true;
+      info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
+      break;
+   default:
+      break;
+   }
+
+   return false;
+}
+
+static void
+kraid_gather_hsr_info_nir(nir_shader *nir, struct pan_shader_info *info)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+
+   nir_shader_intrinsics_pass(nir, kraid_hsr_scan_intrinsics,
+                              nir_metadata_all, info);
+
+   if (nir->info.outputs_read != 0)
+      info->fs.hsr.ld_tile = true;
+
+   const bool has_zs_emit =
+      (nir->info.outputs_written &
+       (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+        BITFIELD64_BIT(FRAG_RESULT_STENCIL) |
+        BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))) != 0;
+   if (has_zs_emit || nir->info.fs.uses_discard) {
+      info->fs.hsr.varying_before_atest_zsemit = true;
+      info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
+   }
+}
+
 static void
 kraid_compile_variant(nir_shader *nir,
                       const struct pan_compile_inputs *inputs,
@@ -1477,6 +1531,8 @@ kraid_compile_variant(nir_shader *nir,
 
 #ifdef WITH_PANFROST_RUST
       kraid_compile_nir(nir, inputs, binary, info, idvs);
+      if (inputs->arch >= 13)
+         kraid_gather_hsr_info_nir(nir, info);
 #else
       UNREACHABLE("Must have rust enabled");
 #endif

@@ -2056,7 +2056,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
       .sample_pos_array_pointer = dev->sample_positions->addr.dev +
          pan_sample_positions_offset(pan_sample_pattern(sample_count)),
       .provoking_vertex_first = get_first_provoking_vertex(cmdbuf),
-      .allow_hsr_prepass = PAN_ARCH >= 13 && PANVK_DEBUG(HSR_PREPASS),
+      .allow_hsr_prepass = PAN_ARCH >= 13 && !PANVK_DEBUG(NO_HSR_PREPASS),
       .tiler_ctx = &tiler_ctx,
    };
 
@@ -3102,6 +3102,13 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                               !(out->rt_read & out->rt_written) &&
                               !cmdbuf->state.gfx.cb.info.any_dest_read;
 
+         /* Whether depth is written or stencil is used (must be computed
+          * before hsr_can_be_culled reads it). */
+         const struct vk_depth_stencil_state *ds =
+            &cmdbuf->vk.dynamic_graphics_state.ds;
+         cfg.z_write_or_stencil =
+            writes_z || (has_stencil_att(cmdbuf) && ds->stencil.test_enable);
+
          /* HSR can_be_culled
             * - FUTURE: We could allow write-only side effects.
             * - FUTURE: we could allow any LD_TILE that's not used in CLPER or
@@ -3133,12 +3140,6 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
              cfg.hsr_prepass_kill_operation == MALI_HSR_PREPASS_KILL_LATE ||
              out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE ||
              out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE);
-
-         /* Whether depth is written or stencil is used */
-         const struct vk_depth_stencil_state *ds =
-            &cmdbuf->vk.dynamic_graphics_state.ds;
-         cfg.z_write_or_stencil =
-            writes_z || (has_stencil_att(cmdbuf) && ds->stencil.test_enable);
       } else {
          cfg.hsr_can_cull = false;
          cfg.hsr_can_be_culled = false;
