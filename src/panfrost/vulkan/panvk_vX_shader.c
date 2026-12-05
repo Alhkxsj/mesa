@@ -3329,7 +3329,8 @@ static nir_shader *
 panvk_build_gs_rast_vs(const struct gs_output_collect_ctx *collect,
                        uint32_t gs_out_stride_B, uint8_t clip_dist_count,
                        uint8_t cull_dist_count, bool writes_psiz,
-                       bool writes_layer, bool writes_prim_id)
+                       bool writes_layer, bool writes_prim_id,
+                       bool multiview)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX,
@@ -3386,7 +3387,24 @@ panvk_build_gs_rast_vs(const struct gs_output_collect_ctx *collect,
       nir->info.outputs_written |= VARYING_BIT_PSIZ;
    }
 
-   if (writes_layer && (collect->outputs_mask & VARYING_BIT_LAYER)) {
+   if (multiview) {
+      nir_def *gs_params = load_sysval(&b, graphics, 64, vs.xfb_params);
+      nir_def *layer = nir_load_global(
+         &b, 1, 32,
+         nir_iadd_imm(&b, gs_params,
+                      offsetof(struct panvk_gs_exec_params, view_index)),
+         .align_mul = 4);
+      nir_io_semantics sem = {
+         .location = VARYING_SLOT_LAYER,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, layer, nir_imm_int(&b, 0),
+                       .base = drv_loc++,
+                       .write_mask = 0x1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = sem);
+      nir->info.outputs_written |= VARYING_BIT_LAYER;
+   } else if (writes_layer && (collect->outputs_mask & VARYING_BIT_LAYER)) {
       uint32_t off = gs_slot_byte_offset(collect->outputs_mask, VARYING_SLOT_LAYER);
       nir_def *layer = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, vtx_base, off),
                                        .align_mul = 4);
@@ -4382,6 +4400,47 @@ panvk_nir_strip_vs_viewport_output(nir_shader *nir)
 }
 
 static bool
+strip_vs_layer_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location == VARYING_SLOT_LAYER) {
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   return false;
+}
+
+static bool
+panvk_nir_set_tes_multiview_layer(nir_shader *nir)
+{
+   nir_shader_intrinsics_pass(nir, strip_vs_layer_intr,
+                              nir_metadata_control_flow, NULL);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *params = load_sysval(&b, graphics, 64, vs.xfb_params);
+   nir_def *layer = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, params, offsetof(struct panlib_tess_params, view_index)),
+      .align_mul = 4);
+   nir_io_semantics sem = {
+      .location = VARYING_SLOT_LAYER,
+      .num_slots = 1,
+   };
+   nir_store_output(&b, layer, nir_imm_int(&b, 0),
+                    .base = nir->num_outputs++,
+                    .write_mask = 0x1,
+                    .src_type = nir_type_uint32,
+                    .io_semantics = sem);
+   nir->info.outputs_written |= VARYING_BIT_LAYER;
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+static bool
 lower_fs_viewport_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_input &&
@@ -5022,6 +5081,8 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, tes_hw_nir, nir_lower_io, nir_var_shader_out, glsl_type_size, 0);
       NIR_PASS(_, tes_hw_nir, nir_opt_constant_folding);
       pan_nir_lower_mediump_io(tes_hw_nir);
+      if (inputs.view_mask)
+         NIR_PASS(_, tes_hw_nir, panvk_nir_set_tes_multiview_layer);
       if (writes_viewport) {
          NIR_PASS(_, tes_hw_nir, panvk_nir_strip_vs_viewport_output);
          NIR_PASS(_, tes_hw_nir, nir_opt_dce);
@@ -5256,7 +5317,7 @@ panvk_compile_shader(struct panvk_device *dev,
       /* 1. Synthesize and compile PANVK_GS_VARIANT_RAST (hardware IDVS VS) */
       nir_shader *rast_nir = panvk_build_gs_rast_vs(
          &collect, gs_out_stride_B, clip_dist_count, cull_dist_count,
-         writes_psiz, writes_layer, writes_prim_id);
+         writes_psiz, writes_layer, writes_prim_id, inputs.view_mask != 0);
       pan_nir_lower_mediump_io(rast_nir);
 
       struct pan_varying_layout rast_varying_layout;

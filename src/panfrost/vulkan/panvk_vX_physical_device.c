@@ -392,8 +392,8 @@ panvk_per_arch(get_physical_device_features)(
       .storagePushConstant16 = true,
       .storageInputOutput16 = true,
       .multiview = true,
-      .multiviewGeometryShader = false,
-      .multiviewTessellationShader = false,
+      .multiviewGeometryShader = PAN_ARCH >= 10,
+      .multiviewTessellationShader = PAN_ARCH >= 10,
       .variablePointersStorageBuffer = true,
       .variablePointers = true,
       .protectedMemory = false,
@@ -580,7 +580,7 @@ panvk_per_arch(get_physical_device_features)(
       .extendedDynamicState3ProvokingVertexMode = false,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3LineStippleEnable = false,
-      .extendedDynamicState3DepthClipNegativeOneToOne = false,
+      .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3ViewportWScalingEnable = false,
       .extendedDynamicState3ViewportSwizzle = false,
       .extendedDynamicState3CoverageToColorEnable = false,
@@ -634,7 +634,7 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
-      .primitiveTopologyPatchListRestart = false,
+      .primitiveTopologyPatchListRestart = PAN_ARCH >= 10,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,

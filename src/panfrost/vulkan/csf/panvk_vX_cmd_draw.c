@@ -3214,6 +3214,9 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE);
 
    if (dirty) {
+      uint32_t eff_view_mask = draw->use_layer_for_multiview ?
+         0 : cmdbuf->state.gfx.render.view_mask;
+
       pan_pack(&tiler_idvs_flags, PRIMITIVE_FLAGS, cfg) {
          cfg.draw_mode = translate_prim(cmdbuf->state.gfx.idvs.prim);
          cfg.primitive_index_enable = fs_reads_prim_id;
@@ -3225,7 +3228,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
             : MALI_POINT_SIZE_ARRAY_FORMAT_NONE;
 #endif
 
-         cfg.layer_index_enable = writes_layer;
+         cfg.layer_index_enable = writes_layer && !eff_view_mask;
 
          cfg.position_fifo_format = extended_fifo
             ? MALI_FIFO_FORMAT_EXTENDED
@@ -3237,7 +3240,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
          cfg.secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
          cfg.primitive_restart = cmdbuf->state.gfx.idvs.restart;
 #if PAN_ARCH < 14
-         cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
+         cfg.view_mask = eff_view_mask;
 #endif
       }
 
@@ -3246,7 +3249,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
       struct mali_primitive_flags_2_packed tiler_flags_2;
       pan_pack(&tiler_flags_2, PRIMITIVE_FLAGS_2, cfg) {
 #if PAN_ARCH >= 14
-         cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
+         cfg.view_mask = eff_view_mask;
 #endif
       }
       cs_move32_to(b, cs_sr_reg32(b, IDVS, TILER_FLAGS2),
@@ -7953,16 +7956,22 @@ launch_gs_draw_one_ex(struct panvk_cmd_buffer *cmdbuf,
          },
          .prim = final_prim,
          .draw_id = draw_id,
+         .use_layer_for_multiview = cmdbuf->state.gfx.render.view_mask != 0,
       };
 
       gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      if (rast_draw.use_layer_for_multiview)
+         gfx_state_set_dirty(cmdbuf, IDVS);
       if (prepare_descs(cmdbuf, &rast_draw) != VK_SUCCESS)
          break;
       if (prepare_draw(cmdbuf, &rast_draw) != VK_SUCCESS)
          break;
       launch_indirect_draw(cmdbuf, &rast_draw);
    }
+
+   if (cmdbuf->state.gfx.render.view_mask)
+      gfx_state_set_dirty(cmdbuf, IDVS);
 
    cmdbuf->state.gfx.sysvals.vs.xfb_params = saved_xfb_params;
    cmdbuf->state.gfx.sysvals.vs.gs_out_buf = saved_gs_out_buf;
@@ -8239,6 +8248,7 @@ launch_tess_draw_one(struct panvk_cmd_buffer *cmdbuf,
       draw->index.index_size ? draw->index.offset : (uint32_t)draw->vertex.base;
    pdata->direct_vtx_offset = draw->index.index_size ? draw->vertex.base : 0;
    pdata->direct_first_inst = draw->instance.base;
+   pdata->restart_enable = draw->index.restart_enable ? 1u : 0u;
 
    struct panlib_tess_prefix_data *psdata = prefix_data_mem.cpu;
    memset(psdata, 0, sizeof(*psdata));
@@ -8556,16 +8566,22 @@ launch_tess_draw_one(struct panvk_cmd_buffer *cmdbuf,
                },
                .prim = final_prim,
                .draw_id = draw_id,
+               .use_layer_for_multiview = cmdbuf->state.gfx.render.view_mask != 0,
             };
 
             gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
             gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+            if (rast_draw.use_layer_for_multiview)
+               gfx_state_set_dirty(cmdbuf, IDVS);
             if (prepare_descs(cmdbuf, &rast_draw) != VK_SUCCESS)
                break;
             if (prepare_draw(cmdbuf, &rast_draw) != VK_SUCCESS)
                break;
             launch_indirect_draw(cmdbuf, &rast_draw);
          }
+
+         if (cmdbuf->state.gfx.render.view_mask)
+            gfx_state_set_dirty(cmdbuf, IDVS);
 
          if (has_multi_vp) {
             cmdbuf->state.gfx.active_vp_idx = 0;
@@ -8600,14 +8616,19 @@ launch_tess_draw_one(struct panvk_cmd_buffer *cmdbuf,
             },
             .prim = tes_prim,
             .draw_id = draw_id,
+            .use_layer_for_multiview = cmdbuf->state.gfx.render.view_mask != 0,
          };
 
          gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+         if (rast_draw.use_layer_for_multiview)
+            gfx_state_set_dirty(cmdbuf, IDVS);
          if (prepare_descs(cmdbuf, &rast_draw) == VK_SUCCESS &&
              prepare_draw(cmdbuf, &rast_draw) == VK_SUCCESS) {
             launch_indirect_draw(cmdbuf, &rast_draw);
          }
+         if (cmdbuf->state.gfx.render.view_mask)
+            gfx_state_set_dirty(cmdbuf, IDVS);
       }
    }
 

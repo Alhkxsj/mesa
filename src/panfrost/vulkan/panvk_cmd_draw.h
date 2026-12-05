@@ -569,6 +569,12 @@ struct panvk_draw_info {
 
    uint32_t draw_id;
 
+#if PAN_ARCH >= 10
+   /* True when GS/tessellation multiview rasterization routes each per-view
+    * pass via VARYING_SLOT_LAYER (= view_idx) with PRIMITIVE_FLAGS.view_mask=0. */
+   bool use_layer_for_multiview;
+#endif
+
 #if PAN_ARCH < 9
    uint32_t layer_id;
 #endif
