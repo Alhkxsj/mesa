@@ -6,16 +6,38 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261205-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** Rust 编译器） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `76878b2bf5c54e5432e936062f79be5fccc218abdefe488596edac0311b30e7c`（38,083,552 bytes） |
-| 同期调试版（`-O0` + KRAID） | `77948fd5ac073698050932a1b8bf82eb7b4b299cab2721909cd127f10e73742a`（179,145,184 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `09e70191e26246c3f233896d66c0e4f99949bdd9b85bfef551a79526f1bad811`（38,149,200 bytes） |
+| 同期调试版（`-O0` + KRAID） | `2573f7de191c77dac5ec666acf4b0a6cc5a2e473a1fe4b9a7eb767c1a99ed0b9`（179,289,192 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → **`76878b2b…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → **`09e70191…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261205-3` + Zink `88d41428…`）
+### 当前安装包（`20261205-4` + Zink `88d41428…`）
+
+本版相对上一版（`76878b2b…` / `20261205-3`）的核心增量（**完成 Batch 2 全部 5 项 Mali-G925 硬件原生支持特性，`Device Extensions` 增至 `191`**，`63ac84a`）：
+
+1. **原生硬件 ASTC 3D（`VK_EXT_texture_compression_astc_3d` + `textureCompressionASTC_3D`）**：
+   - 在 `u_format.yaml` / `u_format.h` / `vk_format.c` / `pan_format.c` 中补齐全部 30 种 LDR/sRGB/HDR `3x3x3..6x6x6` 格式映射（`ASTC_3D_HDR` + `ASTC_3D_PLANE` 硬件原生解码）；移除 `pan_texture.c` 过时的 `block.depth == 1` 断言，修复 `pan_mod.c` `interleaved_64k` 切片深度块除与 `panvk_host_copy.c` 的 Z 步进；
+   - `-O0` / `-O3` / `PAN_USE_KRAID=all` CTS：`blit_image.all_formats.color.3d.astc_*x*x*_block_ext.*` **280/280**、`sampler` **186/186**、`sampling` **57/57**、`image_view` **27/27** 全部 0 Fail。
+2. **原生硬件 VRS（`VK_KHR_fragment_shading_rate`：`pipelineFragmentShadingRate` + `attachmentFragmentShadingRate`）**：
+   - 修复 `v11..v14.xml` 中 `VRS Image Plane` 缺失的 `modifier="shr(5)"`，在 `pan_fb.{h,c}` 与 `csf/panvk_vX_cmd_draw.c` 中打通每层 32B 对齐 `GENERIC_PLANE` VRS 附件描述符、`FRAMEBUFFER.PARAMETERS`、`PRIMITIVE_FLAGS_2`（draw rate + combiner 0/1，遇 `sample_shading` 时强制 `1x1/KEEP/KEEP`）及 `DCD_FLAGS_0.disable_vrs_clamp_2x2`；
+   - 在 Bifrost（`bifrost_compile.c`）与 **KRAID**（`kraid/nir.rs`）中同步实现从 `R58[11:8]`（`PrimitiveFlags`）读取 `nir_intrinsic_load_frag_shading_rate`，并在 `pan_nir_lower_sample_position.c`（`arch >= 11`）将 VRS 下 `gl_FragCoord` 中心偏移按 `(0.5*W, 0.5*H)` 下沉；
+   - 依实机硬件探查准确暴露 Mali-G925 原生 7 档速率（`1x1`/`1x2`/`2x1`/`2x2` 支持 1×/2×/4× MSAA，`2x4`/`4x2`/`4x4` 限 1× MSAA，`maxFragmentSizeAspectRatio = 2`，VRS 附件强制 U-interleaved `R8_UINT`）；
+   - `-O0` / `-O3` / `PAN_USE_KRAID=all` CTS：`attachment_rate` **48/48**、`sampleshadingenable` **90/90**、`multiview` **90/90**、`multiviewsrlayered` **30/30**、`fragdepth` **90/90**、`conservativeover` **90/90**（`basic`/`samplemask`/`renderpass2`/`secondary` 全部 0 Fail）。
+3. **`robustImageAccess2` + `cooperativeMatrixRobustBufferAccess`**：
+   - 基于 Valhall 硬件描述符边界与 NIR 健壮下沉启用两项健壮性特性；
+   - `-O0` / `-O3` / `PAN_USE_KRAID=all` CTS：`dEQP-VK.robustness.image_robustness.*` **3,464/3,464**、`dEQP-VK.robustness.robustness2.bind.notemplate.rgba32f.*` **1,080/1,080**（全部 11 种格式 + `oob_access` 0 Fail）。
+4. **`geometryStreams`（4 流 GS + XFB + 索引查询）+ `extendedDynamicState3RasterizationStream`**：
+   - 在 `panvk_vX_shader.c` / `csf/panvk_vX_cmd_draw.c` / `csf/panvk_vX_cmd_query.c` 中落地 4 流独立顶点/图元索引/计数缓冲、逐分量 `gs_streams` 路由、逐流 XFB 拷贝与索引查询（`maxTransformFeedbackStreams = 4`、`transformFeedbackStreamsLinesTriangles = true`、`transformFeedbackRasterizationStreamSelect = true`），并对无 GS 时非零 `rasterizationStream` 按隐式光栅化丢弃处理；
+   - `-O0` / `-O3` / `PAN_USE_KRAID=all` CTS：`extended_dynamic_state.*.rasterization_stream_*` **61/61**、`simple_optimized_gpl.*stream*` **592/592**、`transform_feedback.fuzz.*` **830/830**、`multi_stream`/`multistreams`/`streams`/`multiquery` 全部 0 Fail。
+5. **实机门禁与云端 KRAID 双档验证（Run `47507994482`）**：
+   - 本地 `-O0`/`-O3` 与 CI arm64 KRAID `-O0`/`-O3` 全部通过 `pan-kmod-host` **87/87** + `bifrost_tests` + `valhall_tests` + `kraid_test`；
+   - 装机后 `run-acceptance.sh --check` OK（`frozen/` `f111a22a…` 完好）、`timestamp-queues` **64/64（`failures=0/7`）**、`cache-submit-bench 512 64` **`mismatches=0`**、`present-draw-probe 200` **`0/200`**，`PAN_USE_KRAID=all` Batch 2 CTS **2,077 Pass / 0 Fail**。
+
+### 上一版（`76878b2b…` / `20261205-3` + Zink `88d41428…`）已合入的核心增量
 
 本版相对上一版（`a3b5426c…` / `20261205-2`）的核心增量（**直探 Mali-G925 实机寄存器与 MTK kbase 1.30 内核边界，补齐 Batch 1 全部 6 项硬件原生支持特性，`Device Extensions` 增至 `189`**）：
 
