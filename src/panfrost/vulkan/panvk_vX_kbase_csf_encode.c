@@ -117,14 +117,20 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
        !info->context_address ||
        (info->context_address & 0xf) ||
        (info->heap_address && (info->heap_address & 0xf)) ||
-       !info->stream_address || (info->stream_address & 7) ||
-       !info->stream_size || (info->stream_size & 7) ||
+       (info->stream_count ? !info->streams :
+           (!info->stream_address || (info->stream_address & 7) ||
+            !info->stream_size || (info->stream_size & 7))) ||
        !info->seqno_address || (info->seqno_address & 0xf) ||
        (info->timeline_wait_count && !info->timeline_waits) ||
        (info->completion_wait_count && !info->completion_waits) ||
        (info->timeline_signal_count && !info->timeline_signals))
       return false;
 
+   for (uint32_t i = 0; i < info->stream_count; i++) {
+      if (!info->streams[i].address || (info->streams[i].address & 7) ||
+          !info->streams[i].size || (info->streams[i].size & 7))
+         return false;
+   }
    for (uint32_t i = 0; i < info->completion_wait_count; i++) {
       if (!info->completion_waits[i].address ||
           (info->completion_waits[i].address & 0xf))
@@ -221,13 +227,24 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
    }
 
-   kbase_move64_to(&b, addr64, info->stream_address);
-   cs_move32_to(&b, val32, info->stream_size);
-   cs_call(&b, addr64, val32);
+   const uint32_t all_slots = (1u << info->scoreboard_count) - 1;
+   if (info->stream_count) {
+      for (uint32_t i = 0; i < info->stream_count; i++) {
+         kbase_move64_to(&b, addr64, info->streams[i].address);
+         cs_move32_to(&b, val32, info->streams[i].size);
+         cs_call(&b, addr64, val32);
+         if (i + 1 < info->stream_count)
+            cs_wait_slots(&b, all_slots);
+      }
+   } else {
+      kbase_move64_to(&b, addr64, info->stream_address);
+      cs_move32_to(&b, val32, info->stream_size);
+      cs_call(&b, addr64, val32);
+   }
 
    /* Drain PanVK's Endpoint/Index scoreboard before signalling the payload.
     * The vendor 0xfffc mask batches endpoint dependencies within a group. */
-   cs_wait_slots(&b, (1u << info->scoreboard_count) - 1);
+   cs_wait_slots(&b, all_slots);
 
    for (uint32_t i = 0; i < info->completion_wait_count; i++) {
       const struct panvk_kbase_timeline_wait *wait =

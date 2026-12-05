@@ -265,5 +265,33 @@ main(void)
          skip_flush_count++;
    }
    assert(skip_flush_count == 0);
+
+   /* Chained multi-stream encode emits each CALL separated by an all-slots WAIT. */
+   const struct panvk_kbase_csf_stream_call chain_calls[2] = {
+      {.address = 0x310000, .size = 128},
+      {.address = 0x320000, .size = 256},
+   };
+   info.skip_pre_flush = false;
+   info.streams = chain_calls;
+   info.stream_count = 2;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned chain_call_indices[2] = {UINT32_MAX, UINT32_MAX};
+   unsigned chain_call_count = 0;
+   unsigned between_wait_count = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      uint8_t opcode = commands[i] >> 56;
+      if (opcode == MALI_CS_OPCODE_CALL) {
+         assert(chain_call_count < 2);
+         chain_call_indices[chain_call_count++] = i;
+      } else if (opcode == MALI_CS_OPCODE_WAIT && chain_call_count == 1) {
+         struct MALI_CS_WAIT packet;
+         MALI_CS_WAIT_unpack((const struct mali_cs_wait_packed *)&commands[i], &packet);
+         if (packet.wait_mask == 0xff)
+            between_wait_count++;
+      }
+   }
+   assert(chain_call_count == 2);
+   assert(chain_call_indices[0] < chain_call_indices[1]);
+   assert(between_wait_count == 1);
    return 0;
 }

@@ -105,6 +105,8 @@ panvk_kbase_timeline_reserve_wait(struct vk_sync *sync, uint64_t value,
 /* What the encoded gating entry carried, captured by the submit wrapper. */
 static bool expect_timeline_wait_entry;
 static bool saw_timeline_wait_before_call;
+static unsigned expect_chained_calls;
+static uint64_t expected_chain_streams[4];
 static uint64_t decoded_wait_address;
 static uint64_t decoded_wait_threshold;
 /* Ring-reclaim observation: how much of its budget the execute path actually
@@ -361,6 +363,7 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
    const uint64_t *commands = entry->commands;
    uint32_t regs[128] = {0};
    uint64_t heap = 0, stream = 0;
+   uint64_t call_streams[4] = {0};
    uint32_t stream_size = 0;
    unsigned heaps = 0, calls = 0;
    unsigned wait64_index = UINT32_MAX, call_index = UINT32_MAX;
@@ -396,6 +399,8 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
                 packet.length < ARRAY_SIZE(regs));
          stream = regs[packet.address] | ((uint64_t)regs[packet.address + 1] << 32);
          stream_size = regs[packet.length];
+         if (calls < ARRAY_SIZE(call_streams))
+            call_streams[calls] = stream;
          calls++;
          call_index = i;
          break;
@@ -418,6 +423,12 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
       default:
          break;
       }
+   }
+   if (expect_chained_calls) {
+      assert(calls == expect_chained_calls && stream_size);
+      for (unsigned c = 0; c < expect_chained_calls; c++)
+         assert(call_streams[c] == expected_chain_streams[c]);
+      return false;
    }
    assert(calls == 1 && stream_size);
    if (expect_timeline_wait_entry) {
@@ -946,6 +957,40 @@ main(void)
    submit.waits = NULL;
    vk_sync_finish(NULL, binary);
    free(binary);
+
+   /* Multi-command-buffer chaining: two compute cmdbufs in one submit must
+    * coalesce into a single transport call (one CSF wave) with 2 CALLs and
+    * a single seqno increment. */
+   {
+      struct panvk_cmd_buffer chain0 = {0}, chain1 = {0};
+      uint64_t cbuf0[16], cbuf1[16];
+      struct cs_buffer b0 = {.cpu = cbuf0, .gpu = 0x910000, .capacity = 16};
+      struct cs_buffer b1 = {.cpu = cbuf1, .gpu = 0x920000, .capacity = 16};
+      cs_builder_init(&chain0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, &conf, b0);
+      cs_req_res(&chain0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, CS_COMPUTE_RES);
+      cs_end(&chain0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      chain0.state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+      cs_builder_init(&chain1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, &conf, b1);
+      cs_req_res(&chain1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder, CS_COMPUTE_RES);
+      cs_end(&chain1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      chain1.state.work_subqueues = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+      struct vk_command_buffer *pair[2] = {&chain0.vk, &chain1.vk};
+      submit.command_buffer_count = 2;
+      submit.command_buffers = pair;
+      unsigned transports_before_chain = transport_calls;
+      uint64_t target_before_chain = queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE];
+      expect_chained_calls = 2;
+      expected_chain_streams[0] = 0x910000;
+      expected_chain_streams[1] = 0x920000;
+      assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
+      expect_chained_calls = 0;
+      assert(transport_calls == transports_before_chain + 1);
+      assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == target_before_chain + 1);
+      submit.command_buffer_count = 0;
+      submit.command_buffers = NULL;
+      cs_builder_fini(&chain0.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+      cs_builder_fini(&chain1.state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+   }
 
    vk_sync_finish(NULL, expected_signal);
    free(expected_signal);

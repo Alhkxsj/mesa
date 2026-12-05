@@ -130,19 +130,24 @@ kbase_experiment_enabled(const char *name)
 }
 
 static bool
-kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
-                          uint64_t stream, uint32_t stream_size, uint64_t heap,
-                          uint32_t flush_id, bool skip_pre_flush,
-                          const struct panvk_kbase_timeline_wait *timeline_waits,
-                          uint32_t timeline_wait_count,
-                          const struct panvk_kbase_timeline_wait *completion_waits,
-                          uint32_t completion_wait_count,
-                          const struct panvk_kbase_timeline_signal *timeline_signals,
-                          uint32_t timeline_signal_count,
-                          struct kbase_compute_entry *entry)
+kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
+                             const struct panvk_kbase_csf_stream_call *streams,
+                             uint32_t stream_count, uint64_t heap,
+                             uint32_t flush_id, bool skip_pre_flush,
+                             const struct panvk_kbase_timeline_wait *timeline_waits,
+                             uint32_t timeline_wait_count,
+                             const struct panvk_kbase_timeline_wait *completion_waits,
+                             uint32_t completion_wait_count,
+                             const struct panvk_kbase_timeline_signal *timeline_signals,
+                             uint32_t timeline_signal_count,
+                             struct kbase_compute_entry *entry)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct drm_panthor_csif_info *csif = panvk_get_csif_props(dev);
+   if (!streams || !stream_count)
+      return false;
+   const uint64_t stream = streams[0].address;
+   const uint32_t stream_size = streams[0].size;
    struct panvk_kbase_csf_encode_info info = {
       .register_count = csif->cs_reg_count,
       .unpreserved_count = csif->unpreserved_cs_reg_count,
@@ -158,6 +163,8 @@ kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .heap_address = subqueue == PANVK_SUBQUEUE_COMPUTE ? 0 : heap,
       .stream_address = stream,
       .stream_size = stream_size,
+      .streams = stream_count > 1 ? streams : NULL,
+      .stream_count = stream_count > 1 ? stream_count : 0,
       .flush_id = flush_id,
       .skip_pre_flush = skip_pre_flush,
       .seqno_address = kbase_csf_queue_seqno_va(queue->kbase.queues[subqueue]),
@@ -204,6 +211,30 @@ kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
    entry->gpu_timeline_wait = timeline_wait_count != 0;
    return panvk_per_arch(kbase_csf_encode)(&info, entry->commands,
                                            sizeof(entry->commands), &entry->size);
+}
+
+static bool
+kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
+                        uint64_t stream, uint32_t stream_size, uint64_t heap,
+                        uint32_t flush_id, bool skip_pre_flush,
+                        const struct panvk_kbase_timeline_wait *timeline_waits,
+                        uint32_t timeline_wait_count,
+                        const struct panvk_kbase_timeline_wait *completion_waits,
+                        uint32_t completion_wait_count,
+                        const struct panvk_kbase_timeline_signal *timeline_signals,
+                        uint32_t timeline_signal_count,
+                        struct kbase_compute_entry *entry)
+{
+   struct panvk_kbase_csf_stream_call call = {
+      .address = stream,
+      .size = stream_size,
+   };
+   return kbase_compute_encode_streams(queue, subqueue, &call, 1, heap,
+                                       flush_id, skip_pre_flush,
+                                       timeline_waits, timeline_wait_count,
+                                       completion_waits, completion_wait_count,
+                                       timeline_signals, timeline_signal_count,
+                                       entry);
 }
 
 static bool
@@ -1217,7 +1248,15 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       queue->kbase.tiler_submit_count = 0;
       queue->kbase.tiler_draw_count = 0;
    }
-   uint32_t wave_count = submit->command_buffer_count;
+   /* Chain multiple command buffers per subqueue into a single CSF wave
+    * (ring entry) up to KBASE_CHAIN_MAX_STREAMS calls per wave.  Each chained
+    * call takes at most 5 u64 words (MOVE32/MOVE32/MOVE32/CALL/WAIT), so 32
+    * calls fit comfortably inside the 512-word ring entry alongside waits and
+    * timeline signals. */
+   enum { KBASE_CHAIN_MAX_STREAMS = 32 };
+   const uint32_t cmdbuf_count = submit->command_buffer_count;
+   const uint32_t wave_count =
+      cmdbuf_count ? (cmdbuf_count + KBASE_CHAIN_MAX_STREAMS - 1) / KBASE_CHAIN_MAX_STREAMS : 0;
    struct kbase_compute_entry entries_stack[PANVK_SUBQUEUE_COUNT];
    struct kbase_compute_entry *entries = NULL;
    bool entries_heap = false;
@@ -1281,36 +1320,68 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    }
    uint32_t last_wave_flush_id = 0;
    bool last_compute_skip_pre_flush = false;
-   for (uint32_t i = 0; i < wave_count; i++) {
-      struct panvk_cmd_buffer *cmdbuf = container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+   struct panvk_kbase_csf_stream_call last_compute_streams[KBASE_CHAIN_MAX_STREAMS];
+   uint32_t last_compute_stream_count = 0;
+   for (uint32_t w = 0; w < wave_count; w++) {
+      const uint32_t start = w * KBASE_CHAIN_MAX_STREAMS;
+      const uint32_t end = MIN2(start + KBASE_CHAIN_MAX_STREAMS, cmdbuf_count);
       uint32_t wave_flush_id = panvk_get_flush_id(dev);
+      const struct panvk_kbase_timeline_wait *wave_waits = w == 0 ? timeline_waits : NULL;
+      const uint32_t wave_wait_count = w == 0 ? gpu_wait_count : 0;
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
-         struct cs_builder *b = panvk_get_cs_builder(cmdbuf, j);
-         if (!cs_root_chunk_size(b))
+         struct panvk_kbase_csf_stream_call calls[KBASE_CHAIN_MAX_STREAMS];
+         uint32_t call_count = 0;
+         const uint64_t *first_stream_cpu = NULL;
+         bool all_have_work_subqueues = true;
+         uint32_t chained_work_subqueues = 0;
+         for (uint32_t i = start; i < end; i++) {
+            struct panvk_cmd_buffer *cmdbuf =
+               container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+            struct cs_builder *b = panvk_get_cs_builder(cmdbuf, j);
+            uint32_t chunk_size = cs_root_chunk_size(b);
+            if (!chunk_size)
+               continue;
+            if (!call_count)
+               first_stream_cpu = b->root_chunk.buffer.cpu;
+            calls[call_count++] = (struct panvk_kbase_csf_stream_call){
+               .address = cs_root_chunk_gpu_addr(b),
+               .size = chunk_size,
+            };
+            if (cmdbuf->state.work_subqueues == 0)
+               all_have_work_subqueues = false;
+            chained_work_subqueues |= cmdbuf->state.work_subqueues;
+         }
+         if (!call_count)
             continue;
-         struct kbase_compute_entry *entry = &entries[i * PANVK_SUBQUEUE_COUNT + j];
+         struct kbase_compute_entry *entry = &entries[w * PANVK_SUBQUEUE_COUNT + j];
          if (planned[j] == UINT64_MAX) {
             result = VK_ERROR_UNKNOWN;
             goto out;
          }
          entry->target = ++planned[j];
+         /* Hardware safety invariant (Mali-G720 ACE-Lite 1-way coherent):
+          * only skip pre-submit FLUSH_CACHE2 when EVERY chained cmdbuf had
+          * work_subqueues populated, NONE of them execute GPU work on subqueue j,
+          * and there are no GPU waits on this wave. */
          const bool skip_pre_flush =
-            cmdbuf->state.work_subqueues != 0 &&
-            !(cmdbuf->state.work_subqueues & BITFIELD_BIT(j)) &&
-            !gpu_wait_count;
-         if (i == wave_count - 1 && j == PANVK_SUBQUEUE_COMPUTE) {
+            all_have_work_subqueues &&
+            chained_work_subqueues != 0 &&
+            !(chained_work_subqueues & BITFIELD_BIT(j)) &&
+            !wave_wait_count;
+         if (w == wave_count - 1 && j == PANVK_SUBQUEUE_COMPUTE) {
             last_wave_flush_id = wave_flush_id;
             last_compute_skip_pre_flush = skip_pre_flush;
+            memcpy(last_compute_streams, calls, call_count * sizeof(calls[0]));
+            last_compute_stream_count = call_count;
          }
-         if (!kbase_compute_encode_ex(queue, j, cs_root_chunk_gpu_addr(b),
-                                      cs_root_chunk_size(b), heap,
-                                      wave_flush_id, skip_pre_flush,
-                                      timeline_waits, gpu_wait_count,
-                                      NULL, 0, NULL, 0, entry)) {
+         if (!kbase_compute_encode_streams(queue, j, calls, call_count, heap,
+                                           wave_flush_id, skip_pre_flush,
+                                           wave_waits, wave_wait_count,
+                                           NULL, 0, NULL, 0, entry)) {
             result = VK_ERROR_UNKNOWN;
             goto out;
          }
-         entry->stream_cpu = b->root_chunk.buffer.cpu;
+         entry->stream_cpu = first_stream_cpu;
       }
    }
    result = vk_sync_wait_many(&dev->vk, cpu_wait_count, cpu_waits,
@@ -1401,16 +1472,21 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                   .value = planned[j],
                };
          }
+         const struct panvk_kbase_timeline_wait *last_wave_waits =
+            wave_count == 1 ? timeline_waits : NULL;
+         const uint32_t last_wave_wait_count =
+            wave_count == 1 ? gpu_wait_count : 0;
          struct kbase_compute_entry fused = *last_compute;
-         if (kbase_compute_encode_ex(queue, PANVK_SUBQUEUE_COMPUTE,
-                                     last_compute->stream,
-                                     last_compute->stream_size, heap,
-                                     last_wave_flush_id,
-                                     last_compute_skip_pre_flush,
-                                     timeline_waits, gpu_wait_count,
-                                     completion_waits, completion_wait_count,
-                                     timeline_signals, timeline_signal_count,
-                                     &fused)) {
+         if (last_compute_stream_count &&
+             kbase_compute_encode_streams(queue, PANVK_SUBQUEUE_COMPUTE,
+                                          last_compute_streams,
+                                          last_compute_stream_count, heap,
+                                          last_wave_flush_id,
+                                          last_compute_skip_pre_flush,
+                                          last_wave_waits, last_wave_wait_count,
+                                          completion_waits, completion_wait_count,
+                                          timeline_signals, timeline_signal_count,
+                                          &fused)) {
             *last_compute = fused;
             fused_timeline_signal = true;
          }

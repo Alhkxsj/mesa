@@ -11,6 +11,11 @@
 
 #include "panvk_kbase_timeline.h"
 
+struct panvk_kbase_csf_stream_call {
+   uint64_t address;
+   uint32_t size;
+};
+
 struct panvk_kbase_csf_encode_info {
    uint32_t register_count;
    uint32_t unpreserved_count;
@@ -26,6 +31,11 @@ struct panvk_kbase_csf_encode_info {
    uint64_t heap_address;
    uint64_t stream_address;
    uint32_t stream_size;
+   /* Optional chained command streams executed sequentially within one ring
+    * entry (with scoreboard drain between consecutive calls).  When
+    * stream_count > 0, streams[] overrides stream_address/stream_size. */
+   const struct panvk_kbase_csf_stream_call *streams;
+   uint32_t stream_count;
    uint32_t flush_id;
    bool skip_pre_flush;
    uint64_t seqno_address;
