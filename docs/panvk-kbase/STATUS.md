@@ -6,16 +6,34 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-3`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + `panvk-kbase-powerd` 功耗仲裁器 + CRC/TE 扩容） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-4`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 加固版 `panvk-kbase-powerd` + kbase 提交批处理） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `11bc88b30e213c028cde2c6a0f3fae3ffb576e69862419bf3e276149ac60220d`（38,689,536 bytes） |
-| 同期调试版（`-O0` + KRAID） | `b479be6fa696b1d1f98f7d9c487a5f7e9ae057ac8002a02ea3a61020fdd3a3f1`（181,693,648 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `4faa0cb25b8112d9bb3d2fb1897790121d66729b5827052de2f2eb4e15274357`（38,689,976 bytes） |
+| 同期调试版（`-O0` + KRAID） | `0cf4ce00534f5a809e459d9ef2dacdc6dba87a2eebf9fff05170d2234ecc113a`（181,772,848 bytes） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → **`11bc88b3…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → **`4faa0cb2…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-3` + Zink `88d41428…`）
+### 当前安装包（`20261206-4` + Zink `88d41428…`）
+
+本版相对上一版（`11bc88b3…` / `20261206-3`）的核心增量（云端 arm64 KRAID CI Run **`47579658664`**，`94df08a`）：
+
+1. **深度复查缺陷清零（`55e0044`）**：
+   - 修复 KRAID HSR 元数据 3 处遗漏（`atest_pan`、`load_tile_res_pan`、lowering 后 `PAN_SAMPLE_LOC_CENTROID`）；修复 `pan_fb.c` `allow_hsr_prepass` 拷贝错读与 `pan_fb_fold_resolve_into_store` 传入 `sample_count=0`；补齐 `v13+` 遮挡查询 `DCD2` 脏位；修复 `FAU_PUSH_UBO` 有符号 16 位偏移溢出与 `>= 2 GiB` 边界符号问题；
+   - 非一致 BO 上禁止 `WFE` 退化为 CPU 忙等且剩余超时 `< 100 µs` 不进 `WFE`；
+   - 加固 `panvk-kbase-powerd`（`be54f3cb…`）：`SO_PEERCRED` 鉴权 + 单 PID 限额、排空 `SOCK_SEQPACKET` 与截断/下溢校验、消除冷唤醒双 tick 与 80 ms 节拍抖动、识别 30/40/45/60/90/120 FPS 稳帧带不再误锁 T6、接入 `soc_max` 温控封顶（78°C/85°C）、守护进程 `bind()` 防覆盖新仲裁器、ARM64 `SEQ_CST` Dekker 唤醒与 `MSG_DONTWAIT` 发送。
+2. **X11 WSI 去除 `IMMEDIATE` 刷分嫌疑（`8a7d71e`）**：
+   - 移除 `coalesce_immediate` 对 `VK_PRESENT_MODE_IMMEDIATE_KHR` 的静默丢帧、`ASYNC` 剥离与 6 缓冲膨胀；保留符合 Vulkan 规范的 `MAILBOX` 4 缓冲最新帧替换与 `x11_acquire_next_image` 无阻塞就绪帧优先。
+3. **kbase CSF 多 CmdBuf 提交批处理与缓存保热（`94df08a`，`PANVK_KBASE_SUBMIT_BATCH=1`）**：
+   - Secondary Command Buffer 结尾不再做全芯片 `L2+LSC` 清理；
+   - 单次 `vkQueueSubmit` 内最多 32 个 CmdBuf 合并为每个活跃子队列单条 ring entry / 单次 doorbell，消除波次间 `CLEAN_AND_INVALIDATE` 冲刷；
+   - 提交尾清与 Timeline Signal 统一收敛为单次 `CLEAN(L2, LSC, OTHER=NONE)`，保留 L2、12 核 LSC 与纹理 L1 热度并补齐 `skip_vt_clean` 顺序空洞。
+4. **装机与定向验证全绿**：
+   - `run-acceptance.sh --fast` 全绿：195 扩展 + 4 档回退、`DVFS_DDR_PROBE PASS`（含 1612 MHz 满频 + `SIGKILL` 客户端/仲裁器双恢复）、1280×720 光追 `185.32 FPS / 411.21 MRays/s`（Bifrost vs KRAID 0 差异、VVL 0 错）、Fast CTS **411 / 411**、`DEVICE_LEAK fd_delta=0 / rss_delta=0`、`RESIZE 0/20`、15s X11 窗采 486 帧 0 丢帧；
+   - `-O0` 定向 CTS（多 CmdBuf 提交、Secondary/Nested 执行、遮挡查询、4× MSAA 动态渲染 Secondary Resolve、Binary/Fence/Timeline Sync & Sync2）**214 / 214 PASS（`Fail=0`）**；宿主单测 **87/87 + `bifrost_tests` + `valhall_tests` PASS**。
+
+### 上一版（`11bc88b3…` / `20261206-3`）
 
 本版相对上一版（`ec73ab46…` / `20261206-2`）的核心增量（云端 arm64 KRAID CI Run **`47575853788`**，`4517e46`）：
 
