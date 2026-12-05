@@ -1731,7 +1731,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             uint32_t spin_iter = 0;
 
             while (cur_ticks < deadline_ticks) {
-               if (ctx_is_lost(ctx)) {
+               if ((spin_iter & 15u) == 0 && ctx_is_lost(ctx)) {
                   errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                              ECANCELED : EIO;
                   WAIT_RETURN(-1);
@@ -1798,6 +1798,11 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                      cur_ticks = csf_arch_cntvct();
                }
             }
+            if (ctx_is_lost(ctx)) {
+               errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                          ECANCELED : EIO;
+               WAIT_RETURN(-1);
+            }
             now = monotonic_ns();
          }
       } else {
@@ -1807,7 +1812,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       uint64_t now = monotonic_ns();
       uint32_t spin_iter = 0;
       while (now && now < spin_until && now < abs_timeout_ns) {
-         if (ctx_is_lost(ctx)) {
+         if ((spin_iter & 15u) == 0 && ctx_is_lost(ctx)) {
             errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                        ECANCELED : EIO;
             WAIT_RETURN(-1);

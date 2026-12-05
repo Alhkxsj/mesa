@@ -52,6 +52,30 @@ struct panvk_kbase_timeline_watch {
    uint64_t targets[3];
 };
 
+#if defined(__aarch64__)
+static inline uint64_t
+timeline_arch_cntvct(void)
+{
+   uint64_t v;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+   return v;
+}
+
+static inline uint64_t
+timeline_arch_cntfrq(void)
+{
+   static uint64_t cached_frq;
+   uint64_t f = p_atomic_read(&cached_frq);
+   if (unlikely(!f)) {
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+      if (!f)
+         f = 13000000ull;
+      p_atomic_set(&cached_frq, f);
+   }
+   return f;
+}
+#endif
+
 static struct panvk_kbase_timeline_sync *
 to_timeline_sync(struct vk_sync *sync)
 {
@@ -479,6 +503,32 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       if (abs_timeout_ns < spin_limit)
          spin_limit = abs_timeout_ns;
       uint32_t spin_iter = 0;
+#if defined(__aarch64__)
+      if (spin_start && spin_start < spin_limit) {
+         uint64_t rem_ns = spin_limit - spin_start;
+         uint64_t frq = timeline_arch_cntfrq();
+         uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+         uint64_t cur_ticks = timeline_arch_cntvct();
+         uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
+         while (cur_ticks < deadline_ticks) {
+            if (timeline_read_payload(timeline, &payload) == VK_SUCCESS &&
+                payload >= value) {
+               mtx_lock(&timeline->mutex);
+               if (payload > timeline->current_value) {
+                  timeline->current_value = payload;
+                  timeline_wake_waiters_locked(timeline);
+               }
+               VkResult res = timeline->error != VK_SUCCESS ? timeline->error :
+                                                              VK_SUCCESS;
+               mtx_unlock(&timeline->mutex);
+               return res;
+            }
+            __asm__ volatile("isb; isb; isb; isb" ::: "memory");
+            if ((++spin_iter & 7u) == 0)
+               cur_ticks = timeline_arch_cntvct();
+         }
+      }
+#else
       uint64_t now = spin_start;
       while (spin_start && now && now < spin_limit) {
          if (timeline_read_payload(timeline, &payload) == VK_SUCCESS &&
@@ -493,14 +543,11 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
             mtx_unlock(&timeline->mutex);
             return res;
          }
-#if defined(__aarch64__)
-         __asm__ volatile("yield" ::: "memory");
-#else
          thrd_yield();
-#endif
          if ((++spin_iter & 15u) == 0)
             now = os_time_get_nano();
       }
+#endif
       mtx_lock(&timeline->mutex);
       if (timeline->error != VK_SUCCESS) {
          VkResult res = timeline->error;
