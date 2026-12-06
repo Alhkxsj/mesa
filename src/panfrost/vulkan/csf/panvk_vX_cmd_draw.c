@@ -10826,7 +10826,9 @@ panvk_per_arch(CmdEndRendering2KHR)(
          flush_tiling(cmdbuf);
          issue_fragment_jobs(cmdbuf);
 
-         handle_deferred_queries(cmdbuf);
+         if (cmdbuf->state.contains_timestamp_queries ||
+             (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))
+            handle_deferred_queries(cmdbuf);
       }
    } else if (!inherits_render_ctx(cmdbuf)) {
       /* If we're suspending the render pass and we didn't inherit the render
