@@ -35,7 +35,9 @@ CLEAN=0
 RUN_TESTS=0
 BUILD_ALL_TARGETS=0
 BUILD_DEB=0
+DEB_ONLY=0
 DEB_OUT_DIR=""
+DEB_DATE="${PANVK_DEB_DATE:-}"
 DEB_REVISION="${PANVK_DEB_REVISION:-1}"
 CHECK_DEPS_ONLY=0
 EXTRA_MESON_ARGS=()
@@ -100,6 +102,7 @@ Extensibility Options (for future targets/platforms/drivers):
 Verification & Packaging:
   --test                Build debug profile and run pan-kmod-host unit tests in a clean environment
   --deb [OUT_DIR]       Build release profile and create a local mesa-panvk-kbase Debian package
+  --deb-only [OUT_DIR]  Package an existing --build-dir into mesa-panvk-kbase .deb without rebuilding
   --check-deps          Verify build tools and libraries, then exit
   -h, --help            Show this help message
 EOF
@@ -139,6 +142,15 @@ while [ "$#" -gt 0 ]; do
             RUN_TESTS=1; shift ;;
         --deb)
             BUILD_DEB=1
+            if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                DEB_OUT_DIR="$2"; shift 2
+            else
+                shift
+            fi
+            ;;
+        --deb-only)
+            BUILD_DEB=1
+            DEB_ONLY=1
             if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
                 DEB_OUT_DIR="$2"; shift 2
             else
@@ -380,13 +392,14 @@ package_deb() {
 
     local base_ver date_tag pkg_ver sha stage deb_path icd_arch
     base_ver="${MESA_VERSION%%-*}"
-    date_tag="$(date +%Y%m%d)"
-    pkg_ver="${base_ver}~devel+kbase${date_tag}-${DEB_REVISION}"
+    date_tag="${DEB_DATE:-$(date +%Y%m%d)}"
+    pkg_ver="${PANVK_DEB_VERSION:-${base_ver}~devel+kbase${date_tag}-${DEB_REVISION}}"
     sha="$(sha256sum "$so_path" | awk '{print $1}')"
     icd_arch="$(uname -m)"
     deb_path="${out_dir}/mesa-panvk-kbase_${pkg_ver}_${DEB_ARCH}.deb"
 
     stage="$(mktemp -d)"
+    chmod 0755 "$stage"
     trap 'rm -rf -- "${stage:-}"; trap - RETURN' RETURN
 
     mkdir -p \
@@ -454,7 +467,7 @@ Homepage: https://github.com/Alhkxsj/mesa
 Installed-Size: ${installed_kb}
 Provides: vulkan-icd
 Conflicts: mesa-vulkan-drivers
-Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libvulkan1
+Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libexpat1, libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libudev1, libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-keysyms1, libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libzstd1, libvulkan1
 Section: libs
 Priority: optional
 Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali Valhall kbase CSF
@@ -486,6 +499,12 @@ EOF
 }
 
 main() {
+    if [ "$DEB_ONLY" -eq 1 ]; then
+        command -v dpkg-deb >/dev/null 2>&1 || { echo "Error: dpkg-deb not found" >&2; exit 1; }
+        package_deb
+        return 0
+    fi
+
     check_deps
     if [ "$CHECK_DEPS_ONLY" -eq 1 ]; then
         exit 0
