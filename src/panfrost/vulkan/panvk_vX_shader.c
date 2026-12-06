@@ -17,6 +17,7 @@
 #include "panvk_instance.h"
 #include "panvk_mempool.h"
 #include "panvk_nir.h"
+#include "panvk_perf_knobs.h"
 #ifdef PANVK_HAS_RT
 #include "panvk_nir_ray_tracing.h"
 #endif
@@ -34,6 +35,7 @@
 #include "nir_builder.h"
 #include "nir_conversion_builder.h"
 #include "nir_deref.h"
+#include "nir_serialize.h"
 #include "nir_xfb_info.h"
 
 #include "shader_enums.h"
@@ -60,6 +62,26 @@
 #include "vk_util.h"
 
 #define FAU_WORD_COUNT 64
+
+#if PAN_ARCH >= 10
+struct panvk_fs_lazy_state {
+   struct pan_compile_inputs inputs;
+   struct pan_varying_layout varying_layout;
+   bool has_varying_layout;
+   VkShaderCreateFlagsEXT shader_flags;
+   uint32_t view_mask;
+   bool has_ial;
+   struct vk_input_attachment_location_state ial;
+   bool needs_stats_in_db;
+   bool has_clip_demote;
+   uint32_t hw_input_attachment_read;
+   uint32_t hw_tile_image_color_read;
+   bool hw_tile_image_z_read;
+   bool hw_tile_image_s_read;
+   uint32_t nir_blob_size;
+   void *nir_blob;
+};
+#endif
 
 struct panvk_lower_sysvals_context {
    struct panvk_shader_variant *shader;
@@ -1599,6 +1621,12 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 #if PAN_ARCH < 9
    panvk_pool_free_mem(&shader->desc_info.others.map);
 #elif PAN_ARCH >= 10
+   if (shader->fs_lazy) {
+      free(shader->fs_lazy->nir_blob);
+      free(shader->fs_lazy);
+      shader->fs_lazy = NULL;
+   }
+   simple_mtx_destroy(&shader->lazy_lock);
    vk_free2(&vk_dev->alloc, pAllocator, shader->gs_xfb_copies);
 #endif
 
@@ -4591,10 +4619,23 @@ panvk_nir_lower_depth_bounds_fs(nir_shader *nir)
 }
 
 static bool
-panvk_nir_lower_fs_statistics(nir_shader *nir)
+panvk_nir_lower_fs_statistics_at(nir_shader *nir, bool after_clip_demote)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_cursor cursor = nir_before_impl(impl);
+
+   if (after_clip_demote) {
+      nir_block *start = nir_start_block(impl);
+      nir_foreach_instr(instr, start) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote_if) {
+            cursor = nir_after_instr(instr);
+            break;
+         }
+      }
+   }
+
+   nir_builder b = nir_builder_at(cursor);
 
    nir_def *active = nir_inot(&b, nir_is_helper_invocation(&b, 1));
    nir_if *nif_active = nir_push_if(&b, active);
@@ -4621,6 +4662,12 @@ panvk_nir_lower_fs_statistics(nir_shader *nir)
 
    return nir_progress(true, impl, nir_metadata_none);
 }
+
+static bool
+panvk_nir_lower_fs_statistics(nir_shader *nir)
+{
+   return panvk_nir_lower_fs_statistics_at(nir, false);
+}
 #endif
 
 static VkResult
@@ -4646,6 +4693,9 @@ panvk_compile_shader(struct panvk_device *dev,
                              pAllocator, size);
    if (shader == NULL)
       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+#if PAN_ARCH >= 10
+   simple_mtx_init(&shader->lazy_lock, mtx_plain);
+#endif
 
    nir_variable_mode robust_modes = 0;
    if (info->robustness->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
@@ -5576,16 +5626,27 @@ panvk_compile_shader(struct panvk_device *dev,
       nir_shader *nir = info->nir;
 
 #if PAN_ARCH >= 10
+      const bool static_depth_bounds =
+         state && state->ds &&
+         state->ds->depth.bounds_test.enable &&
+         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
       const bool needs_depth_bounds =
          !state || !state->ds ||
          state->ds->depth.bounds_test.enable ||
          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
       const bool needs_stats =
          dev->vk.enabled_features.pipelineStatisticsQuery;
+      const bool use_lazy = PANVK_PERF(FS_LAZY_VARIANTS);
+      const bool eager_db =
+         needs_depth_bounds && (!use_lazy || static_depth_bounds);
+      const bool eager_stats = needs_stats && !use_lazy;
+      const bool defer_db = needs_depth_bounds && !eager_db;
+      const bool defer_stats = needs_stats && !eager_stats;
       nir_shader *db_nir =
-         needs_depth_bounds ? nir_shader_clone(NULL, info->nir) : NULL;
+         eager_db ? nir_shader_clone(NULL, info->nir) : NULL;
       nir_shader *stats_nir =
-         needs_stats ? nir_shader_clone(NULL, info->nir) : NULL;
+         eager_stats ? nir_shader_clone(NULL, info->nir) : NULL;
+      bool has_clip_demote = false;
 #endif
 
       if (state && state->ms && state->ms->sample_shading_enable)
@@ -5611,8 +5672,12 @@ panvk_compile_shader(struct panvk_device *dev,
             clip_dist_mask =
                BITFIELD_MASK(MIN2(nir->info.clip_distance_array_size, 8));
          }
-         if (clip_dist_mask)
+         if (clip_dist_mask) {
             NIR_PASS(_, nir, panvk_nir_lower_clip_fs, clip_dist_mask);
+#if PAN_ARCH >= 10
+            has_clip_demote = true;
+#endif
+         }
       }
 #endif
 
@@ -5633,6 +5698,62 @@ panvk_compile_shader(struct panvk_device *dev,
 
 #if PAN_ARCH >= 10
       NIR_PASS(_, nir, panvk_nir_lower_viewport_index_fs);
+
+      /* Snapshot the descriptor-lowered NIR (before pan_nir_lower_fs_outputs)
+       * so DEPTH_BOUNDS / STATISTICS variants can be compiled lazily on first
+       * draw that actually activates them, avoiding 3x compile overhead. */
+      if (defer_db || defer_stats) {
+         struct panvk_fs_lazy_state *lazy = calloc(1, sizeof(*lazy));
+         if (!lazy) {
+            ralloc_free(db_nir);
+            ralloc_free(stats_nir);
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         struct blob nir_blob;
+         blob_init(&nir_blob);
+         nir_serialize(&nir_blob, nir, false);
+         if (nir_blob.out_of_memory || nir_blob.size == 0) {
+            blob_finish(&nir_blob);
+            free(lazy);
+            ralloc_free(db_nir);
+            ralloc_free(stats_nir);
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         lazy->nir_blob = malloc(nir_blob.size);
+         if (!lazy->nir_blob) {
+            blob_finish(&nir_blob);
+            free(lazy);
+            ralloc_free(db_nir);
+            ralloc_free(stats_nir);
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         memcpy(lazy->nir_blob, nir_blob.data, nir_blob.size);
+         lazy->nir_blob_size = (uint32_t)nir_blob.size;
+         blob_finish(&nir_blob);
+
+         lazy->inputs = inputs;
+         lazy->inputs.varying_layout = NULL;
+         if (vs_varying_layout) {
+            lazy->varying_layout = *vs_varying_layout;
+            lazy->has_varying_layout = true;
+         }
+         lazy->shader_flags = info->flags;
+         lazy->view_mask = (state && state->mv) ? state->mv->view_mask : 0;
+         if (state && state->ial) {
+            lazy->has_ial = true;
+            lazy->ial = *state->ial;
+         }
+         lazy->needs_stats_in_db = needs_stats;
+         lazy->has_clip_demote = has_clip_demote;
+         lazy->hw_input_attachment_read = variant->fs.input_attachment_read;
+         lazy->hw_tile_image_color_read = variant->fs.tile_image_color_read;
+         lazy->hw_tile_image_z_read = variant->fs.tile_image_z_read;
+         lazy->hw_tile_image_s_read = variant->fs.tile_image_s_read;
+         shader->fs_lazy = lazy;
+      }
 #endif
 
       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
@@ -5667,7 +5788,7 @@ panvk_compile_shader(struct panvk_device *dev,
       #endif
 
 #if PAN_ARCH >= 10
-      if (needs_depth_bounds) {
+      if (eager_db) {
          struct panvk_shader_variant *db_variant =
             &shader->variants[PANVK_FS_VARIANT_DEPTH_BOUNDS];
          struct panvk_shader_desc_info db_desc_info = {0};
@@ -5731,7 +5852,7 @@ panvk_compile_shader(struct panvk_device *dev,
          }
       }
 
-      if (needs_stats) {
+      if (eager_stats) {
          struct panvk_shader_variant *stats_variant =
             &shader->variants[PANVK_FS_VARIANT_STATISTICS];
          struct panvk_shader_desc_info stats_desc_info = {0};
@@ -5867,12 +5988,122 @@ panvk_compile_shader(struct panvk_device *dev,
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          return result;
       }
+#if PAN_ARCH >= 10
+      if (variant->bin_size) {
+         unsigned vidx = variant - shader->variants;
+         shader->compiled_variant_mask |= BITFIELD_BIT(vidx);
+      }
+#endif
    }
 
    *shader_out = &shader->vk;
 
    return result;
 }
+
+#if PAN_ARCH >= 10
+const struct panvk_shader_variant *
+panvk_per_arch(shader_get_fs_variant_lazy)(struct panvk_device *dev,
+                                           struct panvk_shader *shader,
+                                           enum panvk_fs_variant vidx,
+                                           VkResult *err_out)
+{
+   assert(shader && shader->vk.stage == MESA_SHADER_FRAGMENT);
+   assert(vidx == PANVK_FS_VARIANT_DEPTH_BOUNDS ||
+          vidx == PANVK_FS_VARIANT_STATISTICS);
+
+   const uint32_t bit = BITFIELD_BIT(vidx);
+   if (likely(__atomic_load_n(&shader->compiled_variant_mask, __ATOMIC_ACQUIRE) & bit))
+      return &shader->variants[vidx];
+
+   simple_mtx_lock(&shader->lazy_lock);
+   if (__atomic_load_n(&shader->compiled_variant_mask, __ATOMIC_ACQUIRE) & bit) {
+      simple_mtx_unlock(&shader->lazy_lock);
+      return &shader->variants[vidx];
+   }
+
+   const struct panvk_fs_lazy_state *lazy = shader->fs_lazy;
+   if (!lazy || !lazy->nir_blob || !lazy->nir_blob_size) {
+      simple_mtx_unlock(&shader->lazy_lock);
+      return NULL;
+   }
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, lazy->nir_blob, lazy->nir_blob_size);
+   nir_shader *nir = nir_deserialize(
+      NULL, pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_FRAGMENT, false),
+      &reader);
+   if (!nir) {
+      if (err_out)
+         *err_out = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      simple_mtx_unlock(&shader->lazy_lock);
+      return NULL;
+   }
+
+   struct panvk_shader_variant *var = &shader->variants[vidx];
+   memset(var, 0, sizeof(*var));
+   var->fs.input_attachment_read = lazy->hw_input_attachment_read;
+   var->fs.tile_image_color_read = lazy->hw_tile_image_color_read;
+   var->fs.tile_image_z_read = lazy->hw_tile_image_z_read;
+   var->fs.tile_image_s_read = lazy->hw_tile_image_s_read;
+
+   if (vidx == PANVK_FS_VARIANT_STATISTICS) {
+      NIR_PASS(_, nir, panvk_nir_lower_fs_statistics_at, lazy->has_clip_demote);
+   } else {
+      /* DEPTH_BOUNDS: insert statistics first (after clip demote if present),
+       * then prepend depth_bounds demote_if ahead of it. */
+      if (lazy->needs_stats_in_db)
+         NIR_PASS(_, nir, panvk_nir_lower_fs_statistics_at, lazy->has_clip_demote);
+      NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
+
+      uint32_t db_color_read = 0;
+      bool db_z_read = false, db_s_read = false;
+      NIR_PASS(_, nir, panvk_nir_lower_tile_image, &db_color_read, &db_z_read,
+               &db_s_read);
+      var->fs.tile_image_color_read |= db_color_read;
+      var->fs.tile_image_z_read |= db_z_read;
+      var->fs.tile_image_s_read |= db_s_read;
+   }
+
+   NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, 0);
+
+   struct pan_compile_inputs inputs = lazy->inputs;
+   if (lazy->has_varying_layout)
+      inputs.varying_layout = &lazy->varying_layout;
+
+   struct vk_multiview_state mv_state = {
+      .view_mask = lazy->view_mask,
+   };
+   struct vk_graphics_pipeline_state st = {
+      .mv = &mv_state,
+      .ial = lazy->has_ial ? &lazy->ial : NULL,
+   };
+
+   var->own_bin = true;
+   panvk_per_arch(compiler_lock)();
+   VkResult res = panvk_compile_nir(dev, nir, lazy->shader_flags, &inputs, &st,
+                                    NULL, &shader->desc_info, var);
+   panvk_per_arch(compiler_unlock)();
+   ralloc_free(nir);
+
+   if (res == VK_SUCCESS)
+      res = panvk_shader_upload(dev, var, &dev->vk.alloc);
+
+   if (res != VK_SUCCESS) {
+      panvk_shader_variant_destroy(var);
+      memset(var, 0, sizeof(*var));
+      if (err_out)
+         *err_out = res;
+      simple_mtx_unlock(&shader->lazy_lock);
+      return NULL;
+   }
+
+   __atomic_store_n(&shader->compiled_variant_mask,
+                    shader->compiled_variant_mask | bit, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&shader->lazy_lock);
+   return var;
+}
+#endif
 
 #if PAN_ARCH >= 10
 VkResult
@@ -5921,6 +6152,9 @@ panvk_per_arch(create_shader_from_binary)(struct panvk_device *dev,
                              &dev->vk.alloc, size);
    if (shader == NULL)
       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+#if PAN_ARCH >= 10
+   simple_mtx_init(&shader->lazy_lock, mtx_plain);
+#endif
 
    assert(panvk_shader_num_variants(info->stage) == 1);
 
@@ -6242,6 +6476,9 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       vk_shader_zalloc(vk_dev, &panvk_shader_ops, stage, pAllocator, size);
    if (shader == NULL)
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+#if PAN_ARCH >= 10
+   simple_mtx_init(&shader->lazy_lock, mtx_plain);
+#endif
 
    result = shader_desc_info_deserialize(device, blob, shader);
    if (result != VK_SUCCESS) {
@@ -6288,7 +6525,67 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
          return result;
       }
+#if PAN_ARCH >= 10
+      if (variant->bin_size) {
+         unsigned vidx = variant - shader->variants;
+         shader->compiled_variant_mask |= BITFIELD_BIT(vidx);
+      }
+#endif
    }
+
+#if PAN_ARCH >= 10
+   uint8_t has_fs_lazy = blob_read_uint8(blob);
+   if (blob->overrun) {
+      panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+      return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   }
+   if (has_fs_lazy) {
+      struct panvk_physical_device *phys_dev =
+         to_panvk_physical_device(device->vk.physical);
+      struct panvk_fs_lazy_state *lazy = calloc(1, sizeof(*lazy));
+      if (!lazy) {
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      lazy->inputs.arch = blob_read_uint32(blob);
+      lazy->inputs.model = phys_dev->model;
+      lazy->inputs.view_mask = blob_read_uint32(blob);
+      lazy->inputs.robust_modes = blob_read_uint32(blob);
+      lazy->inputs.robust_descriptors = blob_read_uint8(blob) != 0;
+      lazy->has_varying_layout = blob_read_uint8(blob) != 0;
+      if (lazy->has_varying_layout)
+         blob_copy_bytes(blob, &lazy->varying_layout, sizeof(lazy->varying_layout));
+      lazy->shader_flags = blob_read_uint32(blob);
+      lazy->view_mask = blob_read_uint32(blob);
+      lazy->has_ial = blob_read_uint8(blob) != 0;
+      if (lazy->has_ial)
+         blob_copy_bytes(blob, &lazy->ial, sizeof(lazy->ial));
+      lazy->needs_stats_in_db = blob_read_uint8(blob) != 0;
+      lazy->has_clip_demote = blob_read_uint8(blob) != 0;
+      lazy->hw_input_attachment_read = blob_read_uint32(blob);
+      lazy->hw_tile_image_color_read = blob_read_uint32(blob);
+      lazy->hw_tile_image_z_read = blob_read_uint8(blob) != 0;
+      lazy->hw_tile_image_s_read = blob_read_uint8(blob) != 0;
+      lazy->nir_blob_size = blob_read_uint32(blob);
+      if (blob->overrun || !lazy->nir_blob_size) {
+         free(lazy);
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+      lazy->nir_blob = malloc(lazy->nir_blob_size);
+      if (!lazy->nir_blob) {
+         free(lazy);
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      blob_copy_bytes(blob, lazy->nir_blob, lazy->nir_blob_size);
+      shader->fs_lazy = lazy;
+      if (blob->overrun) {
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+   }
+#endif
 
    *shader_out = &shader->vk;
 
@@ -6408,9 +6705,40 @@ panvk_shader_serialize(struct vk_device *vk_dev,
    }
 #endif
 
+#if PAN_ARCH >= 10
+   simple_mtx_lock(&shader->lazy_lock);
+#endif
    panvk_shader_foreach_variant(shader, variant) {
       panvk_shader_serialize_variant(vk_dev, variant, blob);
    }
+
+#if PAN_ARCH >= 10
+   const struct panvk_fs_lazy_state *lazy = shader->fs_lazy;
+   blob_write_uint8(blob, lazy != NULL ? 1 : 0);
+   if (lazy) {
+      blob_write_uint32(blob, lazy->inputs.arch);
+      blob_write_uint32(blob, lazy->inputs.view_mask);
+      blob_write_uint32(blob, lazy->inputs.robust_modes);
+      blob_write_uint8(blob, lazy->inputs.robust_descriptors ? 1 : 0);
+      blob_write_uint8(blob, lazy->has_varying_layout ? 1 : 0);
+      if (lazy->has_varying_layout)
+         blob_write_bytes(blob, &lazy->varying_layout, sizeof(lazy->varying_layout));
+      blob_write_uint32(blob, lazy->shader_flags);
+      blob_write_uint32(blob, lazy->view_mask);
+      blob_write_uint8(blob, lazy->has_ial ? 1 : 0);
+      if (lazy->has_ial)
+         blob_write_bytes(blob, &lazy->ial, sizeof(lazy->ial));
+      blob_write_uint8(blob, lazy->needs_stats_in_db ? 1 : 0);
+      blob_write_uint8(blob, lazy->has_clip_demote ? 1 : 0);
+      blob_write_uint32(blob, lazy->hw_input_attachment_read);
+      blob_write_uint32(blob, lazy->hw_tile_image_color_read);
+      blob_write_uint8(blob, lazy->hw_tile_image_z_read ? 1 : 0);
+      blob_write_uint8(blob, lazy->hw_tile_image_s_read ? 1 : 0);
+      blob_write_uint32(blob, lazy->nir_blob_size);
+      blob_write_bytes(blob, lazy->nir_blob, lazy->nir_blob_size);
+   }
+   simple_mtx_unlock(&shader->lazy_lock);
+#endif
 
    return !blob->out_of_memory;
 }

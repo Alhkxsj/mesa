@@ -19,7 +19,7 @@
 #include "vk_render_pass.h"
 
 static enum pan_fb_load_op
-get_att_fb_load_op(const VkRenderingAttachmentInfo *att)
+get_att_fb_load_op(const VkRenderingAttachmentInfo *att, bool will_store)
 {
    switch (att->loadOp) {
    case VK_ATTACHMENT_LOAD_OP_CLEAR:
@@ -35,14 +35,13 @@ get_att_fb_load_op(const VkRenderingAttachmentInfo *att)
        *     no values are written to the attachment during the render pass.
        *
        * With VK_ATTACHMENT_LOAD_OP_DONT_CARE + VK_ATTACHMENT_STORE_OP_NONE,
-       * we need to preserve the contents throughout partial renders. The
-       * easiest way to do that is forcing a preload, so that partial stores
-       * for unused attachments will be no-op'd by writing existing contents.
-       *
-       * TODO: disable preload when we have clean_tile_write_enable = false
-       * as an optimization
+       * we only need to preserve the contents if a store or partial-render
+       * spill will write back to this attachment's plane (e.g. incremental
+       * rendering or an interleaved depth/stencil sibling that IS stored).
+       * When the attachment is never stored (and IR spill is inactive), DRAM
+       * contents are naturally preserved without any preload.
        */
-      if (att->storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+      if (att->storeOp == VK_ATTACHMENT_STORE_OP_NONE && will_store)
          return PAN_FB_LOAD_IMAGE;
       else
          return PAN_FB_LOAD_NONE;
@@ -190,9 +189,16 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       MAX2(render->fb.nr_samples,
            pan_image_view_get_nr_samples(&iview->pview));
 
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool no_ir_spill = PAN_ARCH >= 10 && panvk_device_uses_kbase(dev);
+   const bool color_will_store =
+      !no_ir_spill ||
+      att->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
+      att->resolveMode != VK_RESOLVE_MODE_NONE;
+
    render->fb.load.rts[index] = (struct pan_fb_load_target) {
-      .in_bounds_load = get_att_fb_load_op(att),
-      .border_load = PAN_FB_LOAD_IMAGE,
+      .in_bounds_load = get_att_fb_load_op(att, color_will_store),
+      .border_load = color_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
       .always = att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
       .msaa = ms2ss ? PAN_FB_MSAA_COPY_SINGLE
                     : PAN_FB_MSAA_COPY_ALL,
@@ -413,17 +419,30 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
       assert(z_iview->pview.nr_samples == s_iview->pview.nr_samples);
    }
 
-   /* Set up the framebuffer formats for Z/S as well as framefubber loads or
+   /* Set up the framebuffer formats for Z/S as well as framebuffer loads or
     * clears, as needed.
     */
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool no_ir_spill = PAN_ARCH >= 10 && panvk_device_uses_kbase(dev);
+   const bool z_has_resolve = z_att && z_att->resolveMode != VK_RESOLVE_MODE_NONE;
+   const bool s_has_resolve = s_att && s_att->resolveMode != VK_RESOLVE_MODE_NONE;
+   const bool z_needs_store =
+      z_att && (z_att->storeOp == VK_ATTACHMENT_STORE_OP_STORE || z_has_resolve);
+   const bool s_needs_store =
+      s_att && (s_att->storeOp == VK_ATTACHMENT_STORE_OP_STORE || s_has_resolve);
+   const bool interleaved_zs_needs_store = z_needs_store || s_needs_store;
+   const bool z_will_store =
+      !no_ir_spill || (interleaved_zs ? interleaved_zs_needs_store : z_needs_store);
+   const bool s_will_store =
+      !no_ir_spill || (interleaved_zs ? interleaved_zs_needs_store : s_needs_store);
 
    if (z_att) {
       render->fb.layout.z_format = panvk_image_depth_only_pfmt(z_img);
       render->z_pview.load =
          get_z_pan_image_view(z_ms2ss ? z_iview_ss : z_iview);
       render->fb.load.z = (struct pan_fb_load_target) {
-         .in_bounds_load = get_att_fb_load_op(z_att),
-         .border_load = PAN_FB_LOAD_IMAGE,
+         .in_bounds_load = get_att_fb_load_op(z_att, z_will_store),
+         .border_load = z_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
          .always = z_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
          .msaa = z_ms2ss ? PAN_FB_MSAA_COPY_SINGLE
                          : PAN_FB_MSAA_COPY_ALL,
@@ -431,11 +450,12 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
          .clear.depth = z_att->clearValue.depthStencil.depth,
       };
    } else if (interleaved_zs) {
-      /* If we have interleaved Z/S and depth isn't bound, we need to load
-       * it anyway so it doesn't get stompped when we write out at the end.
+      /* If we have interleaved Z/S and depth isn't bound, we only need to load
+       * it when the combined Z/S plane will actually be written out.
        */
       render->fb.layout.z_format = panvk_image_depth_only_pfmt(s_img);
-      render->fb.load.z = pan_fb_load_iview(&render->s_pview.load);
+      if (z_will_store)
+         render->fb.load.z = pan_fb_load_iview(&render->s_pview.load);
    }
 
    if (s_att) {
@@ -443,8 +463,8 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
       render->s_pview.load =
          get_s_pan_image_view(s_ms2ss ? s_iview_ss : s_iview);
       render->fb.load.s = (struct pan_fb_load_target) {
-         .in_bounds_load = get_att_fb_load_op(s_att),
-         .border_load = PAN_FB_LOAD_IMAGE,
+         .in_bounds_load = get_att_fb_load_op(s_att, s_will_store),
+         .border_load = s_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
          .always = s_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
          .msaa = s_ms2ss ? PAN_FB_MSAA_COPY_SINGLE
                          : PAN_FB_MSAA_COPY_ALL,
@@ -452,11 +472,12 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
          .clear.stencil = s_att->clearValue.depthStencil.stencil,
       };
    } else if (interleaved_zs) {
-      /* If we have interleaved Z/S and stencil isn't bound, we need to load
-       * it anyway so it doesn't get stompped when we write out at the end.
+      /* If we have interleaved Z/S and stencil isn't bound, we only need to
+       * load it when the combined Z/S plane will actually be written out.
        */
       render->fb.layout.s_format = panvk_image_stencil_only_pfmt(z_img);
-      render->fb.load.s = pan_fb_load_iview(&render->z_pview.load);
+      if (s_will_store)
+         render->fb.load.s = pan_fb_load_iview(&render->z_pview.load);
    }
 
    /* Set up spill load/stores for incremental rendering */
@@ -513,10 +534,12 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    }
 
    if (interleaved_zs) {
-      /* Store both Z and S together */
+      /* Store both Z and S together only if at least one aspect needs store or
+       * resolve. */
       struct panvk_image_view *iview = z_iview ? z_iview : s_iview;
       render->z_pview.store = get_zs_pan_image_view(iview);
-      render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
+      if (interleaved_zs_needs_store)
+         render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
 
       /* It's probably possible to make resolve shaders work with interleaved
        * Z/S but it's tricky at best.  For now, skip this optimization in the
@@ -935,7 +958,9 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    render->fb.layout.tiling_area_px = ra_px;
 
    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.store);
-   GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
+   if (!(PAN_ARCH >= 10 &&
+         panvk_device_uses_kbase(to_panvk_device(cmdbuf->vk.base.device))))
+      GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
 
    /* Try to optimize and remove unnecessary resolves if we can */
    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,

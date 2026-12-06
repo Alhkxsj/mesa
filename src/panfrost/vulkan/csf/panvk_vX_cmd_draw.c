@@ -590,22 +590,30 @@ get_fs_variant(struct panvk_cmd_buffer *cmdbuf)
                            cmdbuf->state.gfx.fs.required))
       return NULL;
 
-   const struct panvk_shader *shader = cmdbuf->state.gfx.fs.shader;
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_shader *shader =
+      (struct panvk_shader *)cmdbuf->state.gfx.fs.shader;
    if (panvk_depth_bounds_active(&cmdbuf->state.gfx,
                                  &cmdbuf->vk.dynamic_graphics_state)) {
       if (shader) {
+         VkResult err = VK_SUCCESS;
          const struct panvk_shader_variant *db =
-            panvk_shader_depth_bounds_variant(shader);
-         assert(db);
+            panvk_per_arch(shader_get_fs_variant_lazy)(
+               dev, shader, PANVK_FS_VARIANT_DEPTH_BOUNDS, &err);
+         if (!db && err != VK_SUCCESS)
+            vk_command_buffer_set_error(&cmdbuf->vk, err);
          return db;
       }
       return get_depth_bounds_null_fs(cmdbuf);
    }
 
    if (cmdbuf->state.gfx.fs.stats_active && shader) {
+      VkResult err = VK_SUCCESS;
       const struct panvk_shader_variant *stats =
-         panvk_shader_statistics_variant(shader);
-      assert(stats);
+         panvk_per_arch(shader_get_fs_variant_lazy)(
+            dev, shader, PANVK_FS_VARIANT_STATISTICS, &err);
+      if (!stats && err != VK_SUCCESS)
+         vk_command_buffer_set_error(&cmdbuf->vk, err);
       return stats;
    }
 
