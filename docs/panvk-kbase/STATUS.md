@@ -11,14 +11,14 @@
 | 当前 Pin（`-O3` 性能版 + KRAID） | `8b37cd7a640ef2a1bb18613a88b0e0bb9a61342a7163f620df82275235882dd5`（38,823,960 bytes） |
 | 同期调试版（`-O0` + KRAID） | `377f059b6c3779ec05ea5b10372032dcde817204b16cc070fb7c11a8c021c339`（182,137,256 bytes） |
 | 同期仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 bytes，仅依赖 `libc.so.6`） |
-| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`57e5182c…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`df4cada0…`，含 UMA 零停顿 BO Shadowing + 非一致按区刷盘 + `TRANSFER_WRITE→HOST_READ` 屏障门控 + 按需惰性重排）、`dri/libdril_dri.so`（`44efc5a9…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
 | 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → `b580eb1e…` → `b9f11a64…` → `d84341ad…` → **`8b37cd7a…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-8` + Zink `88d41428…`）
+### 当前安装包（`20261206-8` + Zink `df4cada0…`）
 
-本版相对上一版（`d84341ad…` / `20261206-7`）的核心增量（云端 arm64 KRAID CI Run **`47641048197`**，`b820982` + `4c2d2e7` + `8275eb2`，吸收并改进自 `dimensity-9300` 分支）：
+本版相对上一版（`d84341ad…` / `20261206-7`）的核心增量（云端 arm64 KRAID CI Run **`47641048197`**，`b820982` + `4c2d2e7` + `8275eb2`，吸收并改进自 `dimensity-9300` 分支；同期更新系统 Zink `df4cada0…`）：
 
 1. **修复 MTK SLC Tiler Heap 永远未命中 Bug 并建立唯一真相来源（`b820982`）**：
    - 此前 `kbase_graphics_heap_create()` 用 `(gpu_id >> 16)`（`0xd800`）与 `PAN_PROD_ID(13, 8, 0)`（`0x0d0800`）比较导致条件永远为假、SLC group 6 从未实际启用；
@@ -35,6 +35,10 @@
 5. **装机全链路验收与实测数据**：
    - `run-acceptance.sh --fast`（46s 全绿）：`FINAL_RELEASE_ACCEPTANCE_V2_PASSED` — 195 扩展 + 4 档回退、`DVFS_DDR_PROBE PASS`（含双 `SIGKILL` 恢复）、1280×720 光追 Bifrost **`194.07 FPS / 430.62 MRays/s`**（较 `-7` +8.1%）& KRAID **`181.03 ~ 188.46 FPS / 401.68 ~ 418.17 MRays/s`**（较 `-7` +5.4% ~ +9.7%，0 像素差异、VVL 0 错）、Fast CTS **411 / 411**、headless `vkmark` **`23,699`**（历史新高）、`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 窗采 479 帧 / 450 捕获 0 丢帧；
    - 定向 KRAID CTS：`ubo.random.scalar_types.*` **25/25**、`robustness2.bind.*uniform_buffer.*` **748/748**、`timeline_semaphore.one_to_n.*` **12/12**（全部 0 Fail）；宿主单测 **87/87 `pan-kmod-host` + 76/76 `bifrost_tests` + `valhall_tests` PASS**。
+6. **Zink-on-PanVK 板块 A：UMA 零停顿 BO Shadowing + 非一致按区刷盘 + 批量屏障门控（`libgallium` `df4cada0…`）**：
+   - 融合 Panfrost 无等待 BO Shadowing 与 Freedreno 未覆写前后缀拷贝，在 `zink_resource.c` 新增 `shadow_readonly_busy_buffer()` 与 `HOST_CACHED` 门控的 `zink_try_cpu_copy_buffer()`（规避 ARM64 读 WC 非缓存内存惩罚），彻底消除无 `DISCARD` 动态 `glMapBuffer(WRITE)` 在 GPU 只读忙碌时的 CPU-GPU 同步停顿，且不拆 TBDR RenderPass；
+   - 修复 `zink_transfer_flush_region()` 非一致 buffer 整块过刷为按区间 `src_offset..size` 刷盘；在 `zink_batch.c` / `zink_blit.c` / `zink_clear.c` / `zink_context.c` / `zink_query.c` 门控每 batch 末尾 `TRANSFER_WRITE→HOST_READ` 全局屏障（仅本 batch 写入过 `host_visible` 资源时发射）；
+   - 真机 33 场景 `glmark2`（`1280x720`，`DISPLAY=:1`）：总分 **`10,641 → 12,314`（+15.7%）**，`buffer:map` **`625 → 1,953 FPS`（3.12×）**，`buffer:interleave=true` **`863 → 1,423 FPS`（+64.9%）**，`ideas` **`949 → 1,503~1,876 FPS`（+58% ~ +98%）**，`shading:phong` **`6,215 → 12,903 FPS`（+107.6%）**。
 
 ### 上一版（`d84341ad…` / `20261206-7` + Zink `88d41428…`）
 
