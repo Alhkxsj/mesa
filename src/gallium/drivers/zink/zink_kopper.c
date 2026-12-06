@@ -24,6 +24,7 @@
 
 #include "util/detect_os.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
 
 #include "zink_context.h"
 #include "zink_screen.h"
@@ -32,9 +33,12 @@
 #include "zink_kopper.h"
 
 static void
-zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int interval)
+zink_kopper_set_present_mode_for_interval(const struct zink_screen *screen,
+                                          struct kopper_displaytarget *cdt,
+                                          int interval)
 {
 #if DETECT_OS_WINDOWS
+    (void)screen;
     // not hooked up yet so let's not sabotage benchmarks
     cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
 #else
@@ -48,12 +52,27 @@ zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int 
        * control protocol when in IMMEDIATE mode.
        *
        * Let's use MAILBOX on wayland to prevent breaking these applications.
+       *
+       * On X11 with PanVK or Termux:X11, also prefer MAILBOX so WSI uses
+       * standard single-in-flight PresentPixmap coalescing in wsi_common_x11.c
+       * instead of stalling every frame on synchronous X11 IMMEDIATE IPC
+       * (matching `vkmark -p mailbox`).
        */
-      if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR) &&
-          cdt->type != KOPPER_WAYLAND)
-         cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-      else
+      const bool prefer_mailbox =
+         cdt->type == KOPPER_WAYLAND ||
+         (cdt->type == KOPPER_X11 &&
+          (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK ||
+           debug_get_bool_option("WSI_X11_TERMUX", false)));
+
+      if (prefer_mailbox &&
+          (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_MAILBOX_KHR)))
          cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+      else if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR))
+         cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+      else if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_MAILBOX_KHR))
+         cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+      else
+         cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
    } else if (interval > 0) {
       cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
    }
@@ -146,7 +165,7 @@ kopper_CreateSurface(struct zink_screen *screen, struct kopper_displaytarget *cd
          cdt->present_modes |= BITFIELD_BIT(modes[i]);
    }
 
-   zink_kopper_set_present_mode_for_interval(cdt, cdt->info.initial_swap_interval);
+   zink_kopper_set_present_mode_for_interval(screen, cdt, cdt->info.initial_swap_interval);
 
    return surface;
 fail:
@@ -1306,7 +1325,7 @@ zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *p
    zink_tc_context_unwrap(pctx);
    zink_kopper_sync_idx(res);
 
-   zink_kopper_set_present_mode_for_interval(cdt, interval);
+   zink_kopper_set_present_mode_for_interval(screen, cdt, interval);
 
    if (old_present_mode == cdt->present_mode)
       return;
