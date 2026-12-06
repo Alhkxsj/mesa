@@ -425,8 +425,8 @@ EOF
     chmod 0644 "$stage/etc/profile.d/panvk-kbase.sh"
 
     if [ -d "$SCRIPT_DIR/docs/panvk-kbase" ]; then
-        for doc in README.md README.zh-CN.md ARCHITECTURE.md \
-                   DEVELOPMENT.md STATUS.md LICENSING.md; do
+        for doc in README.md README.zh-CN.md BRANCHES.md ARCHITECTURE.md \
+                   DEVELOPMENT.md STATUS.md CHANGELOG.md ROADMAP.md LICENSING.md; do
             if [ -f "$SCRIPT_DIR/docs/panvk-kbase/$doc" ]; then
                 install -m 0644 "$SCRIPT_DIR/docs/panvk-kbase/$doc" \
                     "$stage/usr/share/doc/mesa-panvk-kbase/$doc"
@@ -457,9 +457,9 @@ Conflicts: mesa-vulkan-drivers
 Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libvulkan1
 Section: libs
 Priority: optional
-Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali-G925 kbase CSF
- Locally built and verified performance (-O3) Mesa PanVK Vulkan 1.4
- driver for Arm Mali kbase CSF (/dev/mali0) in Linux chroot.
+Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali Valhall kbase CSF
+ Locally built Mesa PanVK Vulkan 1.4 driver and panvk-kbase-powerd arbiter
+ for Arm Mali Valhall (Immortalis-G925 / G720) mali_kbase CSF (/dev/mali0).
  SHA256: ${sha}.
 EOF
 
