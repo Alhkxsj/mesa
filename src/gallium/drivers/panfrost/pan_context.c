@@ -841,8 +841,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Occlusion query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
       if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
          return false;
       panfrost_bo_kbase_cache_sync(
@@ -862,14 +865,25 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
 
          vresult->u64 = passed;
       } else {
-         vresult->b = !!result[0];
+         bool passed = false;
+         for (int i = 0; i < dev->core_id_range; ++i) {
+            if (result[i]) {
+               passed = true;
+               break;
+            }
+         }
+         vresult->u64 = 0;
+         vresult->b = passed;
       }
 
       break;
 
    case PIPE_QUERY_TIMESTAMP: {
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Timestamp query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
       if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
          return false;
       panfrost_bo_kbase_cache_sync(
@@ -889,8 +903,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    }
 
    case PIPE_QUERY_TIME_ELAPSED: {
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Time elapsed query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
       if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
          return false;
       panfrost_bo_kbase_cache_sync(
@@ -918,6 +935,92 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    }
 
    return true;
+}
+
+static void
+panfrost_get_query_result_resource(struct pipe_context *pipe,
+                                   struct pipe_query *q,
+                                   enum pipe_query_flags flags,
+                                   enum pipe_query_value_type result_type,
+                                   int index, struct pipe_resource *resource,
+                                   unsigned offset)
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+   struct panfrost_query *query = (struct panfrost_query *)q;
+   unsigned size = (result_type <= PIPE_QUERY_TYPE_U32) ? 4 : 8;
+
+   if (!resource || (uint64_t)offset + size > resource->width0)
+      return;
+
+   uint64_t val = 0;
+
+   if (index < 0) {
+      /* GL_QUERY_RESULT_AVAILABLE: non-blocking readiness check */
+      if (query->rsrc) {
+         struct panfrost_resource *rsrc = pan_resource(query->rsrc);
+         panfrost_flush_writer(ctx, rsrc, "Query availability");
+         val = panfrost_resource_wait(rsrc, ctx, 0, false) ? 1 : 0;
+      } else {
+         switch (query->type) {
+         case PIPE_QUERY_TIMESTAMP_DISJOINT:
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+         case PIPE_QUERY_PRIMITIVES_EMITTED:
+         case PAN_QUERY_DRAW_CALLS:
+            val = 1;
+            break;
+         default:
+            val = 0;
+            break;
+         }
+      }
+   } else {
+      bool wait = (flags & PIPE_QUERY_WAIT) != 0;
+      union pipe_query_result res = {0};
+
+      if (!panfrost_get_query_result(pipe, q, wait, &res))
+         return;
+
+      switch (query->type) {
+      case PIPE_QUERY_OCCLUSION_PREDICATE:
+      case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+         val = res.b ? 1 : 0;
+         break;
+      case PIPE_QUERY_TIMESTAMP_DISJOINT:
+         val = (index == 0) ? res.timestamp_disjoint.frequency
+                            : (res.timestamp_disjoint.disjoint ? 1 : 0);
+         break;
+      default:
+         val = res.u64;
+         break;
+      }
+   }
+
+   uint64_t out = 0;
+   switch (result_type) {
+   case PIPE_QUERY_TYPE_I32: {
+      int32_t clamped = (val > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_U32: {
+      uint32_t clamped =
+         (val > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_I64: {
+      int64_t clamped = (val > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_U64:
+      out = val;
+      break;
+   default:
+      UNREACHABLE("Invalid query result type");
+   }
+
+   pipe_buffer_write(pipe, resource, offset, size, &out);
 }
 
 /*
@@ -1186,6 +1289,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    gallium->begin_query = panfrost_begin_query;
    gallium->end_query = panfrost_end_query;
    gallium->get_query_result = panfrost_get_query_result;
+   gallium->get_query_result_resource = panfrost_get_query_result_resource;
 
    gallium->create_stream_output_target = panfrost_create_stream_output_target;
    gallium->stream_output_target_destroy =

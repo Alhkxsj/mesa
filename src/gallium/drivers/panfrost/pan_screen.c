@@ -888,6 +888,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->nir_images_as_deref = false;
 
    caps->doubles = dev->arch >= 6;
+   caps->query_buffer_object = true;
    caps->texture_barrier = true;
    caps->fs_fine_derivative = dev->arch >= 6;
    caps->shader_group_vote = dev->arch >= 9;
