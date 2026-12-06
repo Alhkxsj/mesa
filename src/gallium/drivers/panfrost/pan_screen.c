@@ -636,19 +636,23 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
     * direction to match pipe_compute_caps.max_threads_per_block.
     * That still exceeds the minimum-maximum.
     */
+   const struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
+   unsigned max_threads = dev->arch >= 6 ? 256 : 128;
+   if (dev->arch >= 9) {
+      /* With force_half_regs (32-work-register cap) in bi_ra.c for large
+       * workgroups, Valhall/5th-Gen cores can safely execute up to
+       * min(max_threads_per_wg, max_threads_per_core(32 regs)).
+       * Clamp to [256, 1024] (COMPUTE_SIZE_WORKGROUP is 10-bit minus-1). */
+      unsigned max_threads_32 = pan_compute_max_threads_per_core(props, 32);
+      max_threads = MIN2(props->max_threads_per_wg, max_threads_32);
+      max_threads = CLAMP(max_threads, 256, 1024);
+   }
+
    caps->max_block_size[0] =
    caps->max_block_size[1] =
-   caps->max_block_size[2] = dev->arch >= 6 ? 256 : 128;
+   caps->max_block_size[2] = max_threads;
 
-   /* On Bifrost and newer, all GPUs can support at least 256 threads
-    * regardless of register usage, so we report 256.
-    *
-    * On Midgard, with maximum register usage, the maximum
-    * thread count is only 64. We would like to report 64 here, but
-    * the GLES3.1 spec minimum is 128, so we report 128 and limit
-    * the register allocation of affected compute kernels.
-    */
-   caps->max_threads_per_block = dev->arch >= 6 ? 256 : 128;
+   caps->max_threads_per_block = max_threads;
 
    const uint64_t available_ram =
       os_get_gpu_heap_size(screen->heap_memory_percent, NULL);
@@ -669,7 +673,7 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
    caps->max_clock_frequency = 800; /* MHz -- TODO */
    caps->max_compute_units = dev->core_count;
    caps->subgroup_sizes = pan_subgroup_size(dev->arch);
-   caps->max_variable_threads_per_block = 1024; // TODO
+   caps->max_variable_threads_per_block = max_threads;
 }
 
 static void
@@ -883,9 +887,16 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->nir_images_as_deref = false;
 
+   caps->texture_barrier = true;
+   caps->fs_fine_derivative = dev->arch >= 6;
+   caps->shader_group_vote = dev->arch >= 9;
+   caps->texture_query_samples = dev->arch >= 9;
+   caps->gl_spirv = dev->arch >= 6;
+
    caps->draw_indirect = true;
 
    caps->multi_draw_indirect = dev->arch >= 10;
+   caps->multi_draw_indirect_params = dev->arch >= 10;
 
    caps->start_instance =
    caps->draw_parameters = pan_is_bifrost(dev);

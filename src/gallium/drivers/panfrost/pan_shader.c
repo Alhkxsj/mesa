@@ -187,6 +187,15 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
 
    if (dev->arch >= 9 && mesa_shader_stage_is_compute(s->info.stage)) {
       out->info.cs.allow_merging_workgroups = valhall_can_merge_workgroups(s);
+
+      const struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
+      uint64_t wg_threads =
+         s->info.workgroup_size_variable
+            ? props->max_threads_per_wg
+            : (uint64_t)s->info.workgroup_size[0] *
+              s->info.workgroup_size[1] * s->info.workgroup_size[2];
+      if (wg_threads > pan_compute_max_threads_per_core(props, 64))
+         inputs.force_half_regs = true;
    }
 
    NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);

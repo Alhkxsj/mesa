@@ -2127,12 +2127,23 @@ GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
 
    struct cs_index address = cs_reg64(b, 64);
    struct cs_index counter = cs_reg32(b, 66);
+   if (indirect->indirect_draw_count) {
+      struct cs_index max_count = cs_reg32(b, 68);
+      cs_move32_to(b, max_count, indirect->draw_count);
+      cs_move64_to(b, address,
+                   pan_resource(indirect->indirect_draw_count)->plane.base +
+                      indirect->indirect_draw_count_offset);
+      cs_load32_to(b, counter, address, 0);
+      cs_wait_slot(b, PANFROST_SB_LS);
+      cs_umin32(b, counter, counter, max_count);
+   } else {
+      cs_move32_to(b, counter, indirect->draw_count);
+   }
    cs_move64_to(
       b, address,
       pan_resource(indirect->buffer)->plane.base + indirect->offset);
-   cs_move32_to(b, counter, indirect->draw_count);
 
-   cs_while(b, MALI_CS_CONDITION_GREATER, counter) {
+   cs_while(b, MALI_CS_CONDITION_NEQUAL, counter) {
       if (info->index_size) {
          /* loads vertex count, instance count, index offset, vertex offset */
          cs_load_to(b, cs_sr_reg_tuple(b, IDVS, INDEX_COUNT, 4), address,

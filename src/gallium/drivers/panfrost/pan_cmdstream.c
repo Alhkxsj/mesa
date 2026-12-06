@@ -3590,6 +3590,10 @@ panfrost_draw_indirect(struct pipe_context *pipe,
    struct pipe_draw_info tmp_info = *info;
 
    panfrost_batch_read_rsrc(batch, pan_resource(indirect->buffer));
+   if (indirect->indirect_draw_count) {
+      panfrost_batch_read_rsrc(batch,
+                               pan_resource(indirect->indirect_draw_count));
+   }
 
    panfrost_update_active_prim(ctx, info->mode);
 

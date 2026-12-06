@@ -37,6 +37,9 @@ struct pan_compile_inputs {
    const struct pan_model *model;
    bool is_blend, is_blit;
    bool no_idvs;
+   /* Restrict RA to 32 work registers (spilling to TLS if needed) so large
+    * compute workgroups fit within num_registers_per_core. */
+   bool force_half_regs;
    uint32_t view_mask;
 
    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
