@@ -582,7 +582,9 @@ panfrost_create_shader_state(struct pipe_context *pctx,
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-               glsl_type_size, nir_lower_io_use_interpolated_input_intrinsics);
+               glsl_type_size,
+               nir_lower_io_lower_64bit_to_32 |
+                  nir_lower_io_use_interpolated_input_intrinsics);
       /* nir_lower_io just computes offsets based on the original deref and
        * lower_indirect_derefs ensures that the array derefs have a constant
        * index.  Constant-fold to get us actual constants in in load/store

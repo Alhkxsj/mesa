@@ -115,8 +115,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
       .lower_unpack_snorm_4x8 = true,                                          \
       .has_pack_32_4x8 = true,                                                 \
                                                                                \
-      .lower_doubles_options =                                                 \
-         nir_lower_dmod, /* TODO: Don't lower supported 64-bit operations */   \
+      .lower_doubles_options = (nir_lower_doubles_options)(~0u),               \
       .lower_int64_options = arch >= 9 ? ~(nir_lower_iadd64) : ~0,             \
       /* Lower 64-bit ops (notably the shifts used for pointer arithmetic)    \
        * ourselves, after nir_opt_load_store_vectorize. Letting the frontend  \
@@ -136,8 +135,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
           nir_float_muladd_support_fuse,                                       \
       .float_mul_add32 = nir_float_muladd_support_has_ffma |                   \
           nir_float_muladd_support_fuse,                                       \
-      .float_mul_add64 = nir_float_muladd_support_has_ffma |                   \
-          nir_float_muladd_support_fuse,                                       \
+      .float_mul_add64 = 0,                                                    \
                                                                                \
       .lower_uniforms_to_ubo = true,                                           \
                                                                                \
