@@ -372,4 +372,6 @@ bool pan_nir_opt_push_ubo(nir_shader *nir,
                           struct pan_fau_layout *fau,
                           uint32_t *ubo_mask_out);
 
+bool pan_nir_opt_sink_alu_of_phi(nir_shader *nir);
+
 #endif /* __PAN_NIR_H__ */

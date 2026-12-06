@@ -102,6 +102,13 @@ void
 zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, unsigned level, const struct pipe_box *box);
 void
 zink_resource_copies_reset(struct zink_resource *res);
+bool
+zink_try_cpu_copy_buffer(struct zink_context *ctx,
+                         struct zink_resource *dst,
+                         struct zink_resource *src,
+                         unsigned dst_offset,
+                         unsigned src_offset,
+                         unsigned size);
 
 #include "zink_batch.h"
 #include "zink_bo.h"

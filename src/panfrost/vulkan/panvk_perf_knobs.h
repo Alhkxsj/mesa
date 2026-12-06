@@ -37,6 +37,10 @@ enum panvk_perf_knob {
    PANVK_PERF_KBASE_SUBMIT_BATCH = 1 << 9,
    /* Enable 5th-Gen Valhall (arch >= 12) Deferred Vertex Shading (DVS). */
    PANVK_PERF_KBASE_DVS = 1 << 10,
+   /* Lazily compile auxiliary FS variants (DEPTH_BOUNDS / STATISTICS). */
+   PANVK_PERF_FS_LAZY_VARIANTS = 1 << 11,
+   /* Use U_INTERLEAVED + direct GPU copy for ASTC/ETC2 compressed images. */
+   PANVK_PERF_COMPRESSED_U_TILED = 1 << 12,
 };
 
 extern uint32_t panvk_perf_knobs;

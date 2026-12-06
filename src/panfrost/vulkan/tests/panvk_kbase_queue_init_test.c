@@ -47,6 +47,31 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    (void)state;
 }
 
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   (void)state;
+   (void)queue_ctx;
+   (void)is_busy;
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   (void)state;
+   (void)queue_ctx;
+}
+
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   (void)queue;
+   return false;
+}
+
 static bool
 experiment_enabled(const char *name)
 {
@@ -392,6 +417,13 @@ uint32_t
 panthor_kmod_get_flush_id(const struct pan_kmod_dev *dev)
 {
    abort();
+}
+
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   (void)dev;
+   return 0;
 }
 
 struct kbase_kmod_heap *

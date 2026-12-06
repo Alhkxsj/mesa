@@ -90,6 +90,26 @@ csf_gfx_desc_dirty_sets(struct panvk_cmd_buffer *cmdbuf, uint32_t sets)
    cmdbuf->state.gfx.csf_dirty_sets |= sets;
    gfx_state_set_dirty(cmdbuf, DESC_STATE);
 }
+
+static void
+csf_compute_desc_dirty_sets(struct panvk_cmd_buffer *cmdbuf, uint32_t sets)
+{
+   if (!PANVK_PERF(CSF_DESC_DIRTY)) {
+      cmdbuf->state.compute.csf_dirty_sets_valid = false;
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+      return;
+   }
+
+   if (!sets)
+      return;
+
+   if (!compute_state_dirty(cmdbuf, DESC_STATE)) {
+      cmdbuf->state.compute.csf_dirty_sets = 0;
+      cmdbuf->state.compute.csf_dirty_sets_valid = true;
+   }
+   cmdbuf->state.compute.csf_dirty_sets |= sets;
+   compute_state_set_dirty(cmdbuf, DESC_STATE);
+}
 #endif
 
 static struct panvk_descriptor_set *
@@ -420,10 +440,15 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
-                               pBindDescriptorSetsInfo);
+      uint32_t changed = cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+                                                  pBindDescriptorSetsInfo);
 
+#if PAN_ARCH >= 10
+      csf_compute_desc_dirty_sets(cmdbuf, changed);
+#else
+      (void)changed;
       compute_state_set_dirty(cmdbuf, DESC_STATE);
+#endif
    }
 }
 
@@ -476,7 +501,12 @@ panvk_per_arch(CmdPushDescriptorSet2KHR)(
       push_desc_set_write(cmdbuf, &cmdbuf->state.compute.desc_state,
                           pPushDescriptorSetInfo);
 
+#if PAN_ARCH >= 10
+      csf_compute_desc_dirty_sets(cmdbuf,
+                                  BITFIELD_BIT(pPushDescriptorSetInfo->set));
+#else
       compute_state_set_dirty(cmdbuf, DESC_STATE);
+#endif
    }
 }
 
@@ -516,7 +546,11 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
 #endif
    else
+#if PAN_ARCH >= 10
+      csf_compute_desc_dirty_sets(cmdbuf, BITFIELD_BIT(set));
+#else
       compute_state_set_dirty(cmdbuf, DESC_STATE);
+#endif
 }
 
 static void
@@ -536,6 +570,9 @@ panvk_set_descriptor_buffer_offset(
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
    } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       desc_state = &cmdbuf->state.compute.desc_state;
+#if PAN_ARCH >= 10
+      cmdbuf->state.compute.csf_dirty_sets_valid = false;
+#endif
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
 
@@ -612,6 +649,9 @@ write_embedded_samplers_as_db(struct panvk_cmd_buffer *cmdbuf,
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
    } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       desc_state = &cmdbuf->state.compute.desc_state;
+#if PAN_ARCH >= 10
+      cmdbuf->state.compute.csf_dirty_sets_valid = false;
+#endif
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
 

@@ -368,11 +368,13 @@ write_failed:
 #define KBASE_MTK_ACTIVE_LOCK_NAME      ".panvk_mtk_active.lock"
 #define KBASE_MTK_ACTIVE_LOCK_FALLBACK  "/tmp/.panvk_mtk_active.lock"
 
-#define KBASE_POWER_SAMPLE_MS           80u
+#define KBASE_POWER_POLL_MS             4u
+#define KBASE_POWER_SEND_MS             24u
 #define KBASE_POWER_IDLE_PARK_US        250000ull
 #define KBASE_POWER_CONNECT_TRIES       50
 #define KBASE_POWER_MAX_RESPAWNS        3
 #define KBASE_POWERD_NAME               "panvk-kbase-powerd"
+#define KBASE_DVFS_MAX_QUEUE_PROBES     16u
 
 struct panvk_kbase_dvfs_state {
    struct panvk_kbase_dvfs_state *next;
@@ -380,6 +382,17 @@ struct panvk_kbase_dvfs_state {
    pthread_cond_t power_cond;
    bool power_lock_init;
    bool power_stop;
+
+   /* Registered CSF queue probes for real hardware busy accounting. */
+   pthread_mutex_t probe_lock;
+   bool probe_lock_init;
+   struct {
+      void *ctx;
+      panvk_kbase_dvfs_busy_fn is_busy;
+   } probes[KBASE_DVFS_MAX_QUEUE_PROBES];
+   unsigned nprobes;
+   uint64_t gpu_busy_us;
+   uint64_t gpu_wall_us;
 
    /* Power arbiter client. */
    bool arbiter_enabled;
@@ -609,6 +622,22 @@ kbase_powerd_ensure(struct panvk_kbase_dvfs_state *state)
 }
 
 static bool
+kbase_dvfs_poll_queues(struct panvk_kbase_dvfs_state *state, bool *has_probes)
+{
+   bool busy = false;
+   pthread_mutex_lock(&state->probe_lock);
+   *has_probes = state->nprobes > 0;
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].is_busy(state->probes[i].ctx)) {
+         busy = true;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&state->probe_lock);
+   return busy;
+}
+
+static bool
 kbase_powerd_send(struct panvk_kbase_dvfs_state *state, uint64_t idle_us)
 {
    if (!kbase_powerd_ensure(state))
@@ -625,6 +654,8 @@ kbase_powerd_send(struct panvk_kbase_dvfs_state *state, uint64_t idle_us)
       .presents = __atomic_load_n(&state->present_counter, __ATOMIC_RELAXED),
       .frame_us_ema = __atomic_load_n(&state->ema_frame_us, __ATOMIC_RELAXED),
       .idle_us = idle_us,
+      .gpu_busy_us = state->gpu_busy_us,
+      .gpu_wall_us = state->gpu_wall_us,
    };
    ssize_t sent = send(state->sock, &s, sizeof(s), MSG_NOSIGNAL | MSG_DONTWAIT);
    if (sent == (ssize_t)sizeof(s))
@@ -643,24 +674,75 @@ static void *
 kbase_power_client_thread(void *arg)
 {
    struct panvk_kbase_dvfs_state *state = arg;
+   uint64_t prev_poll_ticks = 0;
+   uint64_t last_send_ticks = 0;
+   uint64_t prev_submits = 0;
+   bool was_busy = false;
 
    pthread_mutex_lock(&state->power_lock);
    while (!state->power_stop &&
           __atomic_load_n(&state->arbiter_enabled, __ATOMIC_ACQUIRE)) {
       if (__atomic_load_n(&state->client_parked, __ATOMIC_ACQUIRE)) {
+         prev_poll_ticks = 0;
+         last_send_ticks = 0;
+         was_busy = true;
          pthread_cond_wait(&state->power_cond, &state->power_lock);
          continue;
       }
       pthread_mutex_unlock(&state->power_lock);
 
       uint64_t last = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_RELAXED);
+      uint64_t cur_submits =
+         __atomic_load_n(&state->submit_counter, __ATOMIC_RELAXED);
       uint64_t now_t = kbase_dvfs_now_ticks();
       uint64_t idle_us =
          (last != 0 && now_t > last) ? kbase_dvfs_ticks_to_us(now_t - last) : 0;
-      bool sent = kbase_powerd_send(state, idle_us);
+
+      bool has_probes = false;
+      bool hw_busy = kbase_dvfs_poll_queues(state, &has_probes);
+      if (has_probes && prev_poll_ticks != 0 && now_t > prev_poll_ticks) {
+         uint64_t dt_us = kbase_dvfs_ticks_to_us(now_t - prev_poll_ticks);
+         if (dt_us > 100000ull)
+            dt_us = 100000ull;
+         state->gpu_wall_us += dt_us;
+         if (hw_busy) {
+            if (was_busy) {
+               state->gpu_busy_us += dt_us;
+            } else if (last > prev_poll_ticks && last < now_t) {
+               uint64_t active_us = kbase_dvfs_ticks_to_us(now_t - last);
+               state->gpu_busy_us += active_us < dt_us ? active_us : dt_us;
+            } else {
+               state->gpu_busy_us += dt_us / 2ull;
+            }
+         } else if (was_busy) {
+            state->gpu_busy_us += dt_us / 2ull;
+         } else if (cur_submits > prev_submits && last > prev_poll_ticks &&
+                    last <= now_t) {
+            uint64_t burst_us = kbase_dvfs_ticks_to_us(now_t - last) / 2ull;
+            state->gpu_busy_us += burst_us < dt_us ? burst_us : dt_us;
+         }
+      }
+      prev_poll_ticks = now_t;
+      prev_submits = cur_submits;
+      was_busy = hw_busy;
+
+      /* Long single compute/RT dispatches keep hardware busy without new submits. */
+      uint64_t report_idle_us = hw_busy ? 0 : idle_us;
+      bool need_send =
+         (last_send_ticks == 0) ||
+         (report_idle_us >= KBASE_POWER_IDLE_PARK_US) ||
+         (now_t > last_send_ticks &&
+          kbase_dvfs_ticks_to_us(now_t - last_send_ticks) >=
+             KBASE_POWER_SEND_MS * 1000ull);
+      bool sent = false;
+      if (need_send) {
+         sent = kbase_powerd_send(state, report_idle_us);
+         if (sent)
+            last_send_ticks = now_t;
+      }
 
       pthread_mutex_lock(&state->power_lock);
-      if (sent && idle_us >= KBASE_POWER_IDLE_PARK_US) {
+      if (sent && !hw_busy && report_idle_us >= KBASE_POWER_IDLE_PARK_US) {
          /* The arbiter has dropped our vote; sleep until the next submit
           * instead of waking every tick. Use SEQ_CST Dekker ordering against
           * notify_active() so ARM64 cannot reorder store-parked past load-submit. */
@@ -676,7 +758,7 @@ kbase_power_client_thread(void *arg)
 
       struct timespec ts;
       timespec_from_nsec(&ts, (uint64_t)os_time_get_nano() +
-                                 KBASE_POWER_SAMPLE_MS * 1000000ull);
+                                 KBASE_POWER_POLL_MS * 1000000ull);
       pthread_cond_timedwait(&state->power_cond, &state->power_lock, &ts);
    }
    pthread_mutex_unlock(&state->power_lock);
@@ -979,11 +1061,57 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
       free(state);
       return NULL;
    }
+   if (pthread_mutex_init(&state->probe_lock, NULL) != 0) {
+      pthread_cond_destroy(&state->power_cond);
+      pthread_mutex_destroy(&state->power_lock);
+      free(state);
+      return NULL;
+   }
+   state->probe_lock_init = true;
 
    state->arbiter_enabled = true;
    state->client_parked = true;
    kbase_dvfs_list_add(state);
    return state;
+}
+
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   if (!state || !queue_ctx || !is_busy || !state->probe_lock_init)
+      return;
+   pthread_mutex_lock(&state->probe_lock);
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].ctx == queue_ctx) {
+         state->probes[i].is_busy = is_busy;
+         pthread_mutex_unlock(&state->probe_lock);
+         return;
+      }
+   }
+   if (state->nprobes < KBASE_DVFS_MAX_QUEUE_PROBES) {
+      state->probes[state->nprobes].ctx = queue_ctx;
+      state->probes[state->nprobes].is_busy = is_busy;
+      state->nprobes++;
+   }
+   pthread_mutex_unlock(&state->probe_lock);
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   if (!state || !queue_ctx || !state->probe_lock_init)
+      return;
+   pthread_mutex_lock(&state->probe_lock);
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].ctx == queue_ctx) {
+         state->probes[i] = state->probes[--state->nprobes];
+         break;
+      }
+   }
+   pthread_mutex_unlock(&state->probe_lock);
 }
 
 void
@@ -1107,6 +1235,8 @@ panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
 
    kbase_dvfs_list_remove(state);
    kbase_dvfs_stop(state, true);
+   if (state->probe_lock_init)
+      pthread_mutex_destroy(&state->probe_lock);
    if (state->power_lock_init) {
       pthread_cond_destroy(&state->power_cond);
       pthread_mutex_destroy(&state->power_lock);

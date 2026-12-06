@@ -1265,6 +1265,21 @@ read_seqno_pair(struct kbase_csf_queue *q, uint64_t *seqno_out,
    *error_out = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
 }
 
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   if (!queue || !queue->seqno_map || !queue->seqno)
+      return false;
+   uint64_t target =
+      atomic_load_explicit(&queue->published_target, memory_order_acquire);
+   if (target == 0)
+      return false;
+   uint64_t seqno = 0;
+   uint32_t error = 0;
+   read_seqno_pair(queue, &seqno, &error);
+   return seqno < target && error == 0;
+}
+
 static int
 flush_ring_range(struct kbase_csf_context *ctx, struct kbase_csf_queue *q)
 {
@@ -1511,30 +1526,6 @@ monotonic_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
-#if defined(__aarch64__)
-static inline uint64_t
-csf_arch_cntvct(void)
-{
-   uint64_t v;
-   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-   return v;
-}
-
-static inline uint64_t
-csf_arch_cntfrq(void)
-{
-   static atomic_uint_least64_t cached_frq = ATOMIC_VAR_INIT(0);
-   uint64_t f = atomic_load_explicit(&cached_frq, memory_order_relaxed);
-   if (unlikely(!f)) {
-      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-      if (!f)
-         f = 13000000ull;
-      atomic_store_explicit(&cached_frq, f, memory_order_relaxed);
-   }
-   return f;
-}
-#endif
-
 static int
 check_notifications(struct kbase_csf_context *ctx)
 {
@@ -1669,6 +1660,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
 
    uint64_t poll_slice_ns = 50000ull;
    uint64_t trylock_backoff_ns = 25000ull;
+   bool first_outer_iter = true;
 
    for (;;) {
       if (ctx_is_lost(ctx)) {
@@ -1719,16 +1711,16 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       uint64_t now = 0;
       if (wait_spin_us > 0 && abs_timeout_ns > start_ns) {
          uint64_t budget_ns = MIN2(spin_until, abs_timeout_ns);
-         uint64_t cur_ns = monotonic_ns();
+         uint64_t cur_ns = first_outer_iter ? start_ns : monotonic_ns();
          now = cur_ns;
          if (cur_ns && cur_ns < budget_ns) {
             /* Convert spin budget to AArch64 generic timer ticks once before the
              * loop so spinning never calls vDSO __kernel_clock_gettime(). */
             uint64_t rem_ns = budget_ns - cur_ns;
-            uint64_t frq = csf_arch_cntfrq();
+            uint64_t frq = kbase_arch_cntfrq();
             uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
             uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
-            uint64_t cur_ticks = csf_arch_cntvct();
+            uint64_t cur_ticks = kbase_arch_cntvct();
             uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
             uint32_t spin_iter = 0;
 
@@ -1796,14 +1788,11 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                   } else {
                      __asm__ volatile("clrex" ::: "memory");
                   }
-                  cur_ticks = csf_arch_cntvct();
+                  cur_ticks = kbase_arch_cntvct();
                } else {
-                  /* Use 4x ISB backoff instead of bare yield (NOP on Cortex-X4/A720)
-                   * to cut busy-spin issue rate, power, and cache snooping traffic
-                   * while preserving sub-microsecond wakeup latency. */
-                  __asm__ volatile("isb; isb; isb; isb" ::: "memory");
+                  kbase_spin_backoff(spin_iter);
                   if ((++spin_iter & 7u) == 0)
-                     cur_ticks = csf_arch_cntvct();
+                     cur_ticks = kbase_arch_cntvct();
                }
             }
             if (ctx_is_lost(ctx)) {
@@ -1816,7 +1805,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       } else {
          now = monotonic_ns();
       }
+      first_outer_iter = false;
 #else
+      first_outer_iter = false;
       uint64_t now = monotonic_ns();
       uint32_t spin_iter = 0;
       while (now && now < spin_until && now < abs_timeout_ns) {

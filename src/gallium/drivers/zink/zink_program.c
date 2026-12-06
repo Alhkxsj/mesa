@@ -482,21 +482,23 @@ static uint32_t
 hash_pipeline_lib_generated_tcs(const void *key)
 {
    const struct zink_gfx_library_key *gkey = key;
-   return gkey->optimal_key;
+   return gkey->optimal_key ^ ((uint32_t)gkey->pv_last << 31);
 }
 
 
 static bool
 equals_pipeline_lib_generated_tcs(const void *a, const void *b)
 {
-   return !memcmp(a, b, sizeof(uint32_t));
+   const struct zink_gfx_library_key *ak = a;
+   const struct zink_gfx_library_key *bk = b;
+   return ak->optimal_key == bk->optimal_key && ak->pv_last == bk->pv_last;
 }
 
 static uint32_t
 hash_pipeline_lib_mesh(const void *key)
 {
    const struct zink_gfx_library_key *gkey = key;
-   return gkey->optimal_key;
+   return gkey->optimal_key ^ ((uint32_t)gkey->pv_last << 31);
 }
 
 static bool
@@ -504,7 +506,7 @@ equals_pipeline_lib_mesh(const void *a, const void *b)
 {
    const struct zink_gfx_library_key *ak = a;
    const struct zink_gfx_library_key *bk = b;
-   return ak->optimal_key == bk->optimal_key;
+   return ak->optimal_key == bk->optimal_key && ak->pv_last == bk->pv_last;
 }
 
 static uint32_t
@@ -512,7 +514,7 @@ hash_pipeline_lib(const void *key)
 {
    const struct zink_gfx_library_key *gkey = key;
    /* remove generated tcs bits */
-   return zink_shader_key_optimal_no_tcs(gkey->optimal_key);
+   return zink_shader_key_optimal_no_tcs(gkey->optimal_key) ^ ((uint32_t)gkey->pv_last << 31);
 }
 
 static bool
@@ -523,7 +525,7 @@ equals_pipeline_lib(const void *a, const void *b)
    /* remove generated tcs bits */
    uint32_t val_a = zink_shader_key_optimal_no_tcs(ak->optimal_key);
    uint32_t val_b = zink_shader_key_optimal_no_tcs(bk->optimal_key);
-   return val_a == val_b;
+   return val_a == val_b && ak->pv_last == bk->pv_last;
 }
 
 uint32_t
@@ -2457,10 +2459,12 @@ zink_create_pipeline_lib(struct zink_screen *screen, struct zink_gfx_program *pr
    }
 
    gkey->optimal_key = !is_mesh ? state->optimal_key : state->mesh_optimal_key;
+   gkey->pv_last = !screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode &&
+                   state->dyn_state3.pv_last;
    assert(is_mesh || gkey->optimal_key);
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++)
       gkey->modules[i] = prog->objs[i].mod;
-   gkey->pipeline = zink_create_gfx_pipeline_library(screen, prog);
+   gkey->pipeline = zink_create_gfx_pipeline_library(screen, prog, gkey->pv_last);
    _mesa_set_add(&prog->libs->libs, gkey);
    return gkey;
 }
@@ -2502,6 +2506,8 @@ gfx_program_precompile_job(void *data, void *gdata, int thread_index)
    state.shader_keys_optimal.key.vs_base.last_vertex_stage = true;
    state.shader_keys_optimal.key.tcs.patch_vertices = 3; //random guess, generated tcs precompile is hard
    state.optimal_key = state.shader_keys_optimal.key.val;
+   /* OpenGL defaults to GL_LAST_VERTEX_CONVENTION; precompile for that when PV is static */
+   state.dyn_state3.pv_last = !screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode;
    generate_gfx_program_modules_optimal(NULL, screen, prog, &state);
    zink_screen_get_pipeline_cache(screen, &prog->base, true);
    if (!screen->info.have_EXT_shader_object) {
@@ -2614,7 +2620,9 @@ gfx_shader_init_job(void *data, void *gdata, int thread_index)
    }
    if (zs->info.separate_shader && zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB &&
       (screen->info.have_EXT_shader_object ||
-      (screen->info.have_EXT_graphics_pipeline_library && (zs->info.stage == MESA_SHADER_FRAGMENT || zs->info.stage == MESA_SHADER_VERTEX || zs->info.stage == MESA_SHADER_MESH)))) {
+      (screen->info.have_EXT_graphics_pipeline_library &&
+       screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode &&
+       (zs->info.stage == MESA_SHADER_FRAGMENT || zs->info.stage == MESA_SHADER_VERTEX || zs->info.stage == MESA_SHADER_MESH)))) {
       /* sample shading can't precompile */
       if (zs->info.stage != MESA_SHADER_FRAGMENT || !zs->info.fs.uses_sample_shading)
          precompile_separate_shader(zs, screen);

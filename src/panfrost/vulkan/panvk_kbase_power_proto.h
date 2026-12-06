@@ -22,12 +22,12 @@
 #define PANVK_POWER_SOCKET_NAME "panvk-kbase-powerd"
 
 #define PANVK_POWER_MAGIC   0x50574b50u /* "PKWP" */
-#define PANVK_POWER_VERSION 1u
+#define PANVK_POWER_VERSION 2u
 
 enum panvk_power_profile {
-   PANVK_POWER_PROFILE_AUTO = 0,     /* adaptive T1..T6 */
-   PANVK_POWER_PROFILE_BALANCED = 1, /* adaptive, capped at T4 */
-   PANVK_POWER_PROFILE_MAX = 2,      /* lock T6 while active */
+   PANVK_POWER_PROFILE_AUTO = 0,     /* continuous adaptive full OPP range */
+   PANVK_POWER_PROFILE_BALANCED = 1, /* continuous adaptive, Energy-Model knee cap */
+   PANVK_POWER_PROFILE_MAX = 2,      /* lock peak OPP + max DDR while active */
 };
 
 enum panvk_power_flags {
@@ -49,6 +49,9 @@ struct panvk_power_sample {
    uint64_t presents;         /* cumulative vkQueuePresentKHR */
    uint64_t frame_us_ema;     /* present-to-present EMA, 0 if unknown */
    uint64_t idle_us;          /* time since the last submit */
+   /* v2: client-measured hardware CSF busy accounting (panthor_devfreq style) */
+   uint64_t gpu_busy_us;      /* cumulative on-chip GPU busy microseconds */
+   uint64_t gpu_wall_us;      /* cumulative sampled wall microseconds */
 };
 
 #endif

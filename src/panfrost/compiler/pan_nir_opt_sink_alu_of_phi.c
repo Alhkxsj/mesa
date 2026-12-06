@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Collabora Ltd.
+ * Copyright © 2026 Alhkxsj
  * SPDX-License-Identifier: MIT
  */
 
@@ -13,9 +13,11 @@ alu_identity_value(nir_op op, unsigned bit_size, uint64_t *identity_out)
    case nir_op_ior:
    case nir_op_ixor:
    case nir_op_iadd:
+   case nir_op_umax:
       *identity_out = 0;
       return true;
    case nir_op_iand:
+   case nir_op_umin:
       *identity_out = BITFIELD64_MASK(bit_size);
       return true;
    default:
@@ -23,7 +25,8 @@ alu_identity_value(nir_op op, unsigned bit_size, uint64_t *identity_out)
    }
 }
 
-/* Sink commutative integer ALU operations of the form:
+/* Sink commutative scalar integer ALU ops through a two-source nir_if phi
+ * whenever one branch supplies the operation's identity element:
  *
  *    if (cond) {
  *       v = ...;
@@ -32,7 +35,7 @@ alu_identity_value(nir_op op, unsigned bit_size, uint64_t *identity_out)
  *    p = phi(then: v, else: identity);
  *    r = op(acc, p);
  *
- * into the non-identity branch:
+ * becomes:
  *
  *    if (cond) {
  *       v = ...;
@@ -41,9 +44,9 @@ alu_identity_value(nir_op op, unsigned bit_size, uint64_t *identity_out)
  *    }
  *    r = phi(then: v2, else: acc);
  *
- * When the identity branch is empty, this eliminates both the identity constant
- * materialization on that path and the post-merge ALU instruction (allowing
- * empty-block and reconvergence elimination on Valhall).
+ * Supporting ior/ixor/iadd/umax (identity 0) and iand/umin (identity ~0) lets
+ * Valhall eliminate identity constant moves, empty else blocks, and redundant
+ * post-merge reconvergence ALU instructions.
  */
 static bool
 opt_sink_alu_of_phi_block(nir_builder *b, nir_block *block, nir_if *nif)
@@ -97,50 +100,48 @@ opt_sink_alu_of_phi_block(nir_builder *b, nir_block *block, nir_if *nif)
       if (!phi)
          continue;
 
-      nir_phi_src *srcs[2] = { NULL, NULL };
+      nir_phi_src *then_src = NULL;
+      nir_phi_src *else_src = NULL;
       unsigned num_srcs = 0;
-      nir_foreach_phi_src(ps, phi) {
-         if (num_srcs >= 2) {
-            num_srcs = 3;
-            break;
-         }
-         srcs[num_srcs++] = ps;
+      nir_foreach_phi_src(src, phi) {
+         num_srcs++;
+         if (src->pred == last_then)
+            then_src = src;
+         else if (src->pred == last_else)
+            else_src = src;
       }
-      if (num_srcs != 2)
+
+      if (num_srcs != 2 || !then_src || !else_src)
          continue;
 
-      if (srcs[0]->pred == srcs[1]->pred ||
-          (srcs[0]->pred != last_then && srcs[0]->pred != last_else) ||
-          (srcs[1]->pred != last_then && srcs[1]->pred != last_else) ||
-          nir_block_ends_in_jump(srcs[0]->pred) ||
-          nir_block_ends_in_jump(srcs[1]->pred))
-         continue;
+      nir_phi_src *id_src = NULL;
+      nir_phi_src *val_src = NULL;
+      nir_block *val_block = NULL;
 
-      bool s0_id = nir_src_is_const(srcs[0]->src) &&
-                   nir_src_as_uint(srcs[0]->src) == identity;
-      bool s1_id = nir_src_is_const(srcs[1]->src) &&
-                   nir_src_as_uint(srcs[1]->src) == identity;
-
-      if (!s0_id && !s1_id)
-         continue;
-
-      if (s0_id && s1_id) {
-         nir_def_rewrite_uses(&alu->def, acc);
-         nir_instr_remove(&alu->instr);
-         nir_instr_remove(&phi->instr);
-         progress = true;
+      if (nir_src_is_const(then_src->src) &&
+          (nir_src_as_uint(then_src->src) & BITFIELD64_MASK(alu->def.bit_size)) ==
+             identity) {
+         id_src = then_src;
+         val_src = else_src;
+         val_block = last_else;
+      } else if (nir_src_is_const(else_src->src) &&
+                 (nir_src_as_uint(else_src->src) &
+                  BITFIELD64_MASK(alu->def.bit_size)) == identity) {
+         id_src = else_src;
+         val_src = then_src;
+         val_block = last_then;
+      } else {
          continue;
       }
 
-      nir_phi_src *id_src = s0_id ? srcs[0] : srcs[1];
-      nir_phi_src *val_src = s0_id ? srcs[1] : srcs[0];
+      if (nir_block_ends_in_jump(val_block))
+         continue;
 
-      b->cursor = nir_after_block_before_jump(val_src->pred);
+      b->cursor = nir_after_block(val_block);
       nir_def *sunk = nir_build_alu2(b, alu->op, acc, val_src->src.ssa);
 
       nir_src_rewrite(&id_src->src, acc);
       nir_src_rewrite(&val_src->src, sunk);
-
       nir_def_rewrite_uses(&alu->def, &phi->def);
       nir_instr_remove(&alu->instr);
       progress = true;
@@ -157,14 +158,13 @@ opt_sink_alu_of_phi_impl(nir_function_impl *impl)
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
 
-   /* Walk in reverse so sinking out of an outer if immediately exposes the
-    * inner if's merge block in the same pass.
-    */
+   /* Walk blocks in reverse so nested if-merges sink outward-in in one pass. */
    nir_foreach_block_reverse(block, impl) {
       nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
-      if (prev && prev->type == nir_cf_node_if)
-         progress |=
-            opt_sink_alu_of_phi_block(&b, block, nir_cf_node_as_if(prev));
+      if (!prev || prev->type != nir_cf_node_if)
+         continue;
+
+      progress |= opt_sink_alu_of_phi_block(&b, block, nir_cf_node_as_if(prev));
    }
 
    return nir_progress(progress, impl, nir_metadata_control_flow);

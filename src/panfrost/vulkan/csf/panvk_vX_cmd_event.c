@@ -285,6 +285,42 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
 
    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
 
+   if (deps.dirty_vs_push_ubo) {
+      if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      } else {
+         const struct panvk_shader_variant *vs = NULL;
+         if (cmdbuf->state.gfx.gs.shader)
+            vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
+         else if (cmdbuf->state.gfx.tes.shader)
+            vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
+         else if (cmdbuf->state.gfx.vs.shader)
+            vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+         if (vs && vs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      }
+   }
+   if (deps.dirty_fs_push_ubo) {
+      if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      } else if (cmdbuf->state.gfx.fs.shader) {
+         const struct panvk_shader_variant *fs =
+            panvk_shader_hw_variant(cmdbuf->state.gfx.fs.shader);
+         if (fs && fs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      }
+   }
+   if (deps.dirty_cs_push_ubo) {
+      if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+      } else if (cmdbuf->state.compute.shader) {
+         const struct panvk_shader_variant *cs =
+            panvk_shader_only_variant(cmdbuf->state.compute.shader);
+         if (cs && cs->fau.push_ubo_count > 0)
+            compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+      }
+   }
+
    STACK_ARRAY(uint64_t, crc_addrs, info->imageMemoryBarrierCount);
 
    if (!crc_addrs) {

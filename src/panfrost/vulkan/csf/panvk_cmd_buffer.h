@@ -278,6 +278,9 @@ struct panvk_cs_crc_deps {
 
 struct panvk_cs_deps {
    bool needs_fb_barrier;
+   bool dirty_vs_push_ubo;
+   bool dirty_fs_push_ubo;
+   bool dirty_cs_push_ubo;
 
    struct {
       uint32_t wait_sb_mask;
@@ -1031,6 +1034,12 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    assert(*task_axis <= MALI_TASK_AXIS_Z);
    assert(*task_increment > 0);
 }
+
+void panvk_per_arch(cmd_emit_fau_push_ubos)(
+   struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_variant *shader, uint64_t push_uniforms_gpu,
+   uint32_t repeat_count, bool can_inherit_srt, bool is_fs);
 
 void panvk_per_arch(cmd_dispatch_shader)(
    struct panvk_cmd_buffer *cmdbuf,

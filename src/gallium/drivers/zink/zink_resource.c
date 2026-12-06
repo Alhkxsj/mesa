@@ -2540,6 +2540,253 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
    return true;
 }
 
+/* Panfrost + Freedreno style UMA zero-stall BO shadowing for read-only-busy
+ * host-visible buffers: allocate a fresh backing object from zink_bo cache,
+ * CPU-copy untouched bytes (skipping [box->x, box->x + box->width) when
+ * PIPE_MAP_DISCARD_RANGE is set, preserving all bytes for unflagged sparse
+ * glMapBuffer writes), swap res->obj and rebind.  Avoids both CPU-GPU stalls
+ * and TBDR renderpass splits from vkCmdCopyBuffer. */
+static void *
+shadow_readonly_busy_buffer(struct zink_context *ctx,
+                            struct zink_resource *res,
+                            unsigned usage,
+                            const struct pipe_box *box)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   const uint32_t width0 = res->base.b.width0;
+
+   if (debug_get_bool_option("ZINK_NO_BO_SHADOW", false))
+      return NULL;
+
+   if (!(usage & PIPE_MAP_WRITE) ||
+       (usage & (PIPE_MAP_READ | PIPE_MAP_PERSISTENT | PIPE_MAP_DIRECTLY |
+                 PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_CLIENT_POINTER |
+                 PIPE_MAP_THREAD_SAFE | TC_TRANSFER_MAP_THREADED_UNSYNC)))
+      return NULL;
+
+   if (!res->obj->host_visible || !res->obj->bo ||
+       res->base.is_shared || res->base.is_user_ptr ||
+       res->base.b.clientptr_heap ||
+       res->obj->modifier != DRM_FORMAT_MOD_INVALID ||
+       (res->base.b.flags & (PIPE_RESOURCE_FLAG_SPARSE |
+                             PIPE_RESOURCE_FLAG_FIXED_ADDRESS |
+                             PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY)))
+      return NULL;
+
+   if (!width0 || width0 > 4u * 1024u * 1024u ||
+       box->x < 0 || box->width <= 0 ||
+       (uint64_t)box->x + (uint64_t)box->width > width0)
+      return NULL;
+
+   /* For DISCARD_RANGE (e.g. partial glBufferSubData), only CPU-shadow when
+    * the old BO is CPU-cached (avoiding slow ARM64 reads from WC memory) and
+    * the buffer is small/medium or heavily rewritten. For unflagged
+    * glMapBuffer(WRITE), shadowing still beats a full CPU-GPU stall even on
+    * WC memory. */
+   const VkMemoryPropertyFlags old_mem_flags =
+      screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags;
+   const bool old_host_cached = (old_mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+   const bool discard_range = (usage & PIPE_MAP_DISCARD_RANGE) != 0;
+   if (discard_range &&
+       (!old_host_cached ||
+        (width0 > 256u * 1024u && (uint64_t)box->width * 4u < width0)))
+      return NULL;
+
+   /* Require GPU read-busy AND zero in-flight/unflushed GPU writes. */
+   if (zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_READ) ||
+       !zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE) ||
+       (res->obj->bo->writes.u && zink_batch_usage_is_unflushed(res->obj->bo->writes.u)))
+      return NULL;
+
+   struct zink_resource_object *new_obj =
+      resource_object_create(screen, &res->base.b, NULL, NULL, NULL, 0, NULL, 0);
+   if (!new_obj || !new_obj->host_visible || !new_obj->bo) {
+      if (new_obj)
+         zink_resource_object_reference(screen, &new_obj, NULL);
+      return NULL;
+   }
+
+   uint8_t *old_map = zink_bo_map(screen, res->obj->bo);
+   if (!old_map) {
+      zink_resource_object_reference(screen, &new_obj, NULL);
+      return NULL;
+   }
+   uint8_t *new_map = zink_bo_map(screen, new_obj->bo);
+   if (!new_map) {
+      zink_bo_unmap(screen, res->obj->bo);
+      zink_resource_object_reference(screen, &new_obj, NULL);
+      return NULL;
+   }
+
+   /* Determine valid byte span to preserve from the old BO. */
+   uint32_t valid_start = 0;
+   uint32_t valid_end = width0;
+   if (res->valid_buffer_range.start > res->valid_buffer_range.end) {
+      valid_start = valid_end = 0;
+   } else {
+      valid_start = MIN2((uint32_t)res->valid_buffer_range.start, width0);
+      valid_end = MIN2((uint32_t)res->valid_buffer_range.end, width0);
+   }
+
+   if (valid_start < valid_end && !res->obj->coherent) {
+      VkMappedMemoryRange inv =
+         zink_resource_init_mem_range(screen, res->obj,
+                                      res->obj->offset + valid_start,
+                                      valid_end - valid_start);
+      if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &inv) != VK_SUCCESS) {
+         mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+         zink_bo_unmap(screen, new_obj->bo);
+         zink_bo_unmap(screen, res->obj->bo);
+         zink_resource_object_reference(screen, &new_obj, NULL);
+         return NULL;
+      }
+   }
+
+   if (valid_start < valid_end) {
+      if (discard_range) {
+         /* Freedreno-style prefix/suffix copy: skip overwritten [x, x+w). */
+         uint32_t bx0 = (uint32_t)box->x;
+         uint32_t bx1 = (uint32_t)(box->x + box->width);
+         if (valid_start < bx0) {
+            uint32_t pre_end = MIN2(valid_end, bx0);
+            memcpy(new_map + valid_start, old_map + valid_start,
+                   pre_end - valid_start);
+         }
+         if (bx1 < valid_end) {
+            uint32_t suf_start = MAX2(valid_start, bx1);
+            memcpy(new_map + suf_start, old_map + suf_start,
+                   valid_end - suf_start);
+         }
+      } else {
+         /* Unflagged glMapBuffer(WRITE): preserve full valid range so sparse
+          * CPU writes leave untouched bytes intact. */
+         memcpy(new_map + valid_start, old_map + valid_start,
+                valid_end - valid_start);
+      }
+
+      if (!new_obj->coherent) {
+         VkMappedMemoryRange fl =
+            zink_resource_init_mem_range(screen, new_obj,
+                                         new_obj->offset + valid_start,
+                                         valid_end - valid_start);
+         if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &fl) != VK_SUCCESS) {
+            mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
+            zink_bo_unmap(screen, new_obj->bo);
+            zink_bo_unmap(screen, res->obj->bo);
+            zink_resource_object_reference(screen, &new_obj, NULL);
+            return NULL;
+         }
+      }
+   }
+
+   zink_bo_unmap(screen, res->obj->bo);
+
+   if (res->so_valid) {
+      ctx->dirty_so_targets = true;
+      res->so_valid = false;
+   }
+   bool needs_bda = !!res->obj->bda;
+   zink_batch_reference_resource_move(ctx, res);
+   res->obj = new_obj;
+   res->queue = VK_QUEUE_FAMILY_IGNORED;
+   if (needs_bda)
+      zink_resource_get_address(screen, res);
+   if (!zink_resource_rebind(ctx, res))
+      ctx->buffer_rebind_counter = p_atomic_inc_return(&screen->buffer_rebind_counter);
+
+   /* Caller inherits the single zink_bo_map() reference on new_obj->bo,
+    * matched by unmap_resource() on zink_buffer_unmap(). */
+   return new_map + box->x;
+}
+
+/* UMA zero-copy / BO-shadow fast path for host-uploaded staging -> buffer
+ * copies (e.g. scattered glBufferSubData queued via TC stream_uploader).
+ * Avoids vkCmdCopyBuffer, TBDR renderpass splits, and transfer barriers when
+ * both buffers are host-visible coherent and neither has pending GPU writes. */
+bool
+zink_try_cpu_copy_buffer(struct zink_context *ctx,
+                         struct zink_resource *dst,
+                         struct zink_resource *src,
+                         unsigned dst_offset,
+                         unsigned src_offset,
+                         unsigned size)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+
+   if (!size || dst == src || debug_get_bool_option("ZINK_NO_BO_SHADOW", false))
+      return false;
+
+   if (dst->base.b.target != PIPE_BUFFER || src->base.b.target != PIPE_BUFFER ||
+       !dst->obj->host_visible || !dst->obj->coherent || !dst->obj->bo ||
+       !src->obj->host_visible || !src->obj->coherent || !src->obj->bo)
+      return false;
+
+   /* Never CPU-read from uncached Write-Combined (WC) memory on ARM64. */
+   const VkMemoryPropertyFlags src_flags =
+      screen->info.mem_props.memoryTypes[src->obj->bo->base.placement].propertyFlags;
+   const VkMemoryPropertyFlags dst_flags =
+      screen->info.mem_props.memoryTypes[dst->obj->bo->base.placement].propertyFlags;
+   if (!(src_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ||
+       !(dst_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+      return false;
+
+   if (dst->base.is_shared || dst->base.is_user_ptr || dst->base.b.clientptr_heap ||
+       src->base.is_user_ptr || src->base.b.clientptr_heap ||
+       dst->obj->modifier != DRM_FORMAT_MOD_INVALID ||
+       (dst->base.b.flags & (PIPE_RESOURCE_FLAG_SPARSE |
+                             PIPE_RESOURCE_FLAG_FIXED_ADDRESS |
+                             PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY)))
+      return false;
+
+   if ((uint64_t)dst_offset + size > dst->base.b.width0 ||
+       (uint64_t)src_offset + size > src->base.b.width0 ||
+       dst->base.b.width0 > 4u * 1024u * 1024u)
+      return false;
+
+   /* Both src and dst must have zero in-flight or unflushed GPU writes. */
+   if (!zink_resource_usage_check_completion(screen, src, ZINK_RESOURCE_ACCESS_WRITE) ||
+       (src->obj->bo->writes.u && zink_batch_usage_is_unflushed(src->obj->bo->writes.u)) ||
+       !zink_resource_usage_check_completion(screen, dst, ZINK_RESOURCE_ACCESS_WRITE) ||
+       (dst->obj->bo->writes.u && zink_batch_usage_is_unflushed(dst->obj->bo->writes.u)))
+      return false;
+
+   uint8_t *dst_ptr = NULL;
+   const bool dst_read_busy =
+      !zink_resource_usage_check_completion(screen, dst, ZINK_RESOURCE_ACCESS_READ);
+   if (dst_read_busy) {
+      struct pipe_box dst_box;
+      u_box_1d(dst_offset, size, &dst_box);
+      dst_ptr = shadow_readonly_busy_buffer(
+         ctx, dst, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &dst_box);
+      if (!dst_ptr)
+         return false;
+   } else {
+      uint8_t *dst_base = zink_bo_map(screen, dst->obj->bo);
+      if (!dst_base)
+         return false;
+      dst_ptr = dst_base + dst_offset;
+   }
+
+   uint8_t *src_base = zink_bo_map(screen, src->obj->bo);
+   if (!src_base) {
+      zink_bo_unmap(screen, dst->obj->bo);
+      return false;
+   }
+
+   memcpy(dst_ptr, src_base + src_offset, size);
+   zink_bo_unmap(screen, src->obj->bo);
+   zink_bo_unmap(screen, dst->obj->bo);
+
+   if (dst->so_valid) {
+      ctx->dirty_so_targets = true;
+      dst->so_valid = false;
+   }
+   util_range_add(&dst->base.b, &dst->valid_buffer_range, dst_offset, dst_offset + size);
+   if (dst->real_buffer_range)
+      util_range_add(&dst->base.b, dst->real_buffer_range, dst_offset, dst_offset + size);
+   return true;
+}
+
 
 static void
 zink_resource_invalidate(struct pipe_context *pctx, struct pipe_resource *pres)
@@ -2735,6 +2982,11 @@ zink_buffer_map(struct pipe_context *pctx,
    }
 
    trans->offset = box->x;
+   ptr = shadow_readonly_busy_buffer(ctx, res, usage, box);
+   if (ptr) {
+      usage |= PIPE_MAP_UNSYNCHRONIZED;
+      goto shadow_mapped;
+   }
    if (usage & PIPE_MAP_DISCARD_RANGE &&
         (!res->obj->host_visible ||
         !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT)))) {
@@ -2800,61 +3052,6 @@ zink_buffer_map(struct pipe_context *pctx,
       if (!zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE))
          goto success;
       usage |= PIPE_MAP_UNSYNCHRONIZED;
-   } else if ((usage & PIPE_MAP_WRITE) &&
-              !(usage & (PIPE_MAP_READ | PIPE_MAP_PERSISTENT | PIPE_MAP_DIRECTLY |
-                         PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE |
-                         PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_CLIENT_POINTER |
-                         PIPE_MAP_THREAD_SAFE | TC_TRANSFER_MAP_THREADED_UNSYNC)) &&
-              res->obj->host_visible &&
-              !res->base.is_user_ptr &&
-              !res->base.b.clientptr_heap &&
-              !(res->base.b.flags & (PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY | PIPE_RESOURCE_FLAG_SPARSE)) &&
-              box->width > 0 && box->width <= 4 * 1024 * 1024 &&
-              box->x >= 0 && (uint64_t)box->x + box->width <= res->base.b.width0 &&
-              !zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_READ) &&
-              zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE) &&
-              !(res->obj->bo->writes.u &&
-                zink_batch_submit_count_diff(res->obj->bo->writes.u->submit_count, res->obj->bo->writes.submit_count) == 0 &&
-                zink_batch_usage_is_unflushed(res->obj->bo->writes.u))) {
-      /* Wait-free shadow map for read-only-busy host-visible buffers:
-       * GPU only reads res (no active or unflushed GPU writes), so CPU reading
-       * res into a stream_uploader staging buffer is race-free, preserves all
-       * untouched bytes for sparse partial writes, and avoids stalling in
-       * zink_resource_usage_wait(). */
-      uint8_t *src_map = map_resource(screen, res);
-      if (src_map) {
-         bool src_valid = true;
-         if (!res->obj->coherent) {
-            VkMappedMemoryRange inv = zink_resource_init_mem_range(screen, res->obj, res->obj->offset + box->x, box->width);
-            if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &inv) != VK_SUCCESS) {
-               mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
-               src_valid = false;
-            }
-         }
-         if (src_valid) {
-            struct pipe_context *upload_ctx =
-               (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ? &ctx->tc->base : &ctx->base;
-            unsigned offset = 0;
-            u_upload_alloc_ref(upload_ctx->stream_uploader, 0, box->width,
-                               screen->info.props.limits.minMemoryMapAlignment,
-                               &offset,
-                               (struct pipe_resource **)&trans->staging_res,
-                               (void **)&ptr);
-            if (trans->staging_res && ptr) {
-               memcpy(ptr, src_map + box->x, box->width);
-               unmap_resource(screen, res);
-               if (res->so_valid) {
-                  ctx->dirty_so_targets = true;
-                  res->so_valid = false;
-               }
-               trans->offset = offset;
-               res = zink_resource(trans->staging_res);
-               usage |= PIPE_MAP_UNSYNCHRONIZED;
-               goto shadow_mapped;
-            }
-         }
-         unmap_resource(screen, res);
-      }
    } else if (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_PERSISTENT) &&
                ((screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_STAGING_RAM) != VK_STAGING_RAM)) ||
               !res->obj->host_visible || force_staging) {
@@ -3230,17 +3427,11 @@ zink_transfer_flush_region(struct pipe_context *pctx,
          assert(src_offset + size <= res->obj->size);
       }
       if (!m->obj->coherent && (!m->base.b.clientptr_heap || trans->clientptr)) {
-         VkDeviceSize flush_offset = m->obj->offset;
-         VkDeviceSize flush_size = m->obj->size;
-         if (ptrans->resource->target == PIPE_BUFFER && size > 0) {
-            flush_offset = m->obj->offset + src_offset;
-            flush_size = size;
-         }
-         if (flush_size > 0) {
-            VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, flush_offset, flush_size);
-            if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
-               mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
-            }
+         VkDeviceSize flush_off = m->obj->is_buffer ? (m->obj->offset + src_offset) : m->obj->offset;
+         VkDeviceSize flush_sz = m->obj->is_buffer ? size : m->obj->size;
+         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, flush_off, flush_sz);
+         if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
+            mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
          }
       }
       if (trans->staging_res) {
@@ -3577,40 +3768,9 @@ zink_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *buffer,
                     unsigned usage, unsigned offset, unsigned size, const void *data)
 {
    struct pipe_transfer *transfer = NULL;
-   struct zink_context *zctx = zink_context(ctx);
-   struct zink_screen *screen = zink_screen(ctx->screen);
    struct zink_resource *res = zink_resource(buffer);
    struct pipe_box box;
    uint8_t *map = NULL;
-
-   /* Fast path for small aligned subdata updates when not in a renderpass and the
-    * buffer is currently busy on the GPU (or non-host-visible): inline via
-    * vkCmdUpdateBuffer to avoid staging allocation/copy overhead. */
-   const int update_buffer_mode = (int)debug_get_num_option("ZINK_CMD_UPDATE_BUFFER", 1);
-   if (update_buffer_mode > 0 && !zctx->in_rp && !res->base.is_user_ptr &&
-       !(res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE) &&
-       !res->base.b.clientptr_heap &&
-       !(usage & (PIPE_MAP_DIRECTLY | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_THREAD_SAFE | TC_TRANSFER_MAP_THREADED_UNSYNC)) &&
-       size > 0 && size <= 65536 && (offset & 3) == 0 && (size & 3) == 0 &&
-       (update_buffer_mode > 1 || !res->obj->host_visible ||
-        !zink_resource_usage_check_completion_fast(screen, res, ZINK_RESOURCE_ACCESS_RW))) {
-      if (res->so_valid) {
-         zctx->dirty_so_targets = true;
-         res->so_valid = false;
-      }
-      zink_resource_buffer_transfer_dst_barrier(zctx, res, offset, size);
-      VkCommandBuffer cmdbuf = zink_get_cmdbuf(zctx, NULL, res);
-      if (res->obj->host_visible)
-         zctx->bs->has_host_read_transfer = true;
-      zink_batch_reference_resource_rw(zctx, res, true);
-      VKSCR(CmdUpdateBuffer)(cmdbuf, res->obj->buffer, offset, size, data);
-      if (cmdbuf == zctx->bs->cmdbuf)
-         zink_resource_disable_unordered(res, true);
-      util_range_add(&res->base.b, &res->valid_buffer_range, offset, offset + size);
-      if (res->real_buffer_range)
-         util_range_add(&res->base.b, res->real_buffer_range, offset, offset + size);
-      return;
-   }
 
    res->subdata = true;
    usage |= PIPE_MAP_WRITE | PIPE_MAP_SHORT_LIVED;

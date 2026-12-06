@@ -8,6 +8,46 @@
 
 #include "pan_kmod.h"
 #include "drm-uapi/mali_kbase_ioctl.h"
+#include "util/u_atomic.h"
+
+#if defined(__aarch64__)
+static inline uint64_t
+kbase_arch_cntvct(void)
+{
+   uint64_t v;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+   return v;
+}
+
+static inline uint64_t
+kbase_arch_cntfrq(void)
+{
+   static uint64_t cached_frq;
+   uint64_t f = p_atomic_read_relaxed(&cached_frq);
+   if (unlikely(!f)) {
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+      if (!f)
+         f = 13000000ull;
+      p_atomic_set(&cached_frq, f);
+   }
+   return f;
+}
+
+/* Adaptive ISB spin backoff for Cortex-X/A cores where YIELD is a NOP:
+ * keep the first 16 probes ultra-responsive (1x ISB) for sub-us jobs,
+ * then step up to 4x/8x ISB to reduce issue rate and cache-snoop traffic. */
+static inline void
+kbase_spin_backoff(uint32_t iter)
+{
+   if (iter < 16u) {
+      __asm__ volatile("isb" ::: "memory");
+   } else if (iter < 64u) {
+      __asm__ volatile("isb; isb; isb; isb" ::: "memory");
+   } else {
+      __asm__ volatile("isb; isb; isb; isb; isb; isb; isb; isb" ::: "memory");
+   }
+}
+#endif
 
 struct drm_panthor_csif_info;
 
@@ -83,6 +123,7 @@ int kbase_csf_queue_stop(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_seqno_va(struct kbase_csf_queue *queue);
 const void *kbase_csf_queue_seqno_map(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_published_target(struct kbase_csf_queue *queue);
+bool kbase_csf_queue_is_busy(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_extract(struct kbase_csf_queue *queue);
 uint32_t kbase_csf_queue_active(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_published_insert(struct kbase_csf_queue *queue);

@@ -2,16 +2,32 @@
  * Copyright © 2026 Alhkxsj
  * SPDX-License-Identifier: MIT
  *
- * panvk-kbase-powerd: single MediaTek GPU / DDR power arbiter for PanVK kbase.
+ * panvk-kbase-powerd: single MediaTek GPU / DDR continuous power arbiter.
  *
- *  - Votes are SOCK_SEQPACKET connections; the kernel tears them down on any
- *    client death, so a SIGKILLed game can never leave clocks pinned.
- *  - This process is the only writer of GED custom_boost_gpu_freq / dcs_mode,
- *    the GED boost ioctl and DVFSRC set_freq.
- *  - Clients report demand (frame time, submit/present counters, profile cap);
- *    the 7-tier core-first policy runs here per client, aggregated by max.
- *  - A guardian child restores the hardware baseline if this process dies.
- *  - Spawned on demand by the driver, exits after an idle grace period.
+ * Architecture distilled from open-source Linux & Android governors:
+ *  - Lifecycle & isolation (systemd-logind / Android PowerHAL):
+ *      One SOCK_SEQPACKET connection == one client vote, peer-verified with
+ *      SO_PEERCRED. Kernel tears down the socket on client death (including
+ *      SIGKILL / OOM), and a pipe-watched guardian child restores hardware
+ *      baseline if this arbiter ever dies unexpectedly.
+ *  - Continuous full-OPP Energy-Model scaling (Linux devfreq simple_ondemand /
+ *      panthor_devfreq / schedutil + drivers/opp Energy Model):
+ *      Loads the full hardware OPP table (freq + volt, e.g. 52 OPPs on MT6991)
+ *      and full DVFSRC DDR table (10 OPPs) rather than fixed preset tiers.
+ *      Computes dynamic power P(f) ~ f * V(f)^2 to discover the core-first DCS
+ *      voltage knee and balanced efficiency knee dynamically on any SoC.
+ *  - Proportional closed-loop + ADPF-style frame-budget controller:
+ *      Consumes real per-client hardware CSF GPU busy accounting
+ *      (gpu_busy_us / gpu_wall_us from coherent seqno probes, combined with
+ *      kernel GED telemetry when live) at 40 Hz (25 ms) and scales target
+ *      frequency continuously via f_next = f_cur * (util / target_util) with
+ *      asymmetric attack/decay EMA and refresh-rate-agnostic pacing detection.
+ *  - Continuous thermal PID ceiling (ARM Linux IPA gov_power_allocator):
+ *      Smoothly adjusts thermal_cap_khz around sustainable_temp (82 C) using
+ *      proportional-derivative feedback instead of abrupt step cliffs.
+ *  - Decoupled DDR bandwidth governor (msm_adreno / bwmon / icc):
+ *      Scales across all available DVFSRC frequencies from GPU ratio plus real
+ *      memory-stall pressure (gpu_block).
  */
 
 #ifndef _GNU_SOURCE
@@ -43,6 +59,7 @@
 #include <unistd.h>
 
 #define GED_HAL        "/sys/kernel/ged/hal"
+#define GED_PARAMS     "/sys/module/ged/parameters"
 #define DVFSRC         "/sys/class/devfreq/mtk-dvfsrc-devfreq"
 #define DVFSRC_USER    DVFSRC "/userspace"
 
@@ -50,22 +67,28 @@
 #define GED_BRIDGE_GPU_HINT_TO_CPU 0xC028670Du
 #define GED_FALLBACK_IDLE_OPP      42u
 
-#define NUM_TIERS        7u
-#define MAX_OPPS         64u
-#define MAX_DDR_FREQS    32u
-#define MAX_CLIENTS      64u
-#define MAX_PER_PID      8u
-#define TICK_MS          80
-#define IDLE_DECAY_US    250000ull
-#define REFRESH_MS       500
-#define EXIT_GRACE_MS    10000
-#define THERM_CAP_T4_MC  78000
-#define THERM_CAP_T3_MC  85000
+#define MAX_OPPS             64u
+#define MAX_DDR_FREQS        32u
+#define MAX_CLIENTS          64u
+#define MAX_PER_PID          8u
 
-struct tier {
+/* 40 Hz control loop (25 ms) matches Linux devfreq / Android ADPF cadence. */
+#define TICK_MS              25ull
+#define THERMAL_TICK_MS      250ull
+#define IDLE_DECAY_US        250000ull
+#define REFRESH_MS           500ull
+#define EXIT_GRACE_MS        10000ull
+
+/* ARM IPA-inspired thermal PID parameters (millidegrees C). */
+#define THERM_SWITCH_ON_MC   74000
+#define THERM_TARGET_MC      82000
+#define THERM_CRITICAL_MC    92000
+
+struct opp_entry {
    uint32_t opp_idx;
-   bool dcs_enable; /* true: dcs_mode=1 (6/12 cores), false: 12/12 */
-   uint64_t ddr_hz;
+   uint32_t freq_khz;
+   uint32_t volt_uv;
+   double rel_power; /* normalized f * V^2 / (f_max * V_max^2) */
 };
 
 struct client {
@@ -73,12 +96,28 @@ struct client {
    uint32_t pid;
    uint32_t profile;
    uint32_t flags;
-   uint32_t max_tier;
-   uint32_t tier;
-   uint32_t cool_streak;
+
+   bool active;
    bool have_sample;
-   bool fresh;          /* new sample since last tick */
-   bool ticked_now;     /* already ticked on immediate transition this wakeup */
+   bool fresh;
+   bool ticked_now;
+
+   uint32_t req_khz;
+   uint64_t req_ddr_hz;
+   bool req_all_cores;
+
+   /* Continuous closed-loop state (schedutil / panthor_devfreq / ADPF). */
+   double util_ema;
+   double block_ema;
+   int client_loading;
+   bool has_client_loading;
+   uint64_t prev_gpu_busy_us;
+   uint64_t prev_gpu_wall_us;
+   uint64_t prev_frame_us;
+   uint32_t paced_streak;
+   uint32_t hold_ticks;
+   uint32_t ddr_cool_ticks;
+
    uint64_t last_sample_ms;
    uint64_t last_present_ms;
    struct panvk_power_sample last;
@@ -87,17 +126,38 @@ struct client {
 };
 
 static struct {
-   struct tier tiers[NUM_TIERS];
+   /* Hardware Energy-Model OPP table (sorted high-freq -> low-freq, idx 0..N-1). */
+   struct opp_entry opps[MAX_OPPS];
+   uint32_t opp_count;
    uint32_t idle_opp;
+   uint32_t min_khz;
+   uint32_t max_khz;
+   uint32_t dcs_off_khz;      /* energy-model core-first knee (enable 12 cores) */
+   uint32_t balanced_cap_khz; /* energy-model efficiency knee (~55% peak dyn power) */
+
+   /* Full sorted ascending DVFSRC DDR OPP table. */
+   uint64_t ddr_freqs[MAX_DDR_FREQS];
+   uint32_t ddr_count;
+   uint64_t ddr_min_hz;
    uint64_t ddr_max_hz;
+
    bool have_ddr;
    bool have_ged_hal;
    char thermal_zone_dir[128];
 
-   /* What we last wrote (applied state). */
-   uint32_t cur_tier;
+   /* ARM IPA continuous thermal PID state. */
+   uint32_t thermal_cap_khz;
+   int prev_temp_mc;
+   int last_temp_mc;
+
+   /* Currently applied hardware state. */
+   bool applied_active;
+   uint32_t cur_opp;
+   uint32_t cur_khz;
+   bool cur_dcs_enable;
    uint64_t cur_ddr_hz;
    uint32_t cur_pid;
+   int cur_util_pct;
    bool ged_ioctl_boosted;
 
    struct sockaddr_un sock_addr;
@@ -129,6 +189,16 @@ now_ms(void)
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static uint32_t
+clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+{
+   if (v < lo)
+      return lo;
+   if (v > hi)
+      return hi;
+   return v;
 }
 
 /* ---------------------------------------------------------------- sysfs */
@@ -243,36 +313,95 @@ ged_set_boost(bool enable, uint32_t pid)
    close(fd);
 }
 
-/* ------------------------------------------------------------- tiers */
+/* ------------------------------------------- OPP & Energy-Model tables */
+
+static int
+cmp_u64_asc(const void *a, const void *b)
+{
+   uint64_t x = *(const uint64_t *)a;
+   uint64_t y = *(const uint64_t *)b;
+   return (x > y) - (x < y);
+}
+
+static bool
+load_opp_table_file(const char *path)
+{
+   FILE *f = fopen(path, "re");
+   if (!f)
+      return false;
+
+   uint32_t parsed = 0;
+   char line[256];
+   while (fgets(line, sizeof(line), f)) {
+      unsigned idx = 0, khz = 0, volt = 0;
+      if (sscanf(line, " [%u] freq: %u, volt: %u", &idx, &khz, &volt) >= 2 &&
+          idx < MAX_OPPS && khz > 0) {
+         g.opps[idx] = (struct opp_entry){
+            .opp_idx = idx,
+            .freq_khz = khz,
+            .volt_uv = volt ? volt : 65000u,
+         };
+         if (idx + 1 > parsed)
+            parsed = idx + 1;
+      }
+   }
+   fclose(f);
+   if (parsed < 2)
+      return false;
+
+   /* Fill any sparse slots cleanly from nearest valid neighbor. */
+   for (uint32_t i = 0; i < parsed; i++) {
+      if (!g.opps[i].freq_khz) {
+         uint32_t src = i > 0 ? i - 1 : parsed - 1;
+         g.opps[i] = g.opps[src];
+         g.opps[i].opp_idx = i;
+      }
+   }
+   g.opp_count = parsed;
+   return true;
+}
 
 static uint32_t
-nearest_opp(const uint32_t *khz, uint32_t count, uint32_t target)
+freq_to_opp(uint32_t target_khz)
 {
-   uint32_t best = count - 1, best_diff = UINT32_MAX;
-   for (uint32_t i = 0; i < count; i++) {
-      if (!khz[i])
-         continue;
-      uint32_t d = khz[i] > target ? khz[i] - target : target - khz[i];
-      if (d < best_diff) {
-         best_diff = d;
-         best = i;
+   if (g.opp_count == 0)
+      return target_khz ? 0u : g.idle_opp;
+   if (target_khz >= g.max_khz)
+      return g.opps[0].opp_idx;
+   if (target_khz <= g.min_khz)
+      return g.opps[g.opp_count - 1].opp_idx;
+
+   /* Pick the lowest-power (largest opp_idx) entry whose freq >= target_khz. */
+   uint32_t best = 0;
+   for (uint32_t i = g.opp_count; i-- > 0;) {
+      if (g.opps[i].freq_khz >= target_khz) {
+         best = g.opps[i].opp_idx;
+         break;
       }
    }
    return best;
 }
 
-static uint64_t
-nearest_ddr(const uint64_t *f, uint32_t count, uint64_t target)
+static uint32_t
+opp_to_freq(uint32_t opp_idx)
 {
-   uint64_t best = f[count - 1], best_diff = UINT64_MAX;
-   for (uint32_t i = 0; i < count; i++) {
-      uint64_t d = f[i] > target ? f[i] - target : target - f[i];
-      if (d < best_diff) {
-         best_diff = d;
-         best = f[i];
-      }
+   if (opp_idx < g.opp_count && g.opps[opp_idx].freq_khz)
+      return g.opps[opp_idx].freq_khz;
+   return g.min_khz;
+}
+
+static uint64_t
+quantize_ddr_hz(uint64_t desired_hz)
+{
+   if (!g.have_ddr || g.ddr_count == 0)
+      return 0;
+   if (desired_hz == 0)
+      return 0;
+   for (uint32_t i = 0; i < g.ddr_count; i++) {
+      if (g.ddr_freqs[i] >= desired_hz)
+         return g.ddr_freqs[i];
    }
-   return best;
+   return g.ddr_max_hz;
 }
 
 static void
@@ -282,86 +411,100 @@ init_platform(void)
    g.have_ged_hal = access(GED_HAL "/custom_boost_gpu_freq", W_OK) == 0;
    g.idle_opp = GED_FALLBACK_IDLE_OPP;
    if (sysfs_read_u64(GED_HAL, "total_gpu_freq_level_count", &count) &&
-       count >= 2 && count <= 256)
+       count >= 2 && count <= MAX_OPPS)
       g.idle_opp = (uint32_t)(count - 1);
 
-   uint32_t opp_khz[MAX_OPPS] = { 0 };
-   uint32_t opp_count = 0;
-   FILE *f = fopen("/proc/gpufreqv2/stack_working_opp_table", "re");
-   if (f) {
-      char line[256];
-      while (fgets(line, sizeof(line), f)) {
-         unsigned idx, khz;
-         if (sscanf(line, " [%u] freq: %u", &idx, &khz) == 2 &&
-             idx < MAX_OPPS && khz) {
-            opp_khz[idx] = khz;
-            if (idx + 1 > opp_count)
-               opp_count = idx + 1;
-         }
+   if (!load_opp_table_file("/proc/gpufreqv2/stack_working_opp_table"))
+      load_opp_table_file("/proc/gpufreqv2/gpu_working_opp_table");
+
+   if (g.opp_count < 2) {
+      /* Synthetic fallback OPP table when gpufreqv2 procfs is unavailable. */
+      g.opp_count = clamp_u32(g.idle_opp + 1, 2, MAX_OPPS);
+      for (uint32_t i = 0; i < g.opp_count; i++) {
+         double frac = 1.0 - (double)i / (double)(g.opp_count - 1);
+         g.opps[i] = (struct opp_entry){
+            .opp_idx = i,
+            .freq_khz = (uint32_t)(300000.0 + frac * 1100000.0),
+            .volt_uv = (uint32_t)(50000.0 + frac * 30000.0),
+         };
       }
-      fclose(f);
    }
 
-   uint64_t ddr[MAX_DDR_FREQS];
-   uint32_t ddr_count = 0;
+   g.max_khz = g.opps[0].freq_khz;
+   g.min_khz = g.opps[g.opp_count - 1].freq_khz;
+   if (g.idle_opp >= g.opp_count)
+      g.idle_opp = g.opp_count - 1;
+
+   /* Compute normalized dynamic power P(f) ~ f * V^2 per OPP (Linux Energy Model). */
+   uint32_t min_volt = g.opps[g.opp_count - 1].volt_uv;
+   uint32_t max_volt = g.opps[0].volt_uv;
+   double peak_p = (double)g.max_khz * (double)max_volt * (double)max_volt;
+   if (peak_p <= 0.0)
+      peak_p = 1.0;
+
+   for (uint32_t i = 0; i < g.opp_count; i++) {
+      double p = (double)g.opps[i].freq_khz * (double)g.opps[i].volt_uv *
+                 (double)g.opps[i].volt_uv;
+      g.opps[i].rel_power = p / peak_p;
+   }
+
+   /* Core-first DCS knee: bring all 12 cores online once voltage rises ~18%
+    * above minimum voltage (avoids running 6 cores at steep high voltage). */
+   uint32_t dcs_volt_thr = min_volt + (max_volt - min_volt) * 18u / 100u;
+   g.dcs_off_khz = g.min_khz + (g.max_khz - g.min_khz) * 25u / 100u;
+   for (uint32_t i = g.opp_count; i-- > 0;) {
+      if (g.opps[i].volt_uv >= dcs_volt_thr) {
+         g.dcs_off_khz = g.opps[i].freq_khz;
+         break;
+      }
+   }
+
+   /* Balanced efficiency knee: highest frequency whose normalized dynamic
+    * power stays within 55% of peak (typically ~72-76% of max clock!). */
+   g.balanced_cap_khz = g.min_khz + (g.max_khz - g.min_khz) * 65u / 100u;
+   for (uint32_t i = 0; i < g.opp_count; i++) {
+      if (g.opps[i].rel_power <= 0.55) {
+         g.balanced_cap_khz = g.opps[i].freq_khz;
+         break;
+      }
+   }
+   g.balanced_cap_khz = clamp_u32(g.balanced_cap_khz, g.dcs_off_khz, g.max_khz);
+   g.thermal_cap_khz = g.max_khz;
+   g.prev_temp_mc = -1;
+   g.last_temp_mc = -1;
+
+   /* Load full sorted DVFSRC DDR frequency table. */
    g.have_ddr = access(DVFSRC_USER "/set_freq", W_OK) == 0;
    if (g.have_ddr) {
       char buf[2048];
       if (sysfs_read(DVFSRC, "available_frequencies", buf, sizeof(buf))) {
          char *save = NULL;
          for (char *tok = strtok_r(buf, " \t\r\n", &save);
-              tok && ddr_count < MAX_DDR_FREQS;
+              tok && g.ddr_count < MAX_DDR_FREQS;
               tok = strtok_r(NULL, " \t\r\n", &save)) {
             unsigned long long v = strtoull(tok, NULL, 10);
-            if (v) {
-               ddr[ddr_count++] = v;
-               if (v > g.ddr_max_hz)
-                  g.ddr_max_hz = v;
-            }
+            if (v)
+               g.ddr_freqs[g.ddr_count++] = v;
          }
       }
+      if (g.ddr_count > 1)
+         qsort(g.ddr_freqs, g.ddr_count, sizeof(g.ddr_freqs[0]), cmp_u64_asc);
       uint64_t mx = 0;
       if (sysfs_read_u64(DVFSRC, "max_freq", &mx) && mx)
          g.ddr_max_hz = mx;
-      if (!g.ddr_max_hz)
+      if (g.ddr_count > 0) {
+         g.ddr_min_hz = g.ddr_freqs[0];
+         if (g.ddr_freqs[g.ddr_count - 1] > g.ddr_max_hz)
+            g.ddr_max_hz = g.ddr_freqs[g.ddr_count - 1];
+      } else if (g.ddr_max_hz) {
+         g.ddr_freqs[g.ddr_count++] = g.ddr_max_hz;
+         g.ddr_min_hz = g.ddr_max_hz;
+      } else {
          g.have_ddr = false;
-      else if (!ddr_count)
-         ddr[ddr_count++] = g.ddr_max_hz;
+      }
    }
 
-   /* Core-first efficiency ladder: enable 12/12 cores at mid-low voltage
-    * (~728 MHz) before climbing the steep high-voltage OPP cliff. */
-   static const uint32_t target_khz[NUM_TIERS] = {
-      0, 442000, 572000, 728000, 1040000, 1430000, 1612000,
-   };
-   static const bool dcs[NUM_TIERS] = { true, true, true, false, false, false, false };
-   static const uint64_t target_ddr[NUM_TIERS] = {
-      0, 3094000000ull, 4212000000ull, 5460000000ull, 7488000000ull,
-      8528000000ull, UINT64_MAX,
-   };
-   /* OPP fractions when the OPP table is unreadable (e.g. MT6989). */
-   static const uint32_t fallback_pct[NUM_TIERS] = { 100, 88, 76, 60, 38, 12, 0 };
-
-   for (uint32_t i = 0; i < NUM_TIERS; i++) {
-      struct tier *t = &g.tiers[i];
-      if (i == 0)
-         t->opp_idx = g.idle_opp;
-      else if (i == NUM_TIERS - 1)
-         t->opp_idx = 0;
-      else if (opp_count >= 4)
-         t->opp_idx = nearest_opp(opp_khz, opp_count, target_khz[i]);
-      else
-         t->opp_idx = g.idle_opp * fallback_pct[i] / 100u;
-      t->dcs_enable = dcs[i];
-      if (!g.have_ddr || i == 0)
-         t->ddr_hz = 0;
-      else if (i == NUM_TIERS - 1)
-         t->ddr_hz = g.ddr_max_hz;
-      else
-         t->ddr_hz = nearest_ddr(ddr, ddr_count, target_ddr[i]);
-   }
-
-   /* Discover readable SoC max thermal zone for thermal ceiling backoff. */
+   /* Discover readable SoC max thermal zone for IPA PID ceiling. */
    DIR *td = opendir("/sys/class/thermal");
    if (td) {
       struct dirent *de;
@@ -380,6 +523,8 @@ init_platform(void)
    }
 }
 
+/* ----------------------------------------------------------- telemetry */
+
 static int
 read_soc_temp_mc(void)
 {
@@ -396,7 +541,83 @@ read_soc_temp_mc(void)
    return (int)v;
 }
 
-/* Hardware baseline == what the platform does with no PanVK client. */
+static int
+read_ged_pct(const char *param)
+{
+   uint64_t v = 0;
+   if (!sysfs_read_u64(GED_PARAMS, param, &v) || v > 100)
+      return -1;
+   return (int)v;
+}
+
+static void
+read_ged_telemetry(int *loading_out, int *block_out)
+{
+   int loading = read_ged_pct("gpu_loading");
+   int block = read_ged_pct("gpu_block");
+   int idle = read_ged_pct("gpu_idle");
+   /* Some MTK kernels expose 0/0/0 on legacy module parameters while keeping
+    * live loading in root-only ged/hal. Ignore dead all-zero readings. */
+   if (loading <= 0 && block <= 0 && idle <= 0) {
+      *loading_out = -1;
+      *block_out = -1;
+      return;
+   }
+   *loading_out = loading;
+   *block_out = block;
+}
+
+/* ARM IPA-style continuous PID thermal ceiling (runs every 250 ms). */
+static void
+thermal_pid_tick(int temp_mc)
+{
+   g.last_temp_mc = temp_mc;
+   if (temp_mc <= 0) {
+      g.thermal_cap_khz = g.max_khz;
+      return;
+   }
+
+   if (temp_mc < THERM_SWITCH_ON_MC) {
+      /* Cool: release ceiling smoothly back to full max_khz. */
+      uint32_t step = (g.max_khz - g.min_khz) / 8u;
+      if (g.thermal_cap_khz + step >= g.max_khz)
+         g.thermal_cap_khz = g.max_khz;
+      else
+         g.thermal_cap_khz += step;
+      g.prev_temp_mc = temp_mc;
+      return;
+   }
+
+   if (temp_mc >= THERM_CRITICAL_MC) {
+      /* Critical thermal guard: pull down cleanly to the core-first knee. */
+      g.thermal_cap_khz = g.dcs_off_khz;
+      g.prev_temp_mc = temp_mc;
+      return;
+   }
+
+   double err_c = (double)(THERM_TARGET_MC - temp_mc) / 1000.0;
+   double dt_c =
+      g.prev_temp_mc > 0 ? (double)(temp_mc - g.prev_temp_mc) / 1000.0 : 0.0;
+   g.prev_temp_mc = temp_mc;
+
+   /* Kp = 18 MHz/C, Kd = 26 MHz/C: trims gently by 1-2 OPPs per 250 ms above
+    * 82 C and releases gently below 81 C — no abrupt step-cliff oscillations. */
+   double delta_khz = 18000.0 * err_c - 26000.0 * dt_c;
+   if (delta_khz > 52000.0)
+      delta_khz = 52000.0;
+   if (delta_khz < -78000.0)
+      delta_khz = -78000.0;
+
+   double next = (double)g.thermal_cap_khz + delta_khz;
+   if (next < (double)g.dcs_off_khz)
+      next = (double)g.dcs_off_khz;
+   if (next > (double)g.max_khz)
+      next = (double)g.max_khz;
+   g.thermal_cap_khz = (uint32_t)next;
+}
+
+/* ----------------------------------------------------- hardware apply */
+
 static void
 restore_baseline(void)
 {
@@ -408,98 +629,127 @@ restore_baseline(void)
    }
    ged_set_boost(false, 0);
    g.ged_ioctl_boosted = false;
-   g.cur_tier = 0;
+   g.applied_active = false;
+   g.cur_opp = g.idle_opp;
+   g.cur_khz = g.min_khz;
+   g.cur_dcs_enable = true;
    g.cur_ddr_hz = 0;
+   g.cur_pid = 0;
 }
 
 static void
-apply_tier(uint32_t tier, uint64_t ddr_hz, uint32_t pid)
+apply_state(bool active, uint32_t opp_idx, bool dcs_enable, uint64_t ddr_hz,
+            uint32_t pid)
 {
-   if (tier >= NUM_TIERS)
-      tier = NUM_TIERS - 1;
-   if (tier == 0) {
-      if (g.cur_tier != 0)
-         logmsg(LOG_INFO, "tier %u -> 0 (baseline)", g.cur_tier);
+   if (!active) {
+      if (g.applied_active)
+         logmsg(LOG_INFO, "idle -> baseline (opp %u)", g.idle_opp);
       restore_baseline();
       return;
    }
-   const struct tier *t = &g.tiers[tier];
-   const struct tier *c = &g.tiers[g.cur_tier];
 
-   if (tier == NUM_TIERS - 1 && !g.ged_ioctl_boosted)
+   if (opp_idx > g.idle_opp)
+      opp_idx = g.idle_opp;
+   uint32_t khz = opp_to_freq(opp_idx);
+
+   bool need_ioctl = (opp_idx == 0);
+   if (need_ioctl && !g.ged_ioctl_boosted)
       ged_set_boost(true, pid);
-   else if (tier != NUM_TIERS - 1 && g.ged_ioctl_boosted)
+   else if (!need_ioctl && g.ged_ioctl_boosted)
       ged_set_boost(false, pid);
 
    if (g.have_ged_hal) {
-      if (g.cur_tier == 0 || t->dcs_enable != c->dcs_enable)
-         sysfs_write(GED_HAL, "dcs_mode", t->dcs_enable ? "1\n" : "0\n");
-      if (g.cur_tier == 0 || t->opp_idx != c->opp_idx)
-         write_u64(GED_HAL, "custom_boost_gpu_freq", t->opp_idx);
+      if (!g.applied_active || dcs_enable != g.cur_dcs_enable)
+         sysfs_write(GED_HAL, "dcs_mode", dcs_enable ? "1\n" : "0\n");
+      if (!g.applied_active || opp_idx != g.cur_opp)
+         write_u64(GED_HAL, "custom_boost_gpu_freq", opp_idx);
    }
    if (g.have_ddr) {
-      if (g.cur_tier == 0 || ddr_hz != g.cur_ddr_hz)
+      if (!g.applied_active || ddr_hz != g.cur_ddr_hz)
          write_u64(DVFSRC_USER, "set_freq", ddr_hz);
-      g.cur_ddr_hz = ddr_hz;
    }
-   logmsg(LOG_INFO, "tier %u -> %u (opp %u, dcs %d, ddr %" PRIu64 ")",
-          g.cur_tier, tier, t->opp_idx, t->dcs_enable, g.cur_ddr_hz);
-   g.cur_tier = tier;
+
+   if (!g.applied_active || opp_idx != g.cur_opp ||
+       dcs_enable != g.cur_dcs_enable || ddr_hz != g.cur_ddr_hz) {
+      logmsg(LOG_INFO,
+             "opp %u (%u MHz) util=%d%% dcs=%d ddr=%" PRIu64 " MHz therm_cap=%u MHz soc=%dC",
+             opp_idx, khz / 1000u, g.cur_util_pct, dcs_enable,
+             ddr_hz / 1000000ull, g.thermal_cap_khz / 1000u,
+             g.last_temp_mc > 0 ? g.last_temp_mc / 1000 : -1);
+   }
+
+   g.applied_active = true;
+   g.cur_opp = opp_idx;
+   g.cur_khz = khz;
+   g.cur_dcs_enable = dcs_enable;
+   g.cur_ddr_hz = ddr_hz;
    g.cur_pid = pid;
 }
 
-/* Android vendor daemons (e.g. OPlus urcc-service) periodically reset these
- * nodes; re-assert only what was clobbered below the current tier, and never
- * fight thermal throttling when the SoC is already hot. */
 static void
 refresh_if_clobbered(void)
 {
-   if (g.cur_tier == 0)
+   if (!g.applied_active)
       return;
-   int temp_mc = read_soc_temp_mc();
-   if (temp_mc >= THERM_CAP_T4_MC)
+   if (g.last_temp_mc >= THERM_TARGET_MC)
       return;
-   const struct tier *t = &g.tiers[g.cur_tier];
-   uint64_t v;
-   if (g.cur_tier == NUM_TIERS - 1)
+   uint64_t v = 0;
+   if (g.cur_opp == 0)
       ged_set_boost(true, g.cur_pid);
    if (g.have_ddr && g.cur_ddr_hz > 0 &&
        sysfs_read_u64(DVFSRC_USER, "set_freq", &v) && v < g.cur_ddr_hz)
       write_u64(DVFSRC_USER, "set_freq", g.cur_ddr_hz);
    if (g.have_ged_hal) {
-      if (sysfs_read_u64(GED_HAL, "custom_boost_gpu_freq", &v) && v > t->opp_idx)
-         write_u64(GED_HAL, "custom_boost_gpu_freq", t->opp_idx);
+      if (sysfs_read_u64(GED_HAL, "custom_boost_gpu_freq", &v) && v > g.cur_opp)
+         write_u64(GED_HAL, "custom_boost_gpu_freq", g.cur_opp);
       char buf[128];
-      if (!t->dcs_enable && sysfs_read(GED_HAL, "dcs_mode", buf, sizeof(buf)) &&
+      if (!g.cur_dcs_enable && sysfs_read(GED_HAL, "dcs_mode", buf, sizeof(buf)) &&
           !strstr(buf, "disabled"))
          sysfs_write(GED_HAL, "dcs_mode", "0\n");
    }
 }
 
-/* ------------------------------------------------------------ policy */
+/* ------------------------------------------- continuous governor policy */
 
-static int
-read_gpu_loading(void)
+static uint64_t
+compute_client_ddr_hz(struct client *c, uint32_t req_khz, int loading,
+                      int block_pct)
 {
-   uint64_t v;
-   if (!sysfs_read_u64("/sys/module/ged/parameters", "gpu_loading", &v) || v > 100)
-      return -1;
-   return (int)v;
-}
+   if (!g.have_ddr || !(c->flags & PANVK_POWER_FLAG_DDR))
+      return 0;
+   if (c->profile == PANVK_POWER_PROFILE_MAX)
+      return g.ddr_max_hz;
 
-static bool
-ema_in_clean_cap_band(uint64_t ema)
-{
-   /* Steady VSync / FPS-cap bands: 60/90/120 FPS (<=17.2 ms), 45 FPS
-    * (~22.2 ms), 40 FPS (~25.0 ms), 30 FPS (~33.3 ms). */
-   return ema <= 17200ull ||
-          (ema >= 21500ull && ema <= 23200ull) ||
-          (ema >= 24200ull && ema <= 26000ull) ||
-          (ema >= 32000ull && ema <= 35000ull);
+   /* Continuous DDR target from GPU frequency ratio + memory-stall pressure. */
+   double span = (double)(g.max_khz > g.min_khz ? g.max_khz - g.min_khz : 1u);
+   double gpu_frac = (double)(req_khz > g.min_khz ? req_khz - g.min_khz : 0u) / span;
+   double stall_boost = c->block_ema / 45.0; /* gpu_block >= 45% -> full BW boost */
+   double util_factor = loading >= 0 ? (0.45 + 0.65 * (c->util_ema / 100.0)) : 0.85;
+   double ddr_frac = gpu_frac * util_factor + stall_boost;
+   if (block_pct >= 25)
+      ddr_frac += 0.25;
+   if (ddr_frac < 0.0)
+      ddr_frac = 0.0;
+   if (ddr_frac > 1.0)
+      ddr_frac = 1.0;
+
+   uint64_t desired =
+      g.ddr_min_hz + (uint64_t)(ddr_frac * (double)(g.ddr_max_hz - g.ddr_min_hz));
+   uint64_t q = quantize_ddr_hz(desired);
+
+   /* Asymmetric hysteresis: ramp up immediately, damp ramp-down over 6 ticks. */
+   if (q >= c->req_ddr_hz || c->req_ddr_hz == 0) {
+      c->ddr_cool_ticks = 0;
+      return q;
+   }
+   if (++c->ddr_cool_ticks < 6)
+      return c->req_ddr_hz;
+   c->ddr_cool_ticks = 0;
+   return q;
 }
 
 static void
-client_tick(struct client *c, int loading, int temp_mc, uint64_t now)
+client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
 {
    if (!c->have_sample)
       return;
@@ -513,104 +763,214 @@ client_tick(struct client *c, int loading, int temp_mc, uint64_t now)
    c->prev_presents = s->presents;
    c->fresh = false;
 
-   /* Extrapolate idle time by elapsed ms since the last sample so silent
-    * clients release their vote right at IDLE_DECAY_US (250 ms). */
    uint64_t silence_us =
       (now > c->last_sample_ms) ? ((now - c->last_sample_ms) * 1000ull) : 0;
    uint64_t eff_idle_us = s->idle_us + silence_us;
    if (eff_idle_us >= IDLE_DECAY_US) {
-      c->tier = 0;
-      c->cool_streak = 0;
+      c->active = false;
+      c->req_khz = 0;
+      c->req_ddr_hz = 0;
+      c->req_all_cores = false;
+      c->util_ema = 0.0;
+      c->block_ema = 0.0;
+      c->client_loading = 0;
+      c->has_client_loading = false;
+      c->paced_streak = 0;
+      c->hold_ticks = 0;
       return;
    }
 
-   uint32_t eff_max = c->max_tier;
-   if (c->profile != PANVK_POWER_PROFILE_MAX && temp_mc > 0) {
-      if (temp_mc >= THERM_CAP_T3_MC && eff_max > 3)
-         eff_max = 3;
-      else if (temp_mc >= THERM_CAP_T4_MC && eff_max > 4)
-         eff_max = 4;
+   int loading = -1;
+   if (c->has_client_loading) {
+      loading = eff_idle_us >= 80000ull ? 0 : c->client_loading;
+      if (ged_loading > loading)
+         loading = ged_loading;
+   } else if (ged_loading >= 0) {
+      loading = ged_loading;
    }
 
-   if (c->tier == 0) {
-      /* (Re)activation: max locks peak; adaptive profiles start at T3, the
-       * first all-cores tier below the voltage cliff. */
-      c->tier = c->profile == PANVK_POWER_PROFILE_MAX ? eff_max
-                                                       : (eff_max < 3 ? eff_max : 3);
-      c->cool_streak = 0;
-      return;
-   }
+   uint32_t profile_cap =
+      c->profile == PANVK_POWER_PROFILE_BALANCED ? g.balanced_cap_khz : g.max_khz;
+
    if (c->profile == PANVK_POWER_PROFILE_MAX) {
-      c->tier = eff_max;
+      c->active = true;
+      c->req_khz = g.max_khz;
+      c->req_all_cores = true;
+      c->util_ema = loading >= 0 ? (double)loading : 100.0;
+      c->req_ddr_hz = (g.have_ddr && (c->flags & PANVK_POWER_FLAG_DDR)) ? g.ddr_max_hz : 0;
       return;
    }
 
+   /* Cold activation: start smoothly at the core-first energy knee (all 12
+    * cores online, low voltage) so we never stutter on frame 1 or jump to peak. */
+   if (!c->active) {
+      c->active = true;
+      c->req_khz = clamp_u32(g.dcs_off_khz, g.min_khz, profile_cap);
+      c->req_all_cores = true;
+      c->util_ema = loading >= 0 ? (double)loading : 65.0;
+      c->block_ema = block_pct >= 0 ? (double)block_pct : 0.0;
+      c->prev_frame_us = s->frame_us_ema;
+      c->hold_ticks = 8; /* ~200 ms startup hold */
+      c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct);
+      return;
+   }
+
+   /* Update asymmetric attack/decay utilization EMA (fast attack, smooth decay). */
+   if (loading >= 0) {
+      double l = (double)loading;
+      double alpha = l >= c->util_ema ? 0.55 : 0.22;
+      c->util_ema += alpha * (l - c->util_ema);
+   }
+   if (block_pct >= 0) {
+      double b = (double)block_pct;
+      double alpha = b >= c->block_ema ? 0.50 : 0.20;
+      c->block_ema += alpha * (b - c->block_ema);
+   }
+
+   /* Refresh-rate-agnostic frame-pacing detector (works for ANY VSync / cap:
+    * 24, 30, 40, 45, 50, 60, 72, 90, 120, 144 Hz without hardcoded tables). */
    uint64_t ema = s->frame_us_ema;
-   uint32_t target = c->tier;
-   /* Sliding 250 ms window eliminates the 80 ms client/tick beat-frequency
-    * jitter where a 60 FPS game temporarily saw pres_delta == 0. */
-   bool paced = c->last_present_ms != 0 && now >= c->last_present_ms &&
-                (now - c->last_present_ms) <= 250ull && ema >= 6000ull;
-   if (!paced) {
-      /* Unthrottled / headless / compute: ramp fast. */
-      if (loading >= 55 || (loading <= 0 && sub_delta >= 4) || sub_delta >= 8) {
-         target = c->tier + 2;
-         c->cool_streak = 0;
-      } else if (loading >= 0 && loading <= 30 && sub_delta <= 2) {
-         if (++c->cool_streak >= 6) {
-            target = c->tier > 1 ? c->tier - 1 : 1;
-            c->cool_streak = 0;
-         }
+   bool presenting = c->last_present_ms != 0 && now >= c->last_present_ms &&
+                     (now - c->last_present_ms) <= 250ull && ema >= 5500ull;
+   bool frame_stable = false;
+   if (presenting && c->prev_frame_us > 0) {
+      uint64_t diff = ema > c->prev_frame_us ? ema - c->prev_frame_us
+                                             : c->prev_frame_us - ema;
+      /* < 7% inter-tick EMA drift indicates a locked/paced refresh cadence. */
+      if (diff * 100ull <= ema * 7ull) {
+         if (c->paced_streak < 20)
+            c->paced_streak++;
       } else {
-         c->cool_streak = 0;
+         c->paced_streak = 0;
+      }
+      frame_stable = c->paced_streak >= 4;
+   } else if (!presenting) {
+      c->paced_streak = 0;
+   }
+   bool frame_spike = presenting && c->prev_frame_us > 0 &&
+                      ema > c->prev_frame_us + c->prev_frame_us / 10ull;
+   c->prev_frame_us = ema;
+
+   /* Target utilization:
+    * - Frame-paced steady app: U_target = 78% (22% headroom, minimal power)
+    * - Uncapped / compute / ray-tracing / frame-time spike: U_target = 70%
+    *   (schedutil-style 1.4x headroom for maximum throughput) */
+   double u_target = (presenting && frame_stable && !frame_spike) ? 78.0 : 70.0;
+   double cur_f = (double)(g.cur_khz ? g.cur_khz : c->req_khz);
+   double next_f = (double)c->req_khz;
+
+   if (loading >= 0) {
+      /* Instantaneous saturation boost (simple_ondemand upthreshold = 90%).
+       * Only let a frame-time spike boost GPU frequency when GPU is genuinely
+       * loaded (>= 60%), ignoring benign CPU/VSync jitter at low GPU load. */
+      bool gpu_bound_spike =
+         frame_spike && (loading >= 60 || c->util_ema >= 60.0);
+      if (loading >= 90 || gpu_bound_spike) {
+         double boost = cur_f * (loading >= 95 ? 1.32 : 1.22);
+         if (boost > next_f)
+            next_f = boost;
+         c->hold_ticks = 6;
+      } else {
+         double eff_u = (double)loading > c->util_ema ? (double)loading : c->util_ema;
+         if (eff_u > u_target + 4.0) {
+            /* Proportional scale-up (Linux schedutil / panthor_devfreq law). */
+            double prop = cur_f * (eff_u / u_target);
+            double max_step = next_f * 1.28;
+            next_f = prop < max_step ? prop : max_step;
+            c->hold_ticks = 4;
+         } else if (c->util_ema < u_target - 10.0) {
+            /* Deadband + damped smooth ramp-down (avoids ping-pong). */
+            if (sub_delta > 0 && loading == 0 && c->hold_ticks > 0) {
+               c->hold_ticks--;
+            } else if (c->hold_ticks > 0) {
+               c->hold_ticks--;
+            } else {
+               double prop = cur_f * (c->util_ema / u_target);
+               double down_base = next_f < cur_f ? next_f : cur_f;
+               double min_step = down_base * 0.94; /* <= 6% drop per 25 ms tick */
+               next_f = prop > min_step ? prop : min_step;
+            }
+         } else {
+            /* Inside [u_target - 10%, u_target + 4%] deadband: hold steady. */
+            if (sub_delta > 0)
+               c->hold_ticks = 2;
+         }
       }
    } else {
-      /* Paced gaming/UI: respect 30/40/45/60/90/120 FPS caps instead of
-       * locking capped games to T6, while still ramping when GPU load is high
-       * or frame times miss their VSync band. */
-      bool clean_cap = ema_in_clean_cap_band(ema);
-      if (loading >= 85 || (loading <= 0 && ema > 35000ull)) {
-         target = c->tier + 2;
-         c->cool_streak = 0;
-      } else if (loading >= 70 || (loading <= 0 && !clean_cap && ema > 17500ull)) {
-         target = c->tier + 1;
-         c->cool_streak = 0;
-      } else if (clean_cap && (loading <= 45) &&
-                 sub_delta <= (pres_delta ? pres_delta * 3 + 2 : 5)) {
-         if (++c->cool_streak >= 6) {
-            target = c->tier > 1 ? c->tier - 1 : 1;
-            c->cool_streak = 0;
-         }
-      } else {
-         c->cool_streak = 0;
-      }
+      /* Fallback if kernel gpu_loading is unreadable: submit/frame rate model. */
+      if (!presenting && sub_delta >= 2)
+         next_f *= 1.20;
+      else if (frame_spike || (presenting && !frame_stable && pres_delta == 0))
+         next_f *= 1.12;
+      else if (presenting && frame_stable && sub_delta <= 3)
+         next_f *= 0.96;
    }
-   c->tier = target > eff_max ? eff_max : target;
+
+   c->req_khz = clamp_u32((uint32_t)next_f, g.min_khz, profile_cap);
+
+   /* Core-first DCS policy with hysteresis: keep all 12 cores online once
+    * frequency crosses the low-voltage knee or loading exceeds 50%. */
+   if (c->req_khz >= g.dcs_off_khz || c->util_ema >= 50.0 || !presenting)
+      c->req_all_cores = true;
+   else if (c->req_khz < g.dcs_off_khz * 85u / 100u && c->util_ema < 35.0)
+      c->req_all_cores = false;
+
+   c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct);
 }
 
 static void
 aggregate_and_apply(bool force)
 {
-   uint32_t tier = 0, ddr_tier = 0, pid = 0;
+   bool any_active = false;
+   bool any_max = false;
+   bool all_cores = false;
+   uint32_t agg_khz = 0;
+   uint64_t agg_ddr_hz = 0;
+   uint32_t pid = 0;
+   double max_util = 0.0;
+
    for (unsigned i = 0; i < g.nclients; i++) {
       const struct client *c = &g.clients[i];
-      if (c->tier > tier) {
-         tier = c->tier;
+      if (!c->active)
+         continue;
+      any_active = true;
+      if (c->profile == PANVK_POWER_PROFILE_MAX)
+         any_max = true;
+      if (c->req_khz > agg_khz) {
+         agg_khz = c->req_khz;
          pid = c->pid;
       }
-      if ((c->flags & PANVK_POWER_FLAG_DDR) && c->tier > ddr_tier)
-         ddr_tier = c->tier;
+      if (c->util_ema > max_util)
+         max_util = c->util_ema;
+      if (c->req_all_cores)
+         all_cores = true;
+      if (c->req_ddr_hz > agg_ddr_hz)
+         agg_ddr_hz = c->req_ddr_hz;
    }
-   uint64_t ddr_hz = (g.have_ddr && ddr_tier) ? g.tiers[ddr_tier].ddr_hz : 0;
-   if (force || tier != g.cur_tier || (tier && ddr_hz != g.cur_ddr_hz))
-      apply_tier(tier, ddr_hz, pid);
+   g.cur_util_pct = (int)(max_util + 0.5);
+
+   if (!any_active) {
+      if (force || g.applied_active)
+         apply_state(false, g.idle_opp, true, 0, 0);
+      return;
+   }
+
+   /* Apply smooth ARM IPA thermal PID ceiling (except explicit MAX probe). */
+   if (!any_max && agg_khz > g.thermal_cap_khz)
+      agg_khz = g.thermal_cap_khz;
+
+   uint32_t opp_idx = freq_to_opp(agg_khz);
+   bool dcs_enable = !all_cores && (agg_khz < g.dcs_off_khz);
+   uint64_t ddr_hz = g.have_ddr ? agg_ddr_hz : 0;
+
+   if (force || !g.applied_active || opp_idx != g.cur_opp ||
+       dcs_enable != g.cur_dcs_enable || ddr_hz != g.cur_ddr_hz) {
+      apply_state(true, opp_idx, dcs_enable, ddr_hz, pid);
+   }
 }
 
 /* ------------------------------------------------------------ guardian */
 
-/* A tiny child whose only job is to restore the baseline if the arbiter dies
- * by any means (including SIGKILL): it blocks on a pipe the arbiter holds;
- * EOF means the arbiter is gone. A clean arbiter exit writes 'q' first. */
 static void
 start_guardian(int listen_fd)
 {
@@ -679,8 +1039,8 @@ on_signal(int sig)
 static void
 drop_client(unsigned i)
 {
-   logmsg(LOG_INFO, "client pid %u disconnected (tier %u)", g.clients[i].pid,
-          g.clients[i].tier);
+   logmsg(LOG_INFO, "client pid %u disconnected (req %u MHz)", g.clients[i].pid,
+          g.clients[i].req_khz / 1000u);
    close(g.clients[i].fd);
    g.clients[i] = g.clients[--g.nclients];
 }
@@ -688,32 +1048,53 @@ drop_client(unsigned i)
 static bool
 read_client(struct client *c, uint64_t now)
 {
-   /* Drain all queued SEQPACKET samples so a busy client never falls behind. */
+   const size_t v1_size = offsetof(struct panvk_power_sample, gpu_busy_us);
+
    for (;;) {
       struct panvk_power_sample s;
+      memset(&s, 0, sizeof(s));
       ssize_t n = recv(c->fd, &s, sizeof(s), MSG_DONTWAIT | MSG_TRUNC);
       if (n == 0)
          return false;
       if (n < 0)
          return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
-      if ((size_t)n != sizeof(s) || s.size != sizeof(s) ||
-          s.magic != PANVK_POWER_MAGIC || s.version != PANVK_POWER_VERSION)
+      bool ok_v2 = (size_t)n == sizeof(s) && s.size == sizeof(s) &&
+                   s.version == PANVK_POWER_VERSION;
+      bool ok_v1 = (size_t)n == v1_size && s.size == v1_size && s.version == 1u;
+      if (s.magic != PANVK_POWER_MAGIC || (!ok_v2 && !ok_v1))
          return false;
 
       if (!c->have_sample) {
          c->prev_submits = s.submits;
          c->prev_presents = s.presents;
+         c->prev_gpu_busy_us = s.gpu_busy_us;
+         c->prev_gpu_wall_us = s.gpu_wall_us;
+         c->has_client_loading = false;
          if (s.presents > 0)
             c->last_present_ms = now;
-         logmsg(LOG_INFO, "client pid %u connected (profile %u)", c->pid,
-                s.profile);
-      } else if (s.presents > c->last.presents) {
-         c->last_present_ms = now;
+         logmsg(LOG_INFO, "client pid %u connected (profile %u v%u)", c->pid,
+                s.profile, s.version);
+      } else {
+         if (s.presents > c->last.presents)
+            c->last_present_ms = now;
+         if (ok_v2 && s.gpu_wall_us > c->prev_gpu_wall_us) {
+            uint64_t dw = s.gpu_wall_us - c->prev_gpu_wall_us;
+            uint64_t db = s.gpu_busy_us >= c->prev_gpu_busy_us
+                             ? (s.gpu_busy_us - c->prev_gpu_busy_us)
+                             : 0;
+            if (db > dw)
+               db = dw;
+            if (dw >= 2000ull) {
+               c->client_loading = (int)((db * 100ull + dw / 2ull) / dw);
+               c->has_client_loading = true;
+            }
+            c->prev_gpu_busy_us = s.gpu_busy_us;
+            c->prev_gpu_wall_us = s.gpu_wall_us;
+         }
       }
       c->profile = s.profile <= PANVK_POWER_PROFILE_MAX ? s.profile
                                                          : PANVK_POWER_PROFILE_AUTO;
       c->flags = s.flags;
-      c->max_tier = c->profile == PANVK_POWER_PROFILE_BALANCED ? 4 : NUM_TIERS - 1;
       c->last = s;
       c->have_sample = true;
       c->fresh = true;
@@ -766,7 +1147,6 @@ main(int argc, char **argv)
    if (getenv("PANVK_KBASE_POWERD_VERBOSE"))
       g.verbose = true;
 
-   /* Spawned from an arbitrary application: drop every inherited fd. */
 #ifdef __linux__
    if (close_range(3, ~0u, 0) < 0)
 #endif
@@ -775,8 +1155,6 @@ main(int argc, char **argv)
          close(fd);
    }
 
-   /* Probe hardware BEFORE bind/daemonize so unsupported or unwritable
-    * platforms exit non-zero immediately without spawning a dead daemon. */
    init_platform();
    if (!g.have_ged_hal && !g.have_ddr)
       return 1;
@@ -795,11 +1173,10 @@ main(int argc, char **argv)
    g.sock_alen =
       (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
    if (bind(lfd, (struct sockaddr *)&g.sock_addr, g.sock_alen) < 0)
-      return errno == EADDRINUSE ? 0 : 1; /* another arbiter owns the name */
+      return errno == EADDRINUSE ? 0 : 1;
    if (listen(lfd, 16) < 0)
       return 1;
 
-   /* Detach from the spawning application so it never has to reap us. */
    if (!foreground) {
       pid_t pid = fork();
       if (pid < 0)
@@ -826,14 +1203,17 @@ main(int argc, char **argv)
    sigaction(SIGTERM, &sa, NULL);
    sigaction(SIGINT, &sa, NULL);
 
-   /* Never trust leftover state (e.g. a previous arbiter that was killed
-    * together with its guardian). */
    restore_baseline();
    start_guardian(lfd);
-   logmsg(LOG_INFO, "ready (idle opp %u, ddr max %" PRIu64 ")", g.idle_opp,
-          g.ddr_max_hz);
+   logmsg(LOG_INFO,
+          "ready (opps=%u %u..%u MHz dcs_knee=%u MHz bal_cap=%u MHz ddr=%u pts max=%" PRIu64 " MHz)",
+          g.opp_count, g.min_khz / 1000u, g.max_khz / 1000u,
+          g.dcs_off_khz / 1000u, g.balanced_cap_khz / 1000u, g.ddr_count,
+          g.ddr_max_hz / 1000000ull);
 
-   uint64_t last_tick = now_ms(), last_refresh = last_tick;
+   uint64_t last_tick = now_ms();
+   uint64_t last_thermal = last_tick;
+   uint64_t last_refresh = last_tick;
    uint64_t empty_since = last_tick;
 
    while (!g_stop) {
@@ -844,7 +1224,7 @@ main(int argc, char **argv)
 
       int timeout;
       uint64_t now = now_ms();
-      bool was_active = (g.cur_tier || g.nclients);
+      bool was_active = (g.applied_active || g.nclients > 0);
       if (was_active) {
          uint64_t next = last_tick + TICK_MS;
          timeout = next > now ? (int)(next - now) : 0;
@@ -860,13 +1240,13 @@ main(int argc, char **argv)
          break;
 
       now = now_ms();
-      if (!was_active)
+      if (!was_active) {
          last_tick = now;
+         last_thermal = now;
+      }
 
       bool changed = false;
-      int temp_mc = g.nclients ? read_soc_temp_mc() : -1;
       if (r > 0) {
-         /* Walk backwards so drop_client()'s swap-remove is safe. */
          for (unsigned i = g.nclients; i-- > 0;) {
             if (!pfd[i + 1].revents)
                continue;
@@ -875,11 +1255,11 @@ main(int argc, char **argv)
                 (pfd[i + 1].revents & (POLLHUP | POLLERR))) {
                drop_client(i);
                changed = true;
-            } else if ((c->tier == 0 && c->last.idle_us < IDLE_DECAY_US) ||
-                       (c->tier > 0 && c->last.idle_us >= IDLE_DECAY_US)) {
-               /* Immediate activation / idle release without waiting for the
-                * next 80 ms policy tick (avoid double-ticking below). */
-               client_tick(c, -1, temp_mc, now);
+            } else if ((!c->active && c->last.idle_us < IDLE_DECAY_US) ||
+                       (c->active && c->last.idle_us >= IDLE_DECAY_US)) {
+               int loading = -1, block_pct = -1;
+               read_ged_telemetry(&loading, &block_pct);
+               client_tick(c, loading, block_pct, now);
                c->ticked_now = true;
                changed = true;
             }
@@ -888,15 +1268,23 @@ main(int argc, char **argv)
             accept_client(lfd);
       }
 
+      if (g.nclients > 0 && now - last_thermal >= THERMAL_TICK_MS) {
+         last_thermal = now;
+         thermal_pid_tick(read_soc_temp_mc());
+         changed = true;
+      }
+
       if (now - last_tick >= TICK_MS) {
          last_tick = now;
-         int loading = g.nclients ? read_gpu_loading() : -1;
+         int loading = -1, block_pct = -1;
+         if (g.nclients)
+            read_ged_telemetry(&loading, &block_pct);
          for (unsigned i = 0; i < g.nclients; i++) {
             if (g.clients[i].ticked_now) {
                g.clients[i].ticked_now = false;
                continue;
             }
-            client_tick(&g.clients[i], loading, temp_mc, now);
+            client_tick(&g.clients[i], loading, block_pct, now);
          }
          changed = true;
       } else {
@@ -904,11 +1292,10 @@ main(int argc, char **argv)
             g.clients[i].ticked_now = false;
       }
 
-      if (changed) {
-         /* A disconnect takes effect immediately: votes die with the socket. */
+      if (changed)
          aggregate_and_apply(false);
-      }
-      if (g.cur_tier && now - last_refresh >= REFRESH_MS) {
+
+      if (g.applied_active && now - last_refresh >= REFRESH_MS) {
          last_refresh = now;
          refresh_if_clobbered();
       }

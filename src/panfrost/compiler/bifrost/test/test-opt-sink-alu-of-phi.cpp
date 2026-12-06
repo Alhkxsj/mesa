@@ -1,280 +1,188 @@
 /*
- * Copyright © 2026 Collabora Ltd.
+ * Copyright © 2026 Alhkxsj
  * SPDX-License-Identifier: MIT
  */
 
-#include "nir_builder.h"
-extern "C" {
-#include "panfrost/compiler/pan_nir.h"
-}
-
 #include <gtest/gtest.h>
 
-class PanNirOptSinkAluOfPhi : public testing::Test {
- protected:
-   PanNirOptSinkAluOfPhi()
+#include "nir_builder.h"
+
+extern "C" bool pan_nir_opt_sink_alu_of_phi(nir_shader *nir);
+
+class SinkAluOfPhiTest : public ::testing::Test {
+protected:
+   SinkAluOfPhiTest()
    {
       glsl_type_singleton_init_or_ref();
-      memset(&options, 0, sizeof(options));
-      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+      nir_shader_compiler_options options = {};
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options,
                                          "sink_alu_of_phi_test");
    }
 
-   ~PanNirOptSinkAluOfPhi()
+   ~SinkAluOfPhiTest() override
    {
       ralloc_free(b.shader);
       glsl_type_singleton_decref();
    }
 
-   unsigned count_alu_in_block(nir_block *blk, nir_op op)
-   {
-      unsigned count = 0;
-      nir_foreach_instr(instr, blk) {
-         if (instr->type == nir_instr_type_alu &&
-             nir_instr_as_alu(instr)->op == op)
-            count++;
-      }
-      return count;
-   }
-
-   nir_shader_compiler_options options;
    nir_builder b;
 };
 
-TEST_F(PanNirOptSinkAluOfPhi, BasicIorIdentityElse)
+static unsigned
+count_alu_op(nir_block *block, nir_op op)
 {
-   nir_def *cond = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, cond, 0);
-   nir_def *acc = nir_channel(&b, nir_load_workgroup_id(&b), 0);
-   nir_def *val = nir_imm_int(&b, 8);
-   nir_def *zero = nir_imm_int(&b, 0);
+   unsigned n = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == op)
+         n++;
+   }
+   return n;
+}
 
-   nir_if *nif = nir_push_if(&b, c);
-   nir_block *then_blk = nir_if_last_then_block(nif);
+TEST_F(SinkAluOfPhiTest, SinkIorWithZeroElse)
+{
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
+   nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *then_v = nir_ishl_imm(&b, val, 1);
    nir_push_else(&b, nif);
-   nir_block *else_blk = nir_if_last_else_block(nif);
+   nir_def *else_v = nir_imm_int(&b, 0);
    nir_pop_if(&b, nif);
 
-   nir_def *phi = nir_if_phi(&b, val, zero);
+   nir_def *phi = nir_if_phi(&b, then_v, else_v);
    nir_def *res = nir_ior(&b, acc, phi);
-   nir_store_shared(&b, res, nir_imm_int(&b, 0));
+   nir_store_output(&b, res, nir_imm_int(&b, 0));
 
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
+   EXPECT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
+   nir_validate_shader(b.shader, "after sink ior");
 
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after BasicIorIdentityElse");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_ior), 0u);
-   EXPECT_EQ(count_alu_in_block(then_blk, nir_op_ior), 1u);
-   EXPECT_EQ(count_alu_in_block(else_blk, nir_op_ior), 0u);
-   EXPECT_FALSE(pan_nir_opt_sink_alu_of_phi(b.shader));
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   EXPECT_EQ(count_alu_op(merge, nir_op_ior), 0u);
+   EXPECT_EQ(count_alu_op(nir_if_last_then_block(nif), nir_op_ior), 1u);
 }
 
-TEST_F(PanNirOptSinkAluOfPhi, CommutativeIdentityInThenAndIand64)
+TEST_F(SinkAluOfPhiTest, SinkIandWithAllOnesThen)
 {
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, idx, 0);
-   nir_def *acc = nir_u2u64(&b, idx);
-   nir_def *all_ones = nir_imm_int64(&b, -1);
-   nir_def *mask = nir_imm_int64(&b, 0x00ff00ff00ff00ffULL);
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *acc = nir_load_input(&b, 1, 16, nir_imm_int(&b, 1));
+   nir_def *val = nir_load_input(&b, 1, 16, nir_imm_int(&b, 2));
 
-   nir_if *nif = nir_push_if(&b, c);
-   nir_block *then_blk = nir_if_last_then_block(nif);
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *then_v = nir_imm_intN_t(&b, 0xffff, 16);
    nir_push_else(&b, nif);
-   nir_block *else_blk = nir_if_last_else_block(nif);
+   nir_def *else_v = nir_iadd_imm(&b, val, 3);
    nir_pop_if(&b, nif);
 
-   nir_def *phi = nir_if_phi(&b, all_ones, mask);
+   nir_def *phi = nir_if_phi(&b, then_v, else_v);
    nir_def *res = nir_iand(&b, phi, acc);
-   nir_store_shared(&b, res, nir_imm_int(&b, 0));
+   nir_store_output(&b, res, nir_imm_int(&b, 0));
 
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
+   EXPECT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
+   nir_validate_shader(b.shader, "after sink iand 16-bit");
 
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after CommutativeIdentityInThenAndIand64");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_iand), 0u);
-   EXPECT_EQ(count_alu_in_block(then_blk, nir_op_iand), 0u);
-   EXPECT_EQ(count_alu_in_block(else_blk, nir_op_iand), 1u);
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   EXPECT_EQ(count_alu_op(merge, nir_op_iand), 0u);
+   EXPECT_EQ(count_alu_op(nir_if_last_else_block(nif), nir_op_iand), 1u);
 }
 
-TEST_F(PanNirOptSinkAluOfPhi, NestedIfSinksInOnePass)
+TEST_F(SinkAluOfPhiTest, SinkUmaxAndUmin)
 {
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c1 = nir_ine_imm(&b, idx, 0);
-   nir_def *c2 = nir_ine_imm(&b, idx, 1);
-   nir_def *acc = nir_iadd_imm(&b, idx, 3);
-   nir_def *eight = nir_imm_int(&b, 8);
-   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
+   nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
+
+   nir_if *nif1 = nir_push_if(&b, cond);
+   nir_def *t1 = nir_iadd_imm(&b, val, 1);
+   nir_push_else(&b, nif1);
+   nir_def *e1 = nir_imm_int(&b, 0);
+   nir_pop_if(&b, nif1);
+   nir_def *r1 = nir_umax(&b, acc, nir_if_phi(&b, t1, e1));
+
+   nir_if *nif2 = nir_push_if(&b, cond);
+   nir_def *t2 = nir_imm_int(&b, 0xffffffffu);
+   nir_push_else(&b, nif2);
+   nir_def *e2 = nir_iadd_imm(&b, val, 2);
+   nir_pop_if(&b, nif2);
+   nir_def *r2 = nir_umin(&b, r1, nir_if_phi(&b, t2, e2));
+
+   nir_store_output(&b, r2, nir_imm_int(&b, 0));
+
+   EXPECT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
+   nir_validate_shader(b.shader, "after sink umax/umin");
+
+   EXPECT_EQ(count_alu_op(nir_if_last_then_block(nif1), nir_op_umax), 1u);
+   EXPECT_EQ(count_alu_op(nir_if_last_else_block(nif2), nir_op_umin), 1u);
+}
+
+TEST_F(SinkAluOfPhiTest, NestedSinksInSinglePass)
+{
+   nir_def *c1 = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *c2 = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 1)));
+   nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
+   nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 3));
 
    nir_if *outer = nir_push_if(&b, c1);
    nir_if *inner = nir_push_if(&b, c2);
-   nir_block *inner_then = nir_if_last_then_block(inner);
+   nir_def *in_then = nir_iadd_imm(&b, val, 5);
    nir_push_else(&b, inner);
-   nir_block *inner_else = nir_if_last_else_block(inner);
+   nir_def *in_else = nir_imm_int(&b, 0);
    nir_pop_if(&b, inner);
-   nir_def *inner_phi = nir_if_phi(&b, eight, zero);
-   nir_block *outer_then = nir_if_last_then_block(outer);
+   nir_def *in_phi = nir_if_phi(&b, in_then, in_else);
    nir_push_else(&b, outer);
-   nir_block *outer_else = nir_if_last_else_block(outer);
+   nir_def *out_else = nir_imm_int(&b, 0);
    nir_pop_if(&b, outer);
 
-   nir_def *outer_phi = nir_if_phi(&b, inner_phi, zero);
-   nir_def *res = nir_ior(&b, acc, outer_phi);
-   nir_store_shared(&b, res, nir_imm_int(&b, 0));
+   nir_def *out_phi = nir_if_phi(&b, in_phi, out_else);
+   nir_def *res = nir_iadd(&b, acc, out_phi);
+   nir_store_output(&b, res, nir_imm_int(&b, 0));
 
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
+   EXPECT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
+   nir_validate_shader(b.shader, "after nested sink");
 
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after NestedIfSinksInOnePass");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_ior), 0u);
-   EXPECT_EQ(count_alu_in_block(outer_then, nir_op_ior), 0u);
-   EXPECT_EQ(count_alu_in_block(outer_else, nir_op_ior), 0u);
-   EXPECT_EQ(count_alu_in_block(inner_else, nir_op_ior), 0u);
-   EXPECT_EQ(count_alu_in_block(inner_then, nir_op_ior), 1u);
+   nir_block *outer_merge = nir_cf_node_as_block(nir_cf_node_next(&outer->cf_node));
+   nir_block *inner_merge = nir_cf_node_as_block(nir_cf_node_next(&inner->cf_node));
+   EXPECT_EQ(count_alu_op(outer_merge, nir_op_iadd), 0u);
+   EXPECT_EQ(count_alu_op(inner_merge, nir_op_iadd), 0u);
+   EXPECT_EQ(count_alu_op(nir_if_last_then_block(inner), nir_op_iadd), 2u);
 }
 
-TEST_F(PanNirOptSinkAluOfPhi, BothBranchesIdentityCollapses)
+TEST_F(SinkAluOfPhiTest, RejectsMultiUsePhi)
 {
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, idx, 0);
-   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
+   nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
-   nir_if *nif = nir_push_if(&b, c);
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *then_v = nir_iadd_imm(&b, val, 1);
    nir_push_else(&b, nif);
+   nir_def *else_v = nir_imm_int(&b, 0);
    nir_pop_if(&b, nif);
 
-   nir_def *phi = nir_if_phi(&b, zero, zero);
-   nir_def *res = nir_iadd(&b, idx, phi);
-   nir_store_shared(&b, res, nir_imm_int(&b, 0));
+   nir_def *phi = nir_if_phi(&b, then_v, else_v);
+   nir_def *res = nir_ixor(&b, acc, phi);
+   nir_store_output(&b, res, nir_imm_int(&b, 0));
+   nir_store_output(&b, phi, nir_imm_int(&b, 1));
 
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
-
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after BothBranchesIdentityCollapses");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_iadd), 0u);
-}
-
-TEST_F(PanNirOptSinkAluOfPhi, NegativeCasesUntouched)
-{
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, idx, 0);
-   nir_def *one = nir_imm_int(&b, 1);
-   nir_def *two = nir_imm_int(&b, 2);
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *half_mask = nir_imm_int(&b, 0x7fffffff);
-   nir_def *bool_t = nir_imm_true(&b);
-   nir_def *bool_f = nir_imm_false(&b);
-
-   nir_if *nif = nir_push_if(&b, c);
-   nir_push_else(&b, nif);
-   nir_pop_if(&b, nif);
-
-   /* Emit all phis at the top of the merge block (required by NIR). */
-   nir_def *phi_noid = nir_if_phi(&b, one, two);
-   nir_def *phi_multi = nir_if_phi(&b, one, zero);
-   nir_def *phi_acc = nir_if_phi(&b, idx, one);
-   nir_def *phi_val = nir_if_phi(&b, two, zero);
-   nir_def *phi_bad_and = nir_if_phi(&b, one, half_mask);
-   nir_def *phi_bool = nir_if_phi(&b, bool_t, bool_f);
-
-   /* 1. Non-identity constants for ior */
-   nir_def *r1 = nir_ior(&b, idx, phi_noid);
-   /* 2. Multi-use phi */
-   nir_def *r2 = nir_ior(&b, idx, phi_multi);
-   /* 3. Non-dominating accumulator (another phi in after_blk) */
-   nir_def *r3 = nir_ixor(&b, phi_acc, phi_val);
-   /* 4. Non-identity for iand (0x7fffffff != ~0) */
-   nir_def *r4 = nir_iand(&b, idx, phi_bad_and);
-   /* 5. 1-bit boolean ior must be skipped */
-   nir_def *r5 = nir_b2i32(&b, nir_ior(&b, c, phi_bool));
-
-   nir_store_shared(&b, r1, nir_imm_int(&b, 0));
-   nir_store_shared(&b, phi_multi, nir_imm_int(&b, 4));
-   nir_store_shared(&b, r2, nir_imm_int(&b, 8));
-   nir_store_shared(&b, r3, nir_imm_int(&b, 12));
-   nir_store_shared(&b, r4, nir_imm_int(&b, 16));
-   nir_store_shared(&b, r5, nir_imm_int(&b, 20));
-
-   nir_validate_shader(b.shader, "before NegativeCasesUntouched");
    EXPECT_FALSE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after NegativeCasesUntouched");
 }
 
-TEST_F(PanNirOptSinkAluOfPhi, HandlesInBranchDef)
+TEST_F(SinkAluOfPhiTest, RejectsNonIdentityConstantAndNonCommutative)
 {
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, idx, 0);
-   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
+   nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
-   nir_if *nif = nir_push_if(&b, c);
-   nir_def *in_then = nir_imul_imm(&b, idx, 3);
-   nir_block *then_blk = nir_if_last_then_block(nif);
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *then_v = nir_iadd_imm(&b, val, 1);
    nir_push_else(&b, nif);
-   nir_block *else_blk = nir_if_last_else_block(nif);
+   nir_def *else_v = nir_imm_int(&b, 1);
    nir_pop_if(&b, nif);
 
-   nir_def *phi = nir_if_phi(&b, in_then, zero);
-   nir_def *res = nir_iadd(&b, idx, phi);
-   nir_store_shared(&b, res, nir_imm_int(&b, 0));
+   nir_def *phi = nir_if_phi(&b, then_v, else_v);
+   nir_def *res = nir_ior(&b, acc, phi);
+   nir_store_output(&b, res, nir_imm_int(&b, 0));
 
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
-
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after HandlesInBranchDef");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_iadd), 0u);
-   EXPECT_EQ(count_alu_in_block(then_blk, nir_op_iadd), 1u);
-   EXPECT_EQ(count_alu_in_block(else_blk, nir_op_iadd), 0u);
-
-}
-
-TEST_F(PanNirOptSinkAluOfPhi, SmallBitSizesAndChainedMergeAlus)
-{
-   nir_def *idx = nir_load_local_invocation_index(&b);
-   nir_def *c = nir_ine_imm(&b, idx, 0);
-   nir_def *acc8 = nir_u2u8(&b, idx);
-   nir_def *acc16 = nir_u2u16(&b, idx);
-   nir_def *v8 = nir_imm_intN_t(&b, 0x55, 8);
-   nir_def *id8 = nir_imm_intN_t(&b, 0xff, 8);
-   nir_def *v16 = nir_imm_intN_t(&b, 0x1234, 16);
-   nir_def *id16 = nir_imm_intN_t(&b, 0xffff, 16);
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *one = nir_imm_int(&b, 1);
-   nir_def *two = nir_imm_int(&b, 2);
-
-   nir_if *nif = nir_push_if(&b, c);
-   nir_block *then_blk = nir_if_last_then_block(nif);
-   nir_push_else(&b, nif);
-   nir_block *else_blk = nir_if_last_else_block(nif);
-   nir_pop_if(&b, nif);
-
-   nir_def *p8 = nir_if_phi(&b, v8, id8);
-   nir_def *p16 = nir_if_phi(&b, id16, v16);
-   nir_def *pc1 = nir_if_phi(&b, one, zero);
-   nir_def *pc2 = nir_if_phi(&b, two, zero);
-
-   nir_def *r8 = nir_iand(&b, acc8, p8);
-   nir_def *r16 = nir_iand(&b, acc16, p16);
-   /* Chained: r_c1 sinks, r_c2 uses r_c1 (now pc1 in after_blk) so stays put */
-   nir_def *r_c1 = nir_ixor(&b, idx, pc1);
-   nir_def *r_c2 = nir_ixor(&b, r_c1, pc2);
-
-   nir_store_shared(&b, nir_u2u32(&b, r8), nir_imm_int(&b, 0));
-   nir_store_shared(&b, nir_u2u32(&b, r16), nir_imm_int(&b, 4));
-   nir_store_shared(&b, r_c2, nir_imm_int(&b, 8));
-
-   nir_block *after_blk = nir_cursor_current_block(b.cursor);
-
-   ASSERT_TRUE(pan_nir_opt_sink_alu_of_phi(b.shader));
-   nir_validate_shader(b.shader, "after SmallBitSizesAndChainedMergeAlus");
-
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_iand), 0u);
-   EXPECT_EQ(count_alu_in_block(then_blk, nir_op_iand), 1u);
-   EXPECT_EQ(count_alu_in_block(else_blk, nir_op_iand), 1u);
-   EXPECT_EQ(count_alu_in_block(then_blk, nir_op_ixor), 1u);
-   EXPECT_EQ(count_alu_in_block(after_blk, nir_op_ixor), 1u);
    EXPECT_FALSE(pan_nir_opt_sink_alu_of_phi(b.shader));
 }

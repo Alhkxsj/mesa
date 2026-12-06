@@ -22,6 +22,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_instance.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 
 #include "drm-uapi/drm_fourcc.h"
@@ -567,6 +568,31 @@ panvk_image_init_layouts(struct panvk_image *image,
    return VK_SUCCESS;
 }
 
+static bool
+panvk_image_can_use_u_tiled_compressed(const struct panvk_image *image)
+{
+   if (!PANVK_PERF(COMPRESSED_U_TILED))
+      return false;
+
+   const struct panvk_device *dev = to_panvk_device(image->vk.base.device);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   if (pan_arch(phys_dev->kmod.dev->props.gpu_id) < 10)
+      return false;
+
+   if (!vk_format_is_compressed(image->vk.format) ||
+       panvk_image_is_emulated_bc(image))
+      return false;
+
+   if (image->vk.create_flags &
+       (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+      return false;
+
+   unsigned blk_sz = vk_format_get_blocksize(image->vk.format);
+   return blk_sz == 8 || blk_sz == 16;
+}
+
 static void
 panvk_image_pre_mod_select_meta_adjustments(struct panvk_image *image)
 {
@@ -613,13 +639,10 @@ panvk_image_pre_mod_select_meta_adjustments(struct panvk_image *image)
 
    if ((image->vk.usage &
         (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
-       vk_format_is_compressed(image->vk.format)) {
+       vk_format_is_compressed(image->vk.format) &&
+       !panvk_image_can_use_u_tiled_compressed(image)) {
       /* We need to be able to create RGBA views of compressed formats for
-       * vk_meta copies.
-       *
-       * FIXME: this might cause LINEAR to be used instead of a better modifier.
-       * See https://gitlab.freedesktop.org/panfrost/mesa/-/issues/271 for
-       * details.
+       * vk_meta copies when not using our direct U_INTERLEAVED compute path.
        */
       image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
@@ -643,6 +666,16 @@ panvk_image_post_mod_select_meta_adjustments(struct panvk_image *image)
        (aspects & VK_IMAGE_ASPECT_COLOR_BIT) &&
        !drm_is_afbc(image->vk.drm_format_mod)) {
       image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+   }
+
+   if ((image->vk.usage &
+        (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
+       vk_format_is_compressed(image->vk.format) &&
+       image->vk.drm_format_mod != DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+      /* Fallback if modifier selection ended up with LINEAR or INTERLEAVED_64K
+       * (e.g. 1D or height==1 compressed image) so vk_meta views still work. */
+      image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
    }
 
    if (panvk_image_is_emulated_bc(image))
