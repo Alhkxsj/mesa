@@ -2698,6 +2698,10 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                   }
                }
             }
+         } else {
+            /* Nested cs_if ends right at the outer cs_if boundary; flush the
+             * pending_if label/block before the enclosing cs_if_end() runs. */
+            cs_flush_pending_if(b);
          }
       }
    }
