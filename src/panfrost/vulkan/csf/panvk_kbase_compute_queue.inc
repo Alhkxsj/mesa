@@ -620,14 +620,19 @@ kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
     * VT tiling and fragment binning; fall back seamlessly to group 0 if the
     * kernel MGM rejects it. */
    const uint32_t prod_id =
-      phys_dev->kmod.dev ? (phys_dev->kmod.dev->props.gpu_id >> 16) : 0;
-   if (prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) {
+      phys_dev->kmod.dev ? pan_prod_id(phys_dev->kmod.dev->props.gpu_id) : 0;
+   if ((prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) &&
+       access("/sys/devices/platform/mgm", F_OK) == 0) {
       struct kbase_kmod_heap *slc_heap = kbase_kmod_heap_create(
          dev->kmod.dev, dev->kmod.vm, phys_dev->csf.tiler.chunk_size,
          initial_chunks, phys_dev->csf.tiler.max_chunks, UINT16_MAX, 6,
          panvk_kbase_heap_buf_desc_enabled());
       if (slc_heap)
          return slc_heap;
+      /* Only fall back to group 0 if the kernel MGM rejects group 6
+       * (EINVAL/ENOTSUP/EPERM/ENODEV), not on genuine OOM (ENOMEM). */
+      if (errno == ENOMEM)
+         return NULL;
    }
 
    return kbase_kmod_heap_create(dev->kmod.dev, dev->kmod.vm,
