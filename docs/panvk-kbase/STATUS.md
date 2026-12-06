@@ -6,16 +6,43 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-5`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 5th-Gen 硬件 DVS + SLC Tiler Heap + 加固版 `panvk-kbase-powerd` + kbase 提交批处理） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-7`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 5th-Gen 硬件 DVS + FS 懒编译变体 + TBDR `DONT_CARE/NONE` 减负 + ASTC/ETC2 `U_INTERLEAVED` 降显存 + 合成显示 X11 `IMMEDIATE` 修复 + 52 档连续能量模型 / CSF 硬件忙碌度 / IPA PID 温控 `panvk-kbase-powerd`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `b580eb1eb863474af44012221d24731e52db46ff30f23bced4ed0a4b5f03352b`（38,690,448 bytes） |
-| 同期调试版（`-O0` + KRAID） | `b4752c15c88242983907561bdb107cb9186fc6f14a3d54914cec9dfac1c4e1ff`（181,720,400 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `d84341adbbc1a38030460b1d86f44f2b112da63acec6031465bfcfbad8cf3898`（38,823,672 bytes） |
+| 同期调试版（`-O0` + KRAID） | `059f4a458bd7c3ece6f6d8dd0438b99278dea718c292789f7bb028ee95705e3c`（182,092,520 bytes） |
+| 同期仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 bytes，仅依赖 `libc.so.6`） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → **`b580eb1e…`（现行）** |
-| 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → `b580eb1e…` → `b9f11a64…` → **`d84341ad…`（现行）** |
+| 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-5` + Zink `88d41428…`）
+### 当前安装包（`20261206-7` + Zink `88d41428…`）
+
+本版相对上一版（`b9f11a64…` / `20261206-6`）的核心增量（云端 arm64 KRAID CI Run **`47631686974`**，`676e204` + `88e9010`）：
+
+1. **合成显示 X11 `IMMEDIATE` 呈现修复（`676e204`）**：
+   - 修复 `8a7d71e` 导致 Termux:X11 等合成 X11 代理下 `VK_PRESENT_MODE_IMMEDIATE_KHR` 吞吐暴跌与画面异常的问题；
+   - 借鉴 AOSP `BufferQueue` async drop-mode 与 Wayland `wl_surface` 语义，仅在 `async_present_fence_wait && !explicit_sync && (no_present_idle_fence || use_raw_fd_modifier) && image_count >= 3` 时通过统一辅助函数 `x11_use_composited_immediate()` 抑制无效的 `XCB_PRESENT_OPTION_ASYNC`、限制 X server 侧在飞帧为 1 并以最新完成帧原子替换待发帧（6 图像池避免 Zink/Vulkan acquire 阻塞），同时保留原生桌面 Xorg（`explicit_sync` 或硬件 idle fence）上的真 `ASYNC_MAY_TEAR` 行为；
+   - 装机实测 `DISPLAY=:1` 7 场景 `vkmark`：**`immediate` 23,155**（达无头 `23,528` 的 98.4%，画面零花屏）、**`mailbox` 23,299**。
+2. **连续 52 档能量模型 + 真实 CSF 硬件忙碌度遥测 + ARM IPA PID 温控功耗仲裁器（`88e9010`）**：
+   - **彻底摒弃固定 7 档预设**：直接解析 `/proc/gpufreqv2/stack_working_opp_table` 全部 52 档真实 `(freq, volt)` OPP（`338..1612 MHz`）与 `/sys/class/devfreq/mtk-dvfsrc-devfreq/available_frequencies` 全部 10 档 DDR（`754..9594 MHz`），按 Linux Energy Model $P(f) \propto f \cdot V(f)^2$ 动态求出核数优先 DCS 拐点（`572 MHz`）与 `balanced` 55% 功耗效率拐点（`1170 MHz`）；
+   - **零 root 真实硬件 GPU 忙碌度遥测（v2 协议，兼容 v1）**：在 `kbase_csf.c` 新增 `kbase_csf_queue_is_busy()`，经由 `panvk_kbase_dvfs` 队列探针在活跃期以 4 ms 粒度零系统调用读取 `IO_COHERENT` CSF 硬件 `seqno_map` 累积真实 `gpu_busy_us / gpu_wall_us`（空闲自动停泊 0% CPU，单次长 compute/RT 任务期间不会误掉频），以 40 Hz 闭环比例律 $f_{\text{next}} = f_{\text{cur}} \cdot (U / U_{\text{target}})$ 驱动连续调频（无关刷新率，自动适配任意 30/60/90/120/144 Hz 稳帧）；
+   - **ARM IPA 连续温控 PID**：在 `74°C` 激活、`82°C` 目标、`92°C` 临界区间以 250 ms PD 反馈平滑限频（每次 1–3 档），彻底消除原 78°C/85°C 阶跃掉崖震荡；`panvk-kbase-powerd` 仍保持仅依赖 `libc.so.6` 与管道守护进程 `panvk-powerd-g`。
+3. **装机全链路验收与实测数据**：
+   - `run-acceptance.sh --fast`（49s 全绿）：`FINAL_RELEASE_ACCEPTANCE_V2_PASSED` — 195 扩展 + 4 档回退、`DVFS_DDR_PROBE PASS`（含双 `SIGKILL` 恢复）、1280×720 光追 Bifrost **179.53 FPS / 398.36 MRays/s** & KRAID **171.82 FPS / 381.24 MRays/s**（0 像素差异、VVL 0 错）、Fast CTS **411 / 411**、headless `vkmark` **23,528**、`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 窗采 480 帧 / 450 捕获 0 丢帧；
+   - 宿主单测 **87/87 `pan-kmod-host` + `bifrost_tests` + `valhall_tests` PASS**；
+   - 真机连续调频实证：`vkmark fifo` 120 Hz 轻载逐档回落并稳停 `338 MHz / dcs=1 / DDR 754 MHz`（`util=21%` 零震荡）；`vkmark immediate` 100 ms 内 `572→780→1040→1378→1612 MHz` / `DDR 3094→9594 MHz` 连续爬升；`balanced` 精准停在能量模型拐点 `1170 MHz / DDR 7488 MHz`；Godot 4.7 Forward+ TPS Demo 持续负载下显存保持 **`1287.4 MB`**，温升至 `88..92°C` 时 IPA PID 平滑逐档回落 `1170→1092→1014→936→858→780→572 MHz`。
+
+### 上一版（`b9f11a64…` / `20261206-6` + Zink `88d41428…`）
+
+本版相对上一版（`b580eb1e…` / `20261206-5`）的核心增量（云端 arm64 KRAID CI Run **`47626110221`**，`43c60ec`）：
+
+1. **片元着色器懒编译变体（`PANVK_FS_LAZY_VARIANTS=1`）**：延迟编译 `DEPTH_BOUNDS`（非静态启用时）与 `STATISTICS` 变体，通过序列化 descriptor-lowered NIR + 原子 `compiled_variant_mask`（`LDAR/STLR`）+ `lazy_lock` + 管线缓存序列化实现按需生成；`depth.format` 19 条管线构建耗时下降 **23.2%**（`0.56s → 0.43s`），`-O0` CTS **1,302/1,302 PASS**。
+2. **TBDR `LOAD_OP_DONT_CARE/NONE + STORE_OP_NONE` DRAM 预载/写回消除**：跳过无意义 DRAM preload/border/barrier 及双方面均不写回的 interleaved Z/S 写回（`-O0` `load_store_op_none` CTS **84/84 PASS**）。
+3. **ASTC / ETC2 `U_INTERLEAVED` 4×4 压缩块布局 + 64-bit GPU 直接计算拷贝（`PANVK_COMPRESSED_U_TILED=1`）**：消除 `INTERLEAVED_64K` 64 KiB/mip 显存膨胀，Godot 4.7 TPS Demo 显存占用从 **`1340.5 MB → 1287.4 MB`（-53.1 MB）**，`-O0` ASTC/ETC2 2D/3D CTS **34/34 PASS**。
+4. **装机验收**：`run-acceptance.sh --fast` 全绿（411/411 CTS、VVL 0 错、`DVFS_DDR_PROBE PASS`、488 帧 X11 0 丢帧）。
+
+### 上一版（`b580eb1e…` / `20261206-5` + Zink `88d41428…`）
 
 本版相对上一版（`4faa0cb2…` / `20261206-4`）的核心增量（云端 arm64 KRAID CI Run **`47583556898`**，`2671c0b`）：
 
