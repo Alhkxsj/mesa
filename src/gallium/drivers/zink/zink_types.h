@@ -688,6 +688,7 @@ struct zink_batch_state {
    bool has_work;
    bool has_reordered_work;
    bool has_unsync;
+   bool has_host_read_transfer;
 };
 
 static inline struct zink_batch_state *

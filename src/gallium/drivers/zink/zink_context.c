@@ -5164,6 +5164,9 @@ void
 zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zink_resource *src,
                  unsigned dst_offset, unsigned src_offset, unsigned size, bool unsync)
 {
+   if (!unsync && zink_try_cpu_copy_buffer(ctx, dst, src, dst_offset, src_offset, size))
+      return;
+
    if (unsync) {
       util_queue_fence_wait(&ctx->flush_fence);
       util_queue_fence_reset(&ctx->unsync_fence);
@@ -5201,6 +5204,8 @@ zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zin
                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 0, 1, &mb, 0, NULL, 0, NULL);
    }
+   if (dst->obj->host_visible)
+      ctx->bs->has_host_read_transfer = true;
    bool marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_buffer(%d)", size);
    VKCTX(CmdCopyBuffer)(cmdbuf, src->obj->buffer, dst->obj->buffer, 1, &region);
    zink_cmd_debug_marker_end(ctx, cmdbuf, marker);
@@ -5358,6 +5363,8 @@ zink_copy_image_buffer(struct zink_context *ctx, struct zink_resource *dst, stru
       assert(img->base.b.nr_samples <= 1);
       bool marker;
       if (buf2img) {
+         if (use_img->obj->host_visible)
+            ctx->bs->has_host_read_transfer = true;
          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_buffer2image(%s, %dx%dx%d)",
                                                    util_format_short_name(dst->base.b.format),
                                                    region.imageExtent.width,
@@ -5365,6 +5372,8 @@ zink_copy_image_buffer(struct zink_context *ctx, struct zink_resource *dst, stru
                                                    MAX2(region.imageSubresource.layerCount, region.imageExtent.depth));
          VKCTX(CmdCopyBufferToImage)(cmdbuf, buf->obj->buffer, use_img->obj->image, use_img->layout, 1, &region);
       } else {
+         if (buf->obj->host_visible)
+            ctx->bs->has_host_read_transfer = true;
          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_image2buffer(%s, %dx%dx%d)",
                                                    util_format_short_name(src->base.b.format),
                                                    region.imageExtent.width,
@@ -5571,6 +5580,8 @@ zink_resource_copy_region(struct pipe_context *pctx,
                                                 region.extent.width,
                                                 region.extent.height,
                                                 MAX2(region.srcSubresource.layerCount, region.extent.depth));
+      if (dst->obj->host_visible)
+         ctx->bs->has_host_read_transfer = true;
       VKCTX(CmdCopyImage)(cmdbuf, src->obj->image, src->layout,
                      dst->obj->image, dst->layout,
                      1, &region);
