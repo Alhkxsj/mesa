@@ -1265,6 +1265,21 @@ read_seqno_pair(struct kbase_csf_queue *q, uint64_t *seqno_out,
    *error_out = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
 }
 
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   if (!queue || !queue->seqno_map || !queue->seqno)
+      return false;
+   uint64_t target =
+      atomic_load_explicit(&queue->published_target, memory_order_acquire);
+   if (target == 0)
+      return false;
+   uint64_t seqno = 0;
+   uint32_t error = 0;
+   read_seqno_pair(queue, &seqno, &error);
+   return seqno < target && error == 0;
+}
+
 static int
 flush_ring_range(struct kbase_csf_context *ctx, struct kbase_csf_queue *q)
 {

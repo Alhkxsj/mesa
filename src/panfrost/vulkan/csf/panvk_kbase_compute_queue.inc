@@ -525,9 +525,25 @@ kbase_compute_init(struct panvk_gpu_queue *queue)
 }
 
 static bool
+kbase_queue_is_gpu_busy(void *ctx)
+{
+   struct panvk_gpu_queue *queue = ctx;
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      struct kbase_csf_queue *q = queue->kbase.queues[i];
+      if (q && kbase_csf_queue_is_busy(q))
+         return true;
+   }
+   return false;
+}
+
+static bool
 kbase_compute_cleanup(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   if (phys_dev && phys_dev->kbase_dvfs)
+      panvk_kbase_dvfs_unregister_queue(phys_dev->kbase_dvfs, queue);
    kbase_event_queue_cleanup(queue);
    bool stopped = true;
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -960,8 +976,16 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
    const struct kbase_compute_entry *init_ptrs[PANVK_SUBQUEUE_COUNT];
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       init_ptrs[i] = &init_entries[i];
-   return kbase_compute_execute(queue, init_ptrs, PANVK_SUBQUEUE_COUNT,
-                                true);
+   result = kbase_compute_execute(queue, init_ptrs, PANVK_SUBQUEUE_COUNT,
+                                  true);
+   if (result == VK_SUCCESS) {
+      struct panvk_physical_device *phys_dev =
+         to_panvk_physical_device(dev->vk.physical);
+      if (phys_dev && phys_dev->kbase_dvfs)
+         panvk_kbase_dvfs_register_queue(phys_dev->kbase_dvfs, queue,
+                                         kbase_queue_is_gpu_busy);
+   }
+   return result;
 }
 
 /* First-frame readiness report.

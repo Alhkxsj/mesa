@@ -83,6 +83,7 @@ int kbase_csf_queue_stop(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_seqno_va(struct kbase_csf_queue *queue);
 const void *kbase_csf_queue_seqno_map(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_published_target(struct kbase_csf_queue *queue);
+bool kbase_csf_queue_is_busy(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_extract(struct kbase_csf_queue *queue);
 uint32_t kbase_csf_queue_active(struct kbase_csf_queue *queue);
 uint64_t kbase_csf_queue_published_insert(struct kbase_csf_queue *queue);

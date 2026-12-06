@@ -39,6 +39,31 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    (void)state;
 }
 
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   (void)state;
+   (void)queue_ctx;
+   (void)is_busy;
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   (void)state;
+   (void)queue_ctx;
+}
+
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   (void)queue;
+   return false;
+}
+
 static unsigned wait_many_calls;
 static uint32_t last_wait_many_count;
 static VkResult wait_many_result = VK_SUCCESS;
