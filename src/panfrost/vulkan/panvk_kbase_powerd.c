@@ -143,6 +143,7 @@ static struct {
 
    bool have_ddr;
    bool have_ged_hal;
+   char dcs_enable_str[16];
    char thermal_zone_dir[128];
 
    /* ARM IPA continuous thermal PID state. */
@@ -409,6 +410,18 @@ init_platform(void)
 {
    uint64_t count = 0;
    g.have_ged_hal = access(GED_HAL "/custom_boost_gpu_freq", W_OK) == 0;
+   snprintf(g.dcs_enable_str, sizeof(g.dcs_enable_str), "1\n");
+   {
+      char dcs_buf[512];
+      if (sysfs_read(GED_HAL, "dcs_mode", dcs_buf, sizeof(dcs_buf))) {
+         const char *arrow = strstr(dcs_buf, "-->");
+         if (arrow) {
+            unsigned code = 0;
+            if (sscanf(arrow + 3, "%u", &code) == 1 && code >= 1 && code <= 1024)
+               snprintf(g.dcs_enable_str, sizeof(g.dcs_enable_str), "%u\n", code);
+         }
+      }
+   }
    g.idle_opp = GED_FALLBACK_IDLE_OPP;
    if (sysfs_read_u64(GED_HAL, "total_gpu_freq_level_count", &count) &&
        count >= 2 && count <= MAX_OPPS)
@@ -625,7 +638,7 @@ restore_baseline(void)
       sysfs_write(DVFSRC_USER, "set_freq", "0\n");
    if (g.have_ged_hal) {
       write_u64(GED_HAL, "custom_boost_gpu_freq", g.idle_opp);
-      sysfs_write(GED_HAL, "dcs_mode", "1\n");
+      sysfs_write(GED_HAL, "dcs_mode", g.dcs_enable_str);
    }
    ged_set_boost(false, 0);
    g.ged_ioctl_boosted = false;
@@ -660,7 +673,7 @@ apply_state(bool active, uint32_t opp_idx, bool dcs_enable, uint64_t ddr_hz,
 
    if (g.have_ged_hal) {
       if (!g.applied_active || dcs_enable != g.cur_dcs_enable)
-         sysfs_write(GED_HAL, "dcs_mode", dcs_enable ? "1\n" : "0\n");
+         sysfs_write(GED_HAL, "dcs_mode", dcs_enable ? g.dcs_enable_str : "0\n");
       if (!g.applied_active || opp_idx != g.cur_opp)
          write_u64(GED_HAL, "custom_boost_gpu_freq", opp_idx);
    }
@@ -703,9 +716,13 @@ refresh_if_clobbered(void)
       if (sysfs_read_u64(GED_HAL, "custom_boost_gpu_freq", &v) && v > g.cur_opp)
          write_u64(GED_HAL, "custom_boost_gpu_freq", g.cur_opp);
       char buf[128];
-      if (!g.cur_dcs_enable && sysfs_read(GED_HAL, "dcs_mode", buf, sizeof(buf)) &&
-          !strstr(buf, "disabled"))
-         sysfs_write(GED_HAL, "dcs_mode", "0\n");
+      if (!g.cur_dcs_enable && sysfs_read(GED_HAL, "dcs_mode", buf, sizeof(buf))) {
+         char *nl = strchr(buf, '\n');
+         if (nl)
+            *nl = '\0';
+         if (!strstr(buf, "disable"))
+            sysfs_write(GED_HAL, "dcs_mode", "0\n");
+      }
    }
 }
 

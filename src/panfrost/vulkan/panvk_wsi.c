@@ -28,6 +28,7 @@
 #include "panvk_kbase_dvfs.h"
 #include "panvk_kbase_sync.h"
 #include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
 #include "util/simple_mtx.h"
 #include "vk_queue.h"
 #endif
@@ -284,6 +285,10 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
                                 .wait_present_before_queue = !sw_device,
                                .x11_use_raw_fd_modifier = raw_fd_dri3,
                                 .x11_no_present_idle_fence = no_present_idle_fence,
+#ifdef HAVE_PAN_KMOD_KBASE
+                                .x11_skip_dmabuf_sync =
+                                   kbase_kmod_dev_dma_heap_is_uncached(physical_device->kmod.dev),
+#endif
                             });
    if (result != VK_SUCCESS)
       return result;

@@ -617,7 +617,13 @@ kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
-   uint32_t initial_chunks = phys_dev->csf.tiler.initial_chunks;
+   uint32_t initial_chunks = MIN2(MAX2(phys_dev->csf.tiler.initial_chunks, 4u), phys_dev->csf.tiler.max_chunks);
+   const char *init_chunks_env = getenv("PANVK_KBASE_TILER_INITIAL_CHUNKS");
+   if (init_chunks_env && *init_chunks_env) {
+      long v = strtol(init_chunks_env, NULL, 0);
+      if (v >= 1 && v <= (long)phys_dev->csf.tiler.max_chunks)
+         initial_chunks = (uint32_t)v;
+   }
 
    /* A tiler-heap OOM in the middle of a render pass makes the firmware
     * retry the interrupted vertex batch, so a side-effecting vertex shader
@@ -802,7 +808,7 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
       single_group = kbase_csf_group_create(dev->kbase.ctx,
                                             PANVK_SUBQUEUE_COUNT, priority,
                                             oom_handler, dvs_buf);
-      if (!single_group && dvs_buf && errno == ENOTSUP) {
+      if (!single_group && dvs_buf && (errno == ENOTSUP || errno == EINVAL)) {
          /* Graceful fallback if an older kbase UAPI (< 1.18) lacks dvs_buf. */
          if (queue->kbase.dvs_bo) {
             panvk_priv_bo_unref(queue->kbase.dvs_bo);
@@ -826,11 +832,16 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
       dev->kbase.dvs_enabled = false;
       dev->kbase.dvs_disabled = true;
    }
+   /* CS_QUEUE_REGISTER uses a 0..15 queue priority scale (distinct from
+    * CS_QUEUE_GROUP_CREATE's 0..3 CSG priority).  Match MT6989 OEM queue
+    * priority=8 (medium-high) for normal queues instead of 1/15 starvation. */
+   const uint8_t reg_priority =
+      (priority == 0) ? 4 : (priority == 1 ? 8 : (priority == 2 ? 12 : 15));
    for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       queue->kbase.queues[i] =
          single_csg
             ? kbase_csf_queue_create_in_group(dev->kbase.ctx, single_group, i,
-                                              65536, priority)
+                                              65536, reg_priority)
             : kbase_csf_queue_create(dev->kbase.ctx, 65536, priority);
       if (!queue->kbase.queues[i]) {
          if (single_group)
