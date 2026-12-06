@@ -974,15 +974,37 @@ panfrost_emit_vertex_buffers(struct panfrost_batch *batch)
    return T.gpu;
 }
 
+static void panfrost_pack_attribute(struct panfrost_device *dev,
+                                    const struct pipe_vertex_element el,
+                                    unsigned base_instance,
+                                    struct mali_attribute_packed *out);
+
 static uint64_t
 panfrost_emit_vertex_data(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_vertex_state *vtx = ctx->vertex;
 
-   return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
-                                  vtx->num_elements * pan_size(ATTRIBUTE),
-                                  pan_alignment(ATTRIBUTE));
+   if (!ctx->base_instance || !vtx->has_instanced_attribs) {
+      return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
+                                     vtx->num_elements * pan_size(ATTRIBUTE),
+                                     pan_alignment(ATTRIBUTE));
+   }
+
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   struct pan_ptr T = pan_pool_alloc_desc_array(&batch->pool.base,
+                                                vtx->num_elements, ATTRIBUTE);
+   struct mali_attribute_packed *out = T.cpu;
+   memcpy(out, vtx->attributes, vtx->num_elements * pan_size(ATTRIBUTE));
+
+   for (unsigned i = 0; i < vtx->num_elements; ++i) {
+      if (vtx->pipe[i].instance_divisor > 0 && vtx->pipe[i].src_stride > 0) {
+         panfrost_pack_attribute(dev, vtx->pipe[i], ctx->base_instance,
+                                 &out[i]);
+      }
+   }
+
+   return T.gpu;
 }
 
 static void panfrost_update_sampler_view(struct panfrost_sampler_view *view,
@@ -3439,8 +3461,21 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    ctx->vertex_count =
       draw->count + (info->index_size ? abs(draw->index_bias) : 0);
    ctx->instance_count = info->instance_count;
-   ctx->base_vertex = info->index_size ? draw->index_bias : 0;
-   ctx->base_instance = info->start_instance;
+   unsigned new_base_vertex = info->index_size ? draw->index_bias : 0;
+   unsigned new_base_instance = info->start_instance;
+   if (ctx->base_vertex != new_base_vertex ||
+       ctx->base_instance != new_base_instance) {
+      ctx->dirty |= PAN_DIRTY_PARAMS;
+#if PAN_ARCH >= 9
+      if (ctx->base_instance != new_base_instance &&
+          ctx->vertex && ctx->vertex->has_instanced_attribs)
+         ctx->dirty |= PAN_DIRTY_VERTEX;
+#endif
+   }
+   if (ctx->drawid != drawid_offset)
+      ctx->dirty |= PAN_DIRTY_DRAWID;
+   ctx->base_vertex = new_base_vertex;
+   ctx->base_instance = new_base_instance;
    ctx->drawid = drawid_offset;
 
    struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
@@ -3566,17 +3601,112 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
 }
 
 static void
+panfrost_draw_indirect_cpu(struct pipe_context *pipe,
+                           const struct pipe_draw_info *info_in,
+                           unsigned drawid_offset,
+                           const struct pipe_draw_indirect_info *indirect)
+{
+   struct pipe_draw_info info = *info_in;
+   info.increment_draw_id = false;
+   unsigned num_params = info_in->index_size ? 5 : 4;
+   unsigned cmd_bytes = num_params * sizeof(uint32_t);
+   unsigned stride = indirect->stride ? indirect->stride : cmd_bytes;
+   uint32_t draw_count = indirect->draw_count;
+
+   if (!draw_count || !indirect->buffer)
+      return;
+
+   if (indirect->indirect_draw_count) {
+      if ((uint64_t)indirect->indirect_draw_count_offset + sizeof(uint32_t) >
+          indirect->indirect_draw_count->width0)
+         return;
+      struct pipe_transfer *dc_xfer = NULL;
+      uint32_t *dc_param = pipe_buffer_map_range(
+         pipe, indirect->indirect_draw_count,
+         indirect->indirect_draw_count_offset, sizeof(uint32_t),
+         PIPE_MAP_READ, &dc_xfer);
+      if (!dc_xfer)
+         return;
+      if (dc_param[0] < draw_count)
+         draw_count = dc_param[0];
+      pipe_buffer_unmap(pipe, dc_xfer);
+      if (!draw_count)
+         return;
+   }
+
+   uint64_t buf_size = indirect->buffer->width0;
+   if ((uint64_t)indirect->offset + cmd_bytes > buf_size)
+      return;
+
+   uint64_t max_cmds =
+      1 + (buf_size - (uint64_t)indirect->offset - cmd_bytes) / stride;
+   if (draw_count > max_cmds)
+      draw_count = (uint32_t)max_cmds;
+
+   uint64_t map_bytes = (uint64_t)(draw_count - 1) * stride + cmd_bytes;
+   struct pipe_transfer *xfer = NULL;
+   const uint8_t *base = pipe_buffer_map_range(
+      pipe, indirect->buffer, indirect->offset, map_bytes,
+      PIPE_MAP_READ, &xfer);
+   if (!xfer)
+      return;
+
+   uint32_t stack_cmds[32][5];
+   uint32_t (*cmds)[5] = draw_count <= ARRAY_SIZE(stack_cmds)
+                            ? stack_cmds
+                            : malloc((size_t)draw_count * sizeof(*cmds));
+   if (!cmds) {
+      pipe_buffer_unmap(pipe, xfer);
+      return;
+   }
+   for (uint32_t i = 0; i < draw_count; i++) {
+      memset(cmds[i], 0, sizeof(cmds[i]));
+      memcpy(cmds[i], base + (uint64_t)i * stride, cmd_bytes);
+   }
+   pipe_buffer_unmap(pipe, xfer);
+
+   for (uint32_t i = 0; i < draw_count; i++) {
+      if (!cmds[i][0] || !cmds[i][1])
+         continue;
+      struct pipe_draw_start_count_bias draw = {
+         .count = cmds[i][0],
+         .start = cmds[i][2],
+         .index_bias = info_in->index_size ? (int32_t)cmds[i][3] : 0,
+      };
+      info.instance_count = cmds[i][1];
+      info.start_instance = info_in->index_size ? cmds[i][4] : cmds[i][3];
+      unsigned drawid = drawid_offset + i;
+      pipe->draw_vbo(pipe, &info, drawid, NULL, &draw, 1);
+   }
+   if (cmds != stack_cmds)
+      free(cmds);
+}
+
+static void
 panfrost_draw_indirect(struct pipe_context *pipe,
                        const struct pipe_draw_info *info,
                        unsigned drawid_offset,
                        const struct pipe_draw_indirect_info *indirect)
 {
    struct panfrost_context *ctx = pan_context(pipe);
+   bool cpu_indirect = !PAN_GPU_SUPPORTS_DRAW_INDIRECT ||
+                       panfrost_occlusion_query_active(ctx) ||
+                       ctx->streamout.num_targets;
+#if PAN_ARCH >= 9
+   struct panfrost_uncompiled_shader *vs = ctx->uncompiled[MESA_SHADER_VERTEX];
+   if (ctx->vertex && ctx->vertex->has_instanced_attribs)
+      cpu_indirect = true;
+   if (vs && (BITSET_TEST(vs->nir->info.system_values_read,
+                          SYSTEM_VALUE_BASE_VERTEX) ||
+              BITSET_TEST(vs->nir->info.system_values_read,
+                          SYSTEM_VALUE_FIRST_VERTEX) ||
+              BITSET_TEST(vs->nir->info.system_values_read,
+                          SYSTEM_VALUE_BASE_INSTANCE)))
+      cpu_indirect = true;
+#endif
 
-   if (!PAN_GPU_SUPPORTS_DRAW_INDIRECT ||
-       panfrost_occlusion_query_active(ctx) ||
-       ctx->streamout.num_targets) {
-      util_draw_indirect(pipe, info, drawid_offset, indirect);
+   if (cpu_indirect) {
+      panfrost_draw_indirect_cpu(pipe, info, drawid_offset, indirect);
       perf_debug(ctx, "Emulating indirect draw on the CPU");
       return;
    }
@@ -4179,6 +4309,7 @@ panfrost_create_rasterizer_state(struct pipe_context *pctx,
 static void
 panfrost_pack_attribute(struct panfrost_device *dev,
                         const struct pipe_vertex_element el,
+                        unsigned base_instance,
                         struct mali_attribute_packed *out)
 {
    pan_pack(out, ATTRIBUTE, cfg) {
@@ -4187,7 +4318,8 @@ panfrost_pack_attribute(struct panfrost_device *dev,
                          ? MALI_ATTRIBUTE_FREQUENCY_INSTANCE
                          : MALI_ATTRIBUTE_FREQUENCY_VERTEX;
       cfg.format = GENX(pan_format_from_pipe_format)(el.src_format)->hw;
-      cfg.offset = el.src_offset;
+      cfg.offset = el.src_offset +
+                   (el.instance_divisor > 0 ? base_instance * el.src_stride : 0);
       cfg.buffer_index = el.vertex_buffer_index;
       cfg.stride = el.src_stride;
 
@@ -4229,8 +4361,11 @@ panfrost_create_vertex_elements_state(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_elements; ++i)
       so->strides[elements[i].vertex_buffer_index] = elements[i].src_stride;
 #if PAN_ARCH >= 9
-   for (unsigned i = 0; i < num_elements; ++i)
-      panfrost_pack_attribute(dev, elements[i], &so->attributes[i]);
+   for (unsigned i = 0; i < num_elements; ++i) {
+      panfrost_pack_attribute(dev, elements[i], 0, &so->attributes[i]);
+      if (elements[i].instance_divisor > 0 && elements[i].src_stride > 0)
+         so->has_instanced_attribs = true;
+   }
 #else
    /* Assign attribute buffers corresponding to the vertex buffers, keyed
     * for a particular divisor since that's how instancing works on Mali */

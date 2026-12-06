@@ -2142,6 +2142,7 @@ GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
    cs_move64_to(
       b, address,
       pan_resource(indirect->buffer)->plane.base + indirect->offset);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
 
    cs_while(b, MALI_CS_CONDITION_NEQUAL, counter) {
       if (info->index_size) {

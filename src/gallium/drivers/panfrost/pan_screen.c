@@ -899,7 +899,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->multi_draw_indirect_params = dev->arch >= 10;
 
    caps->start_instance =
-   caps->draw_parameters = pan_is_bifrost(dev);
+   caps->draw_parameters = dev->arch >= 6;
 
    /* Mali supports GLES and QUADS. Midgard and v6 Bifrost
     * support more */

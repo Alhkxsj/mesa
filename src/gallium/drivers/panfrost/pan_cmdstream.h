@@ -68,6 +68,7 @@ struct panfrost_vertex_state {
 #if PAN_ARCH >= 9
    /* Packed attribute descriptors */
    struct mali_attribute_packed attributes[PIPE_MAX_ATTRIBS];
+   bool has_instanced_attribs;
 #else
    /* buffers corresponds to attribute buffer, element_buffers corresponds
     * to an index in buffers for each vertex element */
