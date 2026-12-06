@@ -722,6 +722,11 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
                 dev->csf.sb.all_iters_mask) {
             cmdbuf->state.gfx.frag_written =
                (struct panvk_frag_written){.valid = true};
+         } else if (i == PANVK_SUBQUEUE_COMPUTE &&
+                    (deps.src[i].wait_sb_mask & dev->csf.sb.all_iters_mask) ==
+                       dev->csf.sb.all_iters_mask) {
+            if (cmdbuf->state.compute.wls_cache.epoch < UINT32_MAX - 1)
+               cmdbuf->state.compute.wls_cache.epoch++;
          }
       }
 

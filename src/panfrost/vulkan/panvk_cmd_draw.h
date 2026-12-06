@@ -283,6 +283,11 @@ struct panvk_cmd_graphics_state {
       uint64_t dev_addr;
       uint64_t size;
       uint8_t index_size;
+#if PAN_ARCH >= 10
+      uint64_t emitted_addr;
+      uint32_t emitted_size;
+      bool emitted_valid;
+#endif
    } ib;
 
    struct {

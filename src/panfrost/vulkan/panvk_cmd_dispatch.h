@@ -19,6 +19,19 @@ enum panvk_cmd_compute_dirty_state {
    PANVK_CMD_COMPUTE_DIRTY_STATE_COUNT,
 };
 
+#if PAN_ARCH >= 10
+#define PANVK_WLS_CACHE_MAX 16
+
+struct panvk_wls_cache_entry {
+   uint64_t gpu;
+   uint64_t tsd_gpu;
+   uint32_t size;
+   uint32_t wls_size;
+   uint32_t wls_instances;
+   uint32_t last_used_epoch;
+};
+#endif
+
 struct panvk_cmd_compute_state {
    struct panvk_descriptor_state desc_state;
    const struct panvk_shader *shader;
@@ -32,6 +45,11 @@ struct panvk_cmd_compute_state {
 #if PAN_ARCH >= 10
    uint32_t csf_dirty_sets;
    bool csf_dirty_sets_valid;
+   struct {
+      uint32_t epoch;
+      uint8_t count;
+      struct panvk_wls_cache_entry entries[PANVK_WLS_CACHE_MAX];
+   } wls_cache;
 #endif
 };
 
