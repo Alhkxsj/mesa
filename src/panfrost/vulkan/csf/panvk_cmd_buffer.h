@@ -278,6 +278,8 @@ struct panvk_cs_crc_deps {
 
 struct panvk_cs_deps {
    bool needs_fb_barrier;
+   bool dirty_vs_push_ubo;
+   bool dirty_fs_push_ubo;
 
    struct {
       uint32_t wait_sb_mask;

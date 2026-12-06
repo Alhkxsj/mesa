@@ -332,25 +332,17 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
 static void
 add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                         uint32_t src_subqueues, uint32_t dst_subqueues,
                          VkPipelineStageFlags2 src_stages,
                          VkPipelineStageFlags2 dst_stages)
 {
-   /* convert stages to subqueues */
-   uint32_t src_subqueues = 0;
-   uint32_t dst_subqueues = 0;
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      const VkPipelineStageFlags2 subqueue_stages = panvk_get_subqueue_stages(i);
-      if (src_stages & subqueue_stages)
-         src_subqueues |= BITFIELD_BIT(i);
-      if (dst_stages & subqueue_stages)
-         dst_subqueues |= BITFIELD_BIT(i);
-   }
-
    const bool dst_host = dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
 
    /* nothing to wait */
    if (!src_subqueues || (!dst_subqueues && !dst_host))
       return;
+
+   uint32_t waited_srcs = dst_host ? src_subqueues : 0;
 
    u_foreach_bit(i, dst_subqueues) {
       /* each dst subqueue should wait for all src subqueues */
@@ -377,23 +369,33 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
       }
 
       wait_masks[i] |= wait_mask;
+      waited_srcs |= wait_mask;
    }
 
-   /* The host does not wait for src subqueues.  All src subqueues should
-    * self-wait instead.
-    *
-    * Also, our callers currently expect src subqueues to self-wait when there
-    * are dst subqueues.  Until that changes, make all src subqueues self-wait.
+   /* Even though FRAGMENT skips an explicit sync_wait on VERTEX_TILER (due to
+    * implicit tiler->fragment ordering per render pass), VERTEX_TILER must
+    * still self-wait when it is a real producer so a prior pass's vertex/tiler
+    * jobs finish before the next pass's tiler job begins.
     */
-   if (dst_host || dst_subqueues) {
-      u_foreach_bit(i, src_subqueues)
-         wait_masks[i] |= BITFIELD_BIT(i);
-   }
+   if ((dst_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
+       (src_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) &&
+       (src_stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_VERTEX_TILER)) !=
+          VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+      waited_srcs |= BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+
+   /* The host does not wait for src subqueues; waited src subqueues self-wait
+    * before signaling sync objects or completing for host visibility.
+    */
+   u_foreach_bit(i, waited_srcs)
+      wait_masks[i] |= BITFIELD_BIT(i);
 }
 
 static void
-add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
-                      VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
+collect_subqueue_cache_flushes(struct panvk_cs_deps *deps,
+                               const uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                               uint32_t src_subqueues, uint32_t dst_subqueues,
+                               struct panvk_sync_scope src,
+                               struct panvk_sync_scope dst)
 {
    /* Note on the cache organization:
     *
@@ -415,9 +417,13 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
     * - A visibility operation from the device domain to device accesses that
     *   are coherent with L2/LS is nop.
     * - A visibility operation from the device domain to device accesses that
-    *   are incoherent with L2/LS invalidates the other RO L1 caches.
-    * - A host-to-device domain operation invalidates all caches.
-    * - A device-to-host domain operation flushes L2/LS.
+    *   are incoherent with L2/LS invalidates the other RO L1 caches on the
+    *   participating subqueues only (avoiding redundant flushes and waking
+    *   idle subqueues such as COMPUTE on pure graphics barriers).
+    * - A host-to-device domain operation invalidates all caches on consuming
+    *   dst subqueues.
+    * - A device-to-host domain operation flushes L2/LS on producing src
+    *   subqueues.
     */
    const VkAccessFlags2 ro_l1_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
@@ -425,36 +431,61 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
 
-   /* visibility op */
-   if (dst_access & ro_l1_access)
-      cache_flush->others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
-
-   /* host-to-device domain op */
-   if (src_access & VK_ACCESS_2_HOST_WRITE_BIT) {
-      cache_flush->l2 |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
-      cache_flush->lsc |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
-      cache_flush->others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+   /* host-to-device domain op: only consuming GPU subqueues need invalidation */
+   if ((src.access & VK_ACCESS_2_HOST_WRITE_BIT) && dst_subqueues) {
+      u_foreach_bit(i, dst_subqueues) {
+         deps->src[i].cache_flush.l2 |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
+         deps->src[i].cache_flush.lsc |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
+         deps->src[i].cache_flush.others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+      }
    }
 
-   /* device-to-host domain op */
-   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) {
-      cache_flush->l2 |= MALI_CS_FLUSH_MODE_CLEAN;
-      cache_flush->lsc |= MALI_CS_FLUSH_MODE_CLEAN;
+   /* device-to-host domain op: only producing GPU subqueues need L2/LSC clean */
+   if ((dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
+       src_subqueues) {
+      u_foreach_bit(i, src_subqueues) {
+         deps->src[i].cache_flush.l2 |= MALI_CS_FLUSH_MODE_CLEAN;
+         deps->src[i].cache_flush.lsc |= MALI_CS_FLUSH_MODE_CLEAN;
+      }
    }
-}
 
-static void
-collect_cache_flush_info(enum panvk_subqueue_id subqueue,
-                         struct panvk_cache_flush_info *cache_flush,
-                         VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
-{
-   /* limit access to the subqueue and host */
-   const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
-   src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
-   dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
+   /* visibility op for non-coherent RO L1 caches: filter per consumer subqueue
+    * against its actual dst stages rather than blindly across all subqueues.
+    */
+   if (dst.access & ro_l1_access) {
+      uint32_t ro_dst_subqueues = 0;
+      u_foreach_bit(i, dst_subqueues) {
+         const VkPipelineStageFlags2 sq_dst_stages =
+            dst.stages & panvk_get_subqueue_stages(i);
+         const VkAccessFlags2 sq_dst_access =
+            vk_filter_dst_access_flags2(sq_dst_stages, dst.access);
+         if (sq_dst_access & ro_l1_access)
+            ro_dst_subqueues |= BITFIELD_BIT(i);
+      }
 
-   add_memory_dependency(cache_flush, src_access, dst_access);
+      if (ro_dst_subqueues) {
+         if (!src_subqueues) {
+            u_foreach_bit(i, ro_dst_subqueues)
+               deps->src[i].cache_flush.others |=
+                  MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+         } else {
+            u_foreach_bit(s, src_subqueues)
+               deps->src[s].cache_flush.others |=
+                  MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+
+            /* If a consuming subqueue skips an explicit wait on any source
+             * subqueue (e.g. BY_REGION intra-RP barrier or FRAGMENT omitting
+             * explicit sync_wait on VERTEX_TILER), also invalidate on dst so
+             * the visibility op is guaranteed to execute before dst reads.
+             */
+            u_foreach_bit(d, ro_dst_subqueues) {
+               if ((wait_masks[d] & src_subqueues) != src_subqueues)
+                  deps->src[d].cache_flush.others |=
+                     MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+            }
+         }
+      }
+   }
 }
 
 static void
@@ -464,7 +495,19 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_masks[PANVK_SUBQUEUE_COUNT] = {0};
-   add_execution_dependency(wait_masks, src.stages, dst.stages);
+   uint32_t src_subqueues = 0;
+   uint32_t dst_subqueues = 0;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      const VkPipelineStageFlags2 sq_stages = panvk_get_subqueue_stages(i);
+      if (src.stages & sq_stages)
+         src_subqueues |= BITFIELD_BIT(i);
+      if (dst.stages & sq_stages)
+         dst_subqueues |= BITFIELD_BIT(i);
+   }
+
+   add_execution_dependency(wait_masks, src_subqueues, dst_subqueues,
+                            src.stages, dst.stages);
 
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf)) {
       if (info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) {
@@ -504,10 +547,20 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
-                               dst.access);
-
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
+   }
+
+   collect_subqueue_cache_flushes(deps, wait_masks, src_subqueues,
+                                  dst_subqueues, src, dst);
+
+   if (dst.access & VK_ACCESS_2_UNIFORM_READ_BIT) {
+      if (dst.stages & (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT))
+         deps->dirty_vs_push_ubo = true;
+      if (dst.stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+         deps->dirty_fs_push_ubo = true;
    }
 }
 
@@ -738,29 +791,35 @@ void
 panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_cs_deps deps)
 {
-   /* Any barrier can make prior GPU/CPU writes to UBO backing memory visible
-    * to subsequent draws, so refresh CSF FAU-pushed UBOs before the next draw
-    * only when the bound shader actually uses FAU push-UBOs (or on secondaries
-    * whose bound shaders may be inherited). */
+   /* Only refresh CSF FAU-pushed UBOs when the barrier makes UBO backing
+    * memory visible to the corresponding shader stage (UNIFORM_READ_BIT,
+    * which vk_filter_dst_access_flags2 also expands from MEMORY_READ_BIT).
+    */
    if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
-   } else {
-      const struct panvk_shader_variant *vs = NULL;
-      if (cmdbuf->state.gfx.gs.shader)
-         vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
-      else if (cmdbuf->state.gfx.tes.shader)
-         vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
-      else if (cmdbuf->state.gfx.vs.shader)
-         vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-      if (vs && vs->fau.push_ubo_count > 0)
+      if (deps.dirty_vs_push_ubo)
          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      if (deps.dirty_fs_push_ubo)
+         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   } else {
+      if (deps.dirty_vs_push_ubo) {
+         const struct panvk_shader_variant *vs = NULL;
+         if (cmdbuf->state.gfx.gs.shader)
+            vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
+         else if (cmdbuf->state.gfx.tes.shader)
+            vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
+         else if (cmdbuf->state.gfx.vs.shader)
+            vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+         if (vs && vs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      }
 
-      const struct panvk_shader *fs_sh = cmdbuf->state.gfx.fs.shader;
-      if (fs_sh) {
-         const struct panvk_shader_variant *fs = panvk_shader_hw_variant(fs_sh);
-         if (fs && fs->fau.push_ubo_count > 0)
-            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      if (deps.dirty_fs_push_ubo) {
+         const struct panvk_shader *fs_sh = cmdbuf->state.gfx.fs.shader;
+         if (fs_sh) {
+            const struct panvk_shader_variant *fs = panvk_shader_hw_variant(fs_sh);
+            if (fs && fs->fau.push_ubo_count > 0)
+               gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+         }
       }
    }
 

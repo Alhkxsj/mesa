@@ -1574,25 +1574,28 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          signal_wait_count++;
       }
    }
-   /* Fuse timeline signal emission onto the last batch's COMPUTE entry when
-    * possible, avoiding a separate noop ring entry, doorbell, and cache flush. */
+   /* Fuse timeline signal emission onto the last batch's COMPUTE slot when
+    * possible, avoiding a second kbase_compute_execute() doorbell kick.
+    * Handles both active-compute batches (appending onto the compute streams)
+    * and pure-graphics batches where COMPUTE had zero work (populating the
+    * empty last-batch COMPUTE slot with a pre-flush-skipped noop signal entry
+    * submitted in the same multi-subqueue wave). */
    bool fused_timeline_signal = false;
-   if (timeline_signal_count && !signal_wait_count && batch_count > 0 &&
-       last_compute_stream_count > 0) {
+   if (timeline_signal_count && batch_count > 0) {
       struct kbase_compute_entry *last_compute =
          &entries[(batch_count - 1) * PANVK_SUBQUEUE_COUNT + PANVK_SUBQUEUE_COMPUTE];
-      if (last_compute->size) {
-         struct panvk_kbase_timeline_wait completion_waits[PANVK_SUBQUEUE_COUNT];
-         uint32_t completion_wait_count = 0;
-         for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
-            if (j == PANVK_SUBQUEUE_COMPUTE || !planned[j])
-               continue;
-            completion_waits[completion_wait_count++] =
-               (struct panvk_kbase_timeline_wait){
-                  .address = kbase_csf_queue_seqno_va(queue->kbase.queues[j]),
-                  .value = planned[j],
-               };
-         }
+      struct panvk_kbase_timeline_wait completion_waits[PANVK_SUBQUEUE_COUNT];
+      uint32_t completion_wait_count = 0;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         if (j == PANVK_SUBQUEUE_COMPUTE || !planned[j])
+            continue;
+         completion_waits[completion_wait_count++] =
+            (struct panvk_kbase_timeline_wait){
+               .address = kbase_csf_queue_seqno_va(queue->kbase.queues[j]),
+               .value = planned[j],
+            };
+      }
+      if (!signal_wait_count && last_compute_stream_count > 0 && last_compute->size) {
          struct kbase_compute_entry fused = *last_compute;
          if (kbase_compute_encode_streams(queue, PANVK_SUBQUEUE_COMPUTE,
                                           last_compute_streams,
@@ -1606,6 +1609,23 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                                           completion_wait_count,
                                           timeline_signals,
                                           timeline_signal_count, &fused)) {
+            *last_compute = fused;
+            fused_timeline_signal = true;
+         }
+      } else if (last_compute_stream_count == 0 && !last_compute->size &&
+                 planned[PANVK_SUBQUEUE_COMPUTE] < UINT64_MAX) {
+         struct kbase_compute_entry fused = {0};
+         uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
+                                PANVK_SUBQUEUE_COUNT * 4096;
+         fused.target = planned[PANVK_SUBQUEUE_COMPUTE] + 1;
+         if (kbase_compute_encode_ex(queue, PANVK_SUBQUEUE_COMPUTE,
+                                     noop_stream, sizeof(uint64_t), heap,
+                                     panvk_get_flush_id(dev), true,
+                                     signal_waits, signal_wait_count,
+                                     completion_waits, completion_wait_count,
+                                     timeline_signals, timeline_signal_count,
+                                     &fused)) {
+            planned[PANVK_SUBQUEUE_COMPUTE] = fused.target;
             *last_compute = fused;
             fused_timeline_signal = true;
          }
