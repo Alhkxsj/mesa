@@ -330,6 +330,7 @@ panvk_pool_reset(struct panvk_pool *pool)
 
    pool->bo_count = 0;
    pool->transient_bo = NULL;
+   pool->transient_offset = 0;
 }
 
 void
@@ -357,11 +358,19 @@ panvk_pool_flush_maps(struct panvk_pool *pool)
    if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
       return;
 
-   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
-      panvk_priv_bo_flush(bo, 0, bo->bo->size);
+   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node) {
+      size_t flush_sz =
+         (bo == pool->transient_bo) ? pool->transient_offset : bo->bo->size;
+      if (flush_sz)
+         panvk_priv_bo_flush(bo, 0, flush_sz);
+   }
 
-   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
-      panvk_priv_bo_flush(bo, 0, bo->bo->size);
+   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node) {
+      size_t flush_sz =
+         (bo == pool->transient_bo) ? pool->transient_offset : bo->bo->size;
+      if (flush_sz)
+         panvk_priv_bo_flush(bo, 0, flush_sz);
+   }
 }
 
 void

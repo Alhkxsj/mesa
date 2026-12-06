@@ -1222,6 +1222,74 @@ test_g925_model(void)
 }
 
 static void
+test_bo_cache(void)
+{
+   /* 1. Basic HIT, LIFO order, flags/size isolation, and vm_destroy purge */
+   reset_fake();
+   unsetenv("PANVK_KBASE_BO_CACHE");
+   setenv("PANVK_KBASE_BO_CACHE_MB", "1", 1);
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev != NULL);
+   struct pan_kmod_vm *vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm != NULL);
+
+   struct pan_kmod_bo *a = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(a != NULL && mem_alloc_calls == 1);
+   uint64_t va_a = kbase_kmod_bo_gpu_va(a);
+   uint32_t handle_a = pan_kmod_bo_handle(a);
+
+   /* Put into cache: must NOT munmap yet */
+   pan_kmod_bo_put(a);
+   check(munmap_calls == 0);
+
+   /* Same (vm, size, flags) hits cache with same VA and fresh handle */
+   struct pan_kmod_bo *a2 = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(a2 != NULL && mem_alloc_calls == 1 && munmap_calls == 0);
+   check(kbase_kmod_bo_gpu_va(a2) == va_a);
+   check(pan_kmod_bo_handle(a2) != handle_a);
+
+   /* Different flags misses cache */
+   pan_kmod_bo_put(a2);
+   struct pan_kmod_bo *wb =
+      pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, PAN_KMOD_BO_FLAG_WB_MMAP);
+   check(wb != NULL && mem_alloc_calls == 2);
+   pan_kmod_bo_put(wb);
+
+   /* Different size misses cache */
+   struct pan_kmod_bo *big1 = pan_kmod_bo_alloc(dev, vm, 512 * 1024, 0);
+   struct pan_kmod_bo *big2 = pan_kmod_bo_alloc(dev, vm, 1024 * 1024, 0);
+   check(big1 && big2 && mem_alloc_calls == 4);
+
+   /* Exceeding 1 MiB budget evicts oldest LRU entries */
+   pan_kmod_bo_put(big1);
+   pan_kmod_bo_put(big2);
+   check(munmap_calls >= 2);
+
+   /* vm_destroy purges all remaining cached BOs belonging to vm */
+   pan_kmod_vm_destroy(vm);
+   check(munmap_calls == 4);
+   kbase_kmod_ops.dev_destroy(dev);
+   check(munmap_calls == 5 && unexpected_calls == 0);
+
+   /* 2. PANVK_KBASE_BO_CACHE=0 disables caching completely */
+   reset_fake();
+   setenv("PANVK_KBASE_BO_CACHE", "0", 1);
+   unsetenv("PANVK_KBASE_BO_CACHE_MB");
+   dev = create_device(0);
+   check(dev != NULL);
+   vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm != NULL);
+   struct pan_kmod_bo *nc = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(nc != NULL && mem_alloc_calls == 1);
+   pan_kmod_bo_put(nc);
+   check(munmap_calls == 1);
+   pan_kmod_vm_destroy(vm);
+   kbase_kmod_ops.dev_destroy(dev);
+   check(munmap_calls == 2 && unexpected_calls == 0);
+   unsetenv("PANVK_KBASE_BO_CACHE");
+}
+
+static void
 test_selection(const char *mode)
 {
    reset_fake();
@@ -1258,6 +1326,7 @@ main(int argc, char **argv)
       test_import();
       test_perf_unsupported();
       test_g925_model();
+      test_bo_cache();
    }
    check(unexpected_calls == 0);
    for (unsigned i = 0; i < mapping_count; i++)
