@@ -10,7 +10,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 
-#define PANVK_RT_STACK_SIZE 32u
+#define PANVK_RT_STACK_SIZE 16u
 
 struct panvk_ray_flags {
    nir_def *force_opaque;

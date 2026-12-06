@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: MIT
 
 panvk_bvh_shaders = [
-  ['panvk_bvh_encode.comp', 'panvk_bvh_encode'],
+  ['panvk_bvh_encode_init.comp', 'panvk_bvh_encode_init'],
+  ['panvk_bvh_encode_level.comp', 'panvk_bvh_encode_level'],
+  ['panvk_bvh_encode_finalize.comp', 'panvk_bvh_encode_finalize'],
+  ['panvk_bvh_update.comp', 'panvk_bvh_update'],
   ['panvk_bvh_copy.comp', 'panvk_bvh_copy'],
 ]
 
