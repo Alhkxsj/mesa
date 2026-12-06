@@ -882,6 +882,48 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32, remat_only: bool) {
 
         debug_assert!(live.bytes().reg <= limit);
 
+        // Edge lowering below may materialize a temporary staging register
+        // right before the postlude for non-SSA or rematerializable-const
+        // PhiSrcs feeding a spilled PhiDst. Reserve headroom in live_out so
+        // those staging copies never push max_live.reg past limit.
+        if !remat_only {
+            let mut edge_temp_bytes = 0u32;
+            for op in block.iter_phi_srcs_mut() {
+                match &op.src.src_ref {
+                    SrcRef::SSA(src_vec) => {
+                        for ssa in src_vec.iter() {
+                            if spill.is_const(ssa) {
+                                edge_temp_bytes = edge_temp_bytes
+                                    .max(u32::from(ssa.bytes()));
+                            }
+                        }
+                    }
+                    _ => {
+                        edge_temp_bytes = edge_temp_bytes
+                            .max(u32::from(op.phi.bits().div_ceil(8)));
+                    }
+                }
+            }
+            if edge_temp_bytes > 0 && live.bytes().reg + edge_temp_bytes > limit {
+                let mut candidates: Vec<(bool, Dist, SSAValue)> = live
+                    .iter()
+                    .map(|&ssa| {
+                        (spill.is_const(&ssa), next_use_map[ssa], ssa)
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                });
+                for (_, _, ssa) in candidates {
+                    if live.bytes().reg + edge_temp_bytes <= limit {
+                        break;
+                    }
+                    live.remove(&ssa);
+                    spill.add_spill(&mut s.ssa_alloc, ssa);
+                }
+            }
+        }
+
         live_out.push(live);
     }
 

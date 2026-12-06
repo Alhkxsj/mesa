@@ -2,6 +2,15 @@ name: Build PanVK kbase + KRAID (Debian 13 arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      deb_date:
+        description: "Optional YYYYMMDD date tag for .deb version (defaults to UTC date)"
+        required: false
+        default: ""
+      deb_revision:
+        description: "Optional revision suffix for .deb version (defaults to run number)"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -79,7 +88,12 @@ jobs:
              out/panvk-kbase-powerd
           readelf -d out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so | grep NEEDED
           readelf -d out/panvk-kbase-powerd | grep NEEDED
-          (cd out && sha256sum libvulkan_panfrost-kraid-${{ matrix.profile }}.so panvk-kbase-powerd) | tee out/SHA256SUMS
+          if [ "${{ matrix.profile }}" = "o3" ]; then
+            PANVK_DEB_DATE="${{ inputs.deb_date }}" \
+            PANVK_DEB_REVISION="${{ inputs.deb_revision || github.run_number }}" \
+              ./build.sh --build-dir build-o3 --deb-only out
+          fi
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
           ls -lh out/
 
       - name: Upload artifact

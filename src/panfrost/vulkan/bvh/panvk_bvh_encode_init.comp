@@ -1,0 +1,119 @@
+/*
+ * Copyright © 2026 Alhkxsj / PanVK contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Pass 0 of lock-free CSF-driven BVH4 encoder:
+ * initializes output BVH header and seeds frontier queue 0 with the IR root.
+ */
+
+#version 460
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+#include "panvk_bvh_defines.h"
+#define VK_USED_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
+#include "vk_bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS {
+   panvk_bvh_encode_args args;
+};
+
+uint32_t
+src_ir_leaf_node_size(uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(vk_ir_triangle_node);
+   if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(vk_ir_aabb_node);
+   return SIZEOF(vk_ir_instance_node);
+}
+
+uint32_t
+dst_leaf_node_size(uint32_t geometry_type)
+{
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(panvk_bvh_triangle_node);
+   if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(panvk_bvh_aabb_node);
+   return SIZEOF(panvk_bvh_instance_node);
+}
+
+void
+main(void)
+{
+   REF(vk_ir_header) ir_hdr = REF(vk_ir_header)(args.ir_header);
+   REF(panvk_bvh_header) out_hdr = REF(panvk_bvh_header)(args.output_bvh);
+   REF(panvk_bvh4_encode_ctrl) ctrl = REF(panvk_bvh4_encode_ctrl)(args.encode_scratch);
+
+   uint32_t active_leaf_count = DEREF(ir_hdr).active_leaf_count;
+   uint32_t ir_internal_count = DEREF(ir_hdr).ir_internal_node_count;
+
+   DEREF(ctrl).wg0[0] = 0u;
+   DEREF(ctrl).wg0[1] = 1u;
+   DEREF(ctrl).wg0[2] = 1u;
+   DEREF(ctrl).item_count0 = 0u;
+   DEREF(ctrl).wg1[0] = 0u;
+   DEREF(ctrl).wg1[1] = 1u;
+   DEREF(ctrl).wg1[2] = 1u;
+   DEREF(ctrl).item_count1 = 0u;
+   DEREF(ctrl).alloc_box_count = 0u;
+   DEREF(ctrl).alloc_leaf_count = 0u;
+
+   if (active_leaf_count == 0u || ir_internal_count == 0u) {
+      DEREF(out_hdr).aabb.min = vec3(0.0 / 0.0);
+      DEREF(out_hdr).aabb.max = vec3(0.0 / 0.0);
+      DEREF(out_hdr).root_node = PANVK_BVH_INVALID_NODE;
+      DEREF(out_hdr).leaf_nodes_offset = SIZEOF(panvk_bvh_header);
+      uint64_t comp_size = uint64_t(SIZEOF(panvk_bvh_header));
+      DEREF(out_hdr).compacted_size = comp_size;
+      DEREF(out_hdr).serialization_size =
+         uint64_t(SIZEOF(vk_accel_struct_serialization_header)) + comp_size;
+      DEREF(out_hdr).instance_count = 0u;
+      DEREF(out_hdr).root_flags = 0u;
+      DEREF(out_hdr).non_root_boxes_offset = SIZEOF(panvk_bvh_header);
+      DEREF(out_hdr).box_node_count = 0u;
+      return;
+   }
+
+   uint32_t ir_leaf_size = src_ir_leaf_node_size(args.geometry_type);
+   uint32_t out_leaf_size = dst_leaf_node_size(args.geometry_type);
+   uint32_t root_ir_off =
+      args.leaf_node_count * ir_leaf_size +
+      (ir_internal_count - 1u) * SIZEOF(vk_ir_box_node);
+
+   vk_ir_box_node root_ir =
+      DEREF(REF(vk_ir_box_node)(args.intermediate_bvh + uint64_t(root_ir_off)));
+
+   uint32_t leaf_nodes_offset =
+      SIZEOF(panvk_bvh_header) + SIZEOF(panvk_bvh_box_node);
+   uint32_t reserved_leaves =
+      VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE ? args.leaf_node_count : active_leaf_count;
+   uint32_t non_root_boxes_offset =
+      leaf_nodes_offset + reserved_leaves * out_leaf_size;
+   uint32_t inst_cnt =
+      (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) ? reserved_leaves : 0u;
+
+   DEREF(out_hdr).aabb = root_ir.base.aabb;
+   DEREF(out_hdr).root_node = SIZEOF(panvk_bvh_header) | PANVK_BVH_NODE_INTERNAL;
+   DEREF(out_hdr).leaf_nodes_offset = leaf_nodes_offset;
+   DEREF(out_hdr).instance_count = inst_cnt;
+   DEREF(out_hdr).root_flags =
+      VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS ? root_ir.flags : 0u;
+   DEREF(out_hdr).non_root_boxes_offset = non_root_boxes_offset;
+   DEREF(out_hdr).box_node_count = 1u;
+
+   /* Root box node has no parent. */
+   REF(panvk_bvh_box_node) root_box =
+      REF(panvk_bvh_box_node)(args.output_bvh + SIZEOF(panvk_bvh_header));
+   DEREF(root_box).parent = PANVK_BVH_INVALID_NODE;
+
+   /* Seed queue 0 with root task. */
+   uint64_t q0_addr = args.encode_scratch + uint64_t(SIZEOF(panvk_bvh4_encode_ctrl));
+   REF(panvk_bvh4_task) q0_first = REF(panvk_bvh4_task)(q0_addr);
+   DEREF(q0_first).ir_node_off = root_ir_off;
+   DEREF(q0_first).dst_box_idx = 0u;
+
+   DEREF(ctrl).wg0[0] = 1u;
+   DEREF(ctrl).item_count0 = 1u;
+   DEREF(ctrl).alloc_box_count = 1u;
+}

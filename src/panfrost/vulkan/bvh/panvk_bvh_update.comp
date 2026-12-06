@@ -1,0 +1,246 @@
+/*
+ * Copyright © 2026 Alhkxsj / PanVK contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Lock-free bottom-up BVH4 BLAS refit (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR).
+ * Each invocation updates one deterministic leaf (triangle or AABB) and walks
+ * parent pointers upward using atomic arrival counters in update scratch.
+ */
+
+#version 460
+
+#include "panvk_bvh_defines.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+#define SpvCapabilitySignedZeroInfNanPreserve 4466
+#define SpvExecutionModeSignedZeroInfNanPreserve 4461
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
+                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
+                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS {
+   panvk_bvh_update_args args;
+};
+
+vk_aabb
+expand_watertight(vk_aabb box)
+{
+   const float eps = 1.1920928955078125e-7;
+   box.min.x -= max(abs(box.min.x), 1.0) * eps;
+   box.min.y -= max(abs(box.min.y), 1.0) * eps;
+   box.min.z -= max(abs(box.min.z), 1.0) * eps;
+   box.max.x += max(abs(box.max.x), 1.0) * eps;
+   box.max.y += max(abs(box.max.y), 1.0) * eps;
+   box.max.z += max(abs(box.max.z), 1.0) * eps;
+   return box;
+}
+
+void
+main(void)
+{
+   uint32_t local_id = gl_GlobalInvocationID.x;
+   if (local_id >= args.leaf_node_count)
+      return;
+
+   bool in_place = (args.flags & PANVK_UPDATE_FLAG_IN_PLACE) != 0u;
+   uint32_t leaf_id = args.geom_data.first_id + local_id;
+   uint32_t leaf_size = (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      ? SIZEOF(panvk_bvh_triangle_node)
+      : SIZEOF(panvk_bvh_aabb_node);
+   uint32_t leaf_nodes_offset =
+      SIZEOF(panvk_bvh_header) + SIZEOF(panvk_bvh_box_node);
+   uint32_t leaf_off = leaf_nodes_offset + leaf_id * leaf_size;
+
+   vk_aabb bounds;
+   uint32_t node_type;
+   uint32_t parent_id;
+
+   if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      node_type = PANVK_BVH_NODE_TRIANGLE;
+      REF(panvk_bvh_triangle_node) src_tri =
+         REF(panvk_bvh_triangle_node)(args.src_bvh + uint64_t(leaf_off));
+      REF(panvk_bvh_triangle_node) dst_tri =
+         REF(panvk_bvh_triangle_node)(args.dst_bvh + uint64_t(leaf_off));
+      parent_id = DEREF(src_tri).parent;
+
+      triangle_indices indices =
+         load_indices(args.geom_data.indices, args.geom_data.index_format, local_id);
+      triangle_vertices vertices =
+         load_vertices(args.geom_data.data, indices, args.geom_data.vertex_format,
+                       args.geom_data.stride);
+
+      if (args.geom_data.transform != NULL) {
+         mat4 transform = mat4(1.0);
+         for (uint32_t col = 0u; col < 4u; col++)
+            for (uint32_t row = 0u; row < 3u; row++)
+               transform[col][row] =
+                  DEREF(INDEX(float, args.geom_data.transform, col + row * 4u));
+         for (uint32_t i = 0u; i < 3u; i++)
+            vertices.vertex[i] = transform * vertices.vertex[i];
+      }
+
+      if (any(isnan(vertices.vertex[0])) || any(isnan(vertices.vertex[1])) ||
+          any(isnan(vertices.vertex[2]))) {
+         bounds.min = vec3(0.0 / 0.0);
+         bounds.max = vec3(0.0 / 0.0);
+         for (uint32_t c = 0u; c < 3u; c++) {
+            DEREF(dst_tri).coords[c][0] = 0.0;
+            DEREF(dst_tri).coords[c][1] = 0.0;
+            DEREF(dst_tri).coords[c][2] = 0.0;
+         }
+      } else {
+         bounds.min = vec3(INFINITY);
+         bounds.max = vec3(-INFINITY);
+         for (uint32_t c = 0u; c < 3u; c++) {
+            for (uint32_t k = 0u; k < 3u; k++) {
+               float v = vertices.vertex[c][k];
+               DEREF(dst_tri).coords[c][k] = v;
+               bounds.min[k] = min(bounds.min[k], v);
+               bounds.max[k] = max(bounds.max[k], v);
+            }
+         }
+         bounds = expand_watertight(bounds);
+      }
+
+      if (!in_place) {
+         DEREF(dst_tri).parent = parent_id;
+         DEREF(dst_tri).primitive_id = DEREF(src_tri).primitive_id;
+         DEREF(dst_tri).geometry_id_and_flags = DEREF(src_tri).geometry_id_and_flags;
+      }
+   } else {
+      node_type = PANVK_BVH_NODE_AABB;
+      REF(panvk_bvh_aabb_node) src_aabb =
+         REF(panvk_bvh_aabb_node)(args.src_bvh + uint64_t(leaf_off));
+      REF(panvk_bvh_aabb_node) dst_aabb =
+         REF(panvk_bvh_aabb_node)(args.dst_bvh + uint64_t(leaf_off));
+      parent_id = DEREF(src_aabb).parent;
+
+      VOID_REF src_ptr =
+         OFFSET(args.geom_data.data, local_id * args.geom_data.stride);
+      bounds.min.x = DEREF(INDEX(float, src_ptr, 0u));
+      bounds.min.y = DEREF(INDEX(float, src_ptr, 1u));
+      bounds.min.z = DEREF(INDEX(float, src_ptr, 2u));
+      bounds.max.x = DEREF(INDEX(float, src_ptr, 3u));
+      bounds.max.y = DEREF(INDEX(float, src_ptr, 4u));
+      bounds.max.z = DEREF(INDEX(float, src_ptr, 5u));
+
+      if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+         DEREF(dst_aabb).bounds.min = vec3(0.0);
+         DEREF(dst_aabb).bounds.max = vec3(0.0);
+         bounds.min = vec3(0.0 / 0.0);
+         bounds.max = vec3(0.0 / 0.0);
+      } else {
+         DEREF(dst_aabb).bounds = bounds;
+         bounds = expand_watertight(bounds);
+      }
+
+      if (!in_place) {
+         DEREF(dst_aabb).parent = parent_id;
+         DEREF(dst_aabb).primitive_id = DEREF(src_aabb).primitive_id;
+         DEREF(dst_aabb).geometry_id_and_flags = DEREF(src_aabb).geometry_id_and_flags;
+      }
+   }
+
+   REF(panvk_bvh_header) src_hdr = REF(panvk_bvh_header)(args.src_bvh);
+   REF(panvk_bvh_header) dst_hdr = REF(panvk_bvh_header)(args.dst_bvh);
+   uint32_t non_root_off = DEREF(src_hdr).non_root_boxes_offset;
+
+   uint32_t node_id = leaf_off | node_type;
+   while (parent_id != PANVK_BVH_INVALID_NODE) {
+      uint32_t parent_off = parent_id & ~3u;
+      uint32_t parent_idx = (parent_off == SIZEOF(panvk_bvh_header))
+         ? 0u
+         : (1u + (parent_off - non_root_off) / SIZEOF(panvk_bvh_box_node));
+
+      REF(panvk_bvh_box_node) src_box =
+         REF(panvk_bvh_box_node)(args.src_bvh + uint64_t(parent_off));
+      REF(panvk_bvh_box_node) dst_box =
+         REF(panvk_bvh_box_node)(args.dst_bvh + uint64_t(parent_off));
+
+      uint32_t children[4];
+      uint32_t valid_count = 0u;
+      uint32_t child_slot = 0u;
+      for (uint32_t i = 0u; i < 4u; i++) {
+         children[i] = DEREF(src_box).children[i];
+         if (children[i] != PANVK_BVH_INVALID_NODE)
+            valid_count++;
+         if (children[i] == node_id)
+            child_slot = i;
+      }
+
+      DEREF(dst_box).bounds[child_slot] = bounds;
+
+      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                    gl_SemanticsMakeVisible);
+
+      uint32_t ready = atomicAdd(
+         DEREF(INDEX(uint32_t, args.internal_ready_count, parent_idx)), 1u,
+         gl_ScopeDevice, gl_StorageSemanticsBuffer,
+         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+         gl_SemanticsMakeVisible);
+
+      if (ready != valid_count - 1u)
+         break;
+
+      if (!in_place) {
+         const float nan_val = 0.0 / 0.0;
+         for (uint32_t i = 0u; i < 4u; i++) {
+            DEREF(dst_box).children[i] = children[i];
+            if (children[i] == PANVK_BVH_INVALID_NODE) {
+               DEREF(dst_box).bounds[i].min = vec3(nan_val);
+               DEREF(dst_box).bounds[i].max = vec3(nan_val);
+            }
+         }
+         DEREF(dst_box).parent = DEREF(src_box).parent;
+         DEREF(dst_box).child_opaque_flags = DEREF(src_box).child_opaque_flags;
+         DEREF(dst_box).child_inv_cull_mask = DEREF(src_box).child_inv_cull_mask;
+         DEREF(dst_box)._pad = 0u;
+      }
+
+      /* Merge all active (non-NaN) children bounds without letting an inactive
+       * NaN child poison active siblings.
+       */
+      vk_aabb merged;
+      merged.min = vec3(INFINITY);
+      merged.max = vec3(-INFINITY);
+      bool any_active = false;
+      for (uint32_t i = 0u; i < 4u; i++) {
+         if (children[i] == PANVK_BVH_INVALID_NODE)
+            continue;
+         vk_aabb cb = DEREF(dst_box).bounds[i];
+         if (isnan(cb.min.x))
+            continue;
+         merged.min = min(merged.min, cb.min);
+         merged.max = max(merged.max, cb.max);
+         any_active = true;
+      }
+
+      if (any_active) {
+         bounds = merged;
+      } else {
+         bounds.min = vec3(0.0 / 0.0);
+         bounds.max = vec3(0.0 / 0.0);
+      }
+
+      if (parent_idx == 0u) {
+         DEREF(dst_hdr).aabb = bounds;
+         if (!in_place) {
+            DEREF(dst_hdr).root_node = DEREF(src_hdr).root_node;
+            DEREF(dst_hdr).leaf_nodes_offset = DEREF(src_hdr).leaf_nodes_offset;
+            DEREF(dst_hdr).compacted_size = DEREF(src_hdr).compacted_size;
+            DEREF(dst_hdr).serialization_size = DEREF(src_hdr).serialization_size;
+            DEREF(dst_hdr).instance_count = DEREF(src_hdr).instance_count;
+            DEREF(dst_hdr).root_flags = DEREF(src_hdr).root_flags;
+            DEREF(dst_hdr).non_root_boxes_offset = non_root_off;
+            DEREF(dst_hdr).box_node_count = DEREF(src_hdr).box_node_count;
+         }
+      }
+
+      node_id = parent_id;
+      parent_id = DEREF(src_box).parent;
+   }
+}

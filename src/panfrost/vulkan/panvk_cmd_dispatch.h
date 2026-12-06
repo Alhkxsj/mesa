@@ -96,6 +96,9 @@ enum panvk_csf_barrier {
 
 void panvk_per_arch(cmd_signal_barrier)(
    struct panvk_cmd_buffer *cmdbuf, enum panvk_csf_barrier barrier);
+
+void panvk_per_arch(cmd_dispatch_indirect_addr)(
+   struct panvk_cmd_buffer *cmdbuf, uint64_t buffer_dev_addr);
 #endif
 
 struct panvk_dispatch_info {
