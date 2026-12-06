@@ -1090,6 +1090,21 @@ kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
    return kdev->gpu_mem_group;
 }
 
+void
+kbase_kmod_dev_set_bo_cache_max_bytes(struct pan_kmod_dev *base,
+                                      uint64_t max_bytes)
+{
+   if (!base || base->ops != &kbase_kmod_ops)
+      return;
+   struct kbase_kmod_dev *dev =
+      container_of(base, struct kbase_kmod_dev, base);
+   simple_mtx_lock(&dev->bo_cache.lock);
+   dev->bo_cache.max_bytes = max_bytes;
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   if (max_bytes == 0)
+      kbase_bo_cache_purge(dev, NULL);
+}
+
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {

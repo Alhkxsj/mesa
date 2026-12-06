@@ -19,6 +19,8 @@ bool kbase_kmod_parse_props(const uint8_t *buf, size_t size,
 bool kbase_kmod_is_csf(const struct pan_kmod_dev *dev);
 bool kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev);
 uint8_t kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev);
+void kbase_kmod_dev_set_bo_cache_max_bytes(struct pan_kmod_dev *dev,
+                                           uint64_t max_bytes);
 struct pan_kmod_dev *kbase_kmod_dev_reopen(
    const struct pan_kmod_dev *physical, uint32_t flags,
    const struct pan_kmod_allocator *allocator);

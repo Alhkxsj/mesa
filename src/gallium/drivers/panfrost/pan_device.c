@@ -68,6 +68,12 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
       dev->kmod.vm = kbase_csf_context_vm(dev->kmod.kbase_csf);
       if (!dev->kmod.vm)
          goto err_free_kmod_dev;
+      /* Gallium Panfrost already maintains its own L1 BO cache (pan_bo.c);
+       * disable kbase_kmod's secondary userspace BO cache by default to avoid
+       * double-caching RSS inflation and bypassing PAN_MESA_DEBUG=nocache. */
+      if (!getenv("PANVK_KBASE_BO_CACHE_MB") && !getenv("PANVK_KBASE_BO_CACHE"))
+         kbase_kmod_dev_set_bo_cache_max_bytes(dev->kmod.dev, 0);
+
       if (kbase_kmod_jit_init(dev->kmod.dev, 1ull << 25, 1ull << 25, 255))
          goto err_free_kmod_dev;
 

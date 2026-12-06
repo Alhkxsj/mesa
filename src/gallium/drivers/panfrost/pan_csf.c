@@ -2283,6 +2283,12 @@ get_kbase_group_priority(struct panfrost_context *ctx)
    return 1;
 }
 
+static bool
+csf_kbase_queue_is_busy(void *queue_ctx)
+{
+   return kbase_csf_queue_is_busy((struct kbase_csf_queue *)queue_ctx);
+}
+
 static int
 csf_kbase_init_context(struct panfrost_context *ctx)
 {
@@ -2338,11 +2344,7 @@ csf_kbase_init_context(struct panfrost_context *ctx)
    if (!ctx->csf.kbase_queue)
       goto err_kbase_queue;
 
-   uint32_t mem_group = 0;
-   uint32_t prod_id = panfrost_device_gpu_prod_id(dev);
-   if ((prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) &&
-       access("/sys/devices/platform/mgm", F_OK) == 0)
-      mem_group = 6;
+   uint32_t mem_group = kbase_kmod_dev_gpu_mem_group(dev->kmod.dev);
 
    uint32_t chunk_size = screen->csf_tiler_heap.chunk_size;
    uint32_t initial_chunks = screen->csf_tiler_heap.initial_chunks;
@@ -2449,6 +2451,10 @@ csf_kbase_init_context(struct panfrost_context *ctx)
    ctx->csf.reset_status = PIPE_NO_RESET;
    ctx->base.get_device_reset_status = get_device_reset_status;
    ctx->csf.is_init = true;
+   if (dev->kmod.kbase_dvfs)
+      panvk_kbase_dvfs_register_queue(dev->kmod.kbase_dvfs,
+                                      ctx->csf.kbase_queue,
+                                      csf_kbase_queue_is_busy);
    return 0;
 
 err_kbase_submit:
@@ -2679,6 +2685,9 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
       }
 
       if (ctx->csf.kbase_queue) {
+         if (dev->kmod.kbase_dvfs)
+            panvk_kbase_dvfs_unregister_queue(dev->kmod.kbase_dvfs,
+                                              ctx->csf.kbase_queue);
          kbase_csf_queue_stop(ctx->csf.kbase_queue);
          kbase_csf_queue_unref(ctx->csf.kbase_queue);
          ctx->csf.kbase_queue = NULL;
