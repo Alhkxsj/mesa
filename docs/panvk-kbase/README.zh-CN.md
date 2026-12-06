@@ -55,7 +55,7 @@ Vulkan 应用 / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / 引擎
 | 分级 | 维护者 | 分支 | GPU / SoC | 内核接口 | 验证范围 |
 |---|---|---|---|---|---|
 | 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12（天玑 9400+，MT6991） | `mali_kbase` r49p1（UAPI 1.30） | 完整实机 CTS、VVL、光追、Zink、DVFS、WSI |
-| 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `dimensity-9300`（通用改动已并入 `main`） | Mali-G720 MC12（天玑 9300+，MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 运行时兼容 G720 与 r44；Batch 1–3 与光追尚未在 G720 实测 |
+| 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`（通用改动已并入 `main`） | Mali-G720 MC12（天玑 9300+，MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 运行时兼容 G720 与 r44；`panfrost-9300` 另提供原生 Gallium Panfrost OpenGL 4.6 |
 
 分支与标签差异见 [BRANCHES.md](BRANCHES.md)。
 

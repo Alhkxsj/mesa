@@ -35,8 +35,9 @@ Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991,
 
 See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) (中文) for details:
 
-- **`main`** — Primary Debian/glibc arm64 branch. All current features, KRAID CI, and `panvk-kbase-powerd`.
-- **`dimensity-9300`** — Dimensity 9300+ (G720, r44) bring-up branch. General platform fixes are merged into `main`.
+- **`main`** — Primary Debian/glibc arm64 branch (PanVK Vulkan 1.4 + Zink OpenGL 4.6, KRAID CI, `panvk-kbase-powerd`).
+- **`panfrost-9300`** — Native Gallium Panfrost OpenGL 4.6 over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
+- **`dimensity-9300`** — Dimensity 9300+ (G720, r44) PanVK bring-up branch. General platform fixes are merged into `main`.
 - **`termux`** — Native Android Termux (Bionic) branch (`termux-26.3.0-devel`), based on an earlier `main` snapshot (`20261203-5`) with Bionic compatibility patches; does not yet include KRAID or Batch 1–3.
 
 ## Quick Start (Debian 13 arm64)
