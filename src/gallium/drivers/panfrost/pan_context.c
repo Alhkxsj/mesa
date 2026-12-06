@@ -34,6 +34,7 @@
 #include "kmod/pan_kmod.h"
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
+#include "panvk_kbase_dvfs.h"
 #endif
 #include "decode.h"
 #include "pan_blitter.h"
@@ -80,6 +81,13 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       u_trace_context_process(&ctx->trace_context,
                               !!(flags & PIPE_FLUSH_END_OF_FRAME));
    }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev) && dev->kmod.kbase_dvfs &&
+       (flags & PIPE_FLUSH_END_OF_FRAME)) {
+      panvk_kbase_dvfs_notify_present(dev->kmod.kbase_dvfs);
+   }
+#endif
 
    if (dev->debug & PAN_DBG_TRACE)
       pandecode_next_frame(dev->decode_ctx);
@@ -569,6 +577,9 @@ panfrost_trace_get_data(struct u_trace_context *utctx, void *buffer,
    if (panfrost_bo_mmap(rsrc->bo))
       return NULL;
 
+   panfrost_bo_kbase_cache_sync(rsrc->bo, offset_B, size_B,
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+
    return (const uint8_t *)rsrc->bo->ptr.cpu + offset_B;
 }
 
@@ -588,6 +599,9 @@ panfrost_trace_read_ts(struct u_trace_context *utctx, void *timestamps,
 
    if (panfrost_bo_mmap(rsrc->bo))
       return U_TRACE_NO_TIMESTAMP;
+
+   panfrost_bo_kbase_cache_sync(rsrc->bo, offset_B, sizeof(uint64_t),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
    const uint64_t *ts =
       (const uint64_t *)((const uint8_t *)rsrc->bo->ptr.cpu + offset_B);
@@ -829,6 +843,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
       panfrost_flush_writer(ctx, rsrc, "Occlusion query");
       panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, panfrost_bo_size(rsrc->bo),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
       /* Read back the query results */
       uint64_t *result = (uint64_t *)rsrc->bo->ptr.cpu;
@@ -851,6 +870,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    case PIPE_QUERY_TIMESTAMP: {
       panfrost_flush_writer(ctx, rsrc, "Timestamp query");
       panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, sizeof(uint64_t),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
 
       vresult->u64 = pan_gpu_time_to_ns(dev, *timestamp);
@@ -867,6 +891,11 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    case PIPE_QUERY_TIME_ELAPSED: {
       panfrost_flush_writer(ctx, rsrc, "Time elapsed query");
       panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, 2 * sizeof(uint64_t),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
 
       vresult->u64 = pan_gpu_time_to_ns(dev, timestamp[1] - timestamp[0]);

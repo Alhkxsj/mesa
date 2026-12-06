@@ -39,7 +39,7 @@
 #include "kmod/kbase_kmod.h"
 #endif
 
-static void
+void
 panfrost_bo_kbase_cache_sync(struct panfrost_bo *bo, uint64_t offset,
                              uint64_t size, enum pan_kmod_bo_sync_type type)
 {

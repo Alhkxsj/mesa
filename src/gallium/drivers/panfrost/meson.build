@@ -37,6 +37,11 @@ panfrost_includes = [
   include_directories('.'),
 ]
 
+if panfrost_kmds.contains('kbase')
+  files_panfrost += files('../../../panfrost/vulkan/panvk_kbase_dvfs.c')
+  panfrost_includes += include_directories('../../../panfrost/vulkan')
+endif
+
 compile_args_panfrost = [
   '-DGALLIUM_PANFROST',
   '-Wno-pointer-arith'
@@ -71,6 +76,10 @@ panfrost_deps = [
   idep_pan_packers,
   idep_u_tracepoints,
 ]
+
+if panfrost_kmds.contains('kbase')
+  panfrost_deps += dep_dl
+endif
 
 panfrost_cpp_args = cpp.get_supported_arguments([
   '-fno-exceptions',

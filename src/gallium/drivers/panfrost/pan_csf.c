@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "panvk_kbase_dvfs.h"
 #include "util/libsync.h"
 #endif
 
@@ -1108,6 +1109,9 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
       }
 
       if (!ret && !ctx->is_noop) {
+         if (dev->kmod.kbase_dvfs)
+            panvk_kbase_dvfs_notify_active(dev->kmod.kbase_dvfs);
+
          if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
             ASSERTED int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
                                                &target, UINT64_MAX);

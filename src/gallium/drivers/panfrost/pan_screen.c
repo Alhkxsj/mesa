@@ -798,7 +798,6 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->texture_buffer_offset_alignment = 64;
 
    caps->query_time_elapsed = caps->query_timestamp =
-      !panfrost_is_kbase(dev) &&
       dev->kmod.dev->props.gpu_can_query_timestamp &&
       dev->kmod.dev->props.timestamp_frequency != 0;
 

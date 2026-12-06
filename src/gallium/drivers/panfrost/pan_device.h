@@ -64,6 +64,7 @@ extern "C" {
 struct panfrost_precomp_cache;
 #ifdef HAVE_PAN_KMOD_KBASE
 struct kbase_csf_context;
+struct panvk_kbase_dvfs_state;
 #endif
 
 struct panfrost_device {
@@ -81,6 +82,7 @@ struct panfrost_device {
 #ifdef HAVE_PAN_KMOD_KBASE
       struct kbase_csf_context *kbase_csf;
       struct drm_panthor_csif_info kbase_csif;
+      struct panvk_kbase_dvfs_state *kbase_dvfs;
 #endif
    } kmod;
 

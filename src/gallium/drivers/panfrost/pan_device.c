@@ -18,8 +18,11 @@
 #include "wrap.h"
 
 #if defined(HAVE_PAN_KMOD_KBASE)
+#include <stdlib.h>
+#include <string.h>
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "panvk_kbase_dvfs.h"
 #endif
 
 /* DRM_PANFROST_PARAM_TEXTURE_FEATURES0 will return a bitmask of supported
@@ -67,6 +70,20 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
          goto err_free_kmod_dev;
       if (kbase_kmod_jit_init(dev->kmod.dev, 1ull << 25, 1ull << 25, 255))
          goto err_free_kmod_dev;
+
+      const char *dvfs_opt = getenv("PANFROST_KBASE_DVFS");
+      if (!dvfs_opt || (strcmp(dvfs_opt, "0") != 0 &&
+                        strcmp(dvfs_opt, "none") != 0 &&
+                        strcmp(dvfs_opt, "off") != 0)) {
+         const char *kbase_dev_path = getenv("PANFROST_KBASE_DEVICE");
+         if (!kbase_dev_path || !*kbase_dev_path)
+            kbase_dev_path = getenv("PANVK_KBASE_DEVICE");
+         if (!kbase_dev_path || !*kbase_dev_path)
+            kbase_dev_path = "/dev/mali0";
+         dev->kmod.kbase_dvfs =
+            panvk_kbase_dvfs_create(kbase_dev_path,
+                                    panfrost_device_gpu_prod_id(dev));
+      }
    } else
 #endif
    {
@@ -146,6 +163,10 @@ err_free_kmod_dev:
    panfrost_bo_unreference(dev->sample_positions);
 
 #if defined(HAVE_PAN_KMOD_KBASE)
+   if (dev->kmod.kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(dev->kmod.kbase_dvfs);
+      dev->kmod.kbase_dvfs = NULL;
+   }
    if (dev->kmod.kbase_csf) {
       kbase_csf_context_unref(dev->kmod.kbase_csf);
       dev->kmod.kbase_csf = NULL;
@@ -179,6 +200,10 @@ panfrost_close_device(struct panfrost_device *dev)
    }
 
 #if defined(HAVE_PAN_KMOD_KBASE)
+   if (dev->kmod.kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(dev->kmod.kbase_dvfs);
+      dev->kmod.kbase_dvfs = NULL;
+   }
    if (dev->kmod.kbase_csf) {
       kbase_csf_context_unref(dev->kmod.kbase_csf);
       dev->kmod.kbase_csf = NULL;

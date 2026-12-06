@@ -220,4 +220,8 @@ bool panfrost_resource_wait(struct panfrost_resource *rsrc,
                             struct panfrost_context *ctx, int64_t timeout_ns,
                             bool wait_readers);
 
+void panfrost_bo_kbase_cache_sync(struct panfrost_bo *bo, uint64_t offset,
+                                  uint64_t size,
+                                  enum pan_kmod_bo_sync_type type);
+
 #endif /* PAN_RESOURCE_H */

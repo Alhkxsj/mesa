@@ -1406,7 +1406,9 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
        * request. target_msc=divisor=remainder=0 means "Use glXSwapBuffers()
        * semantic"
        */
-      if (target_msc == 0 && divisor == 0 && remainder == 0) {
+      const bool default_swap_msc =
+         (target_msc == 0 && divisor == 0 && remainder == 0);
+      if (default_swap_msc) {
          /* Wait for previous send present request gets its complete event
           * to update the window msc before send next present request.
           *
@@ -1528,7 +1530,7 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
              * GPU throughput is never throttled by X11 Present IPC roundtrips.
              */
             if (draw->swap_interval == 0 &&
-                target_msc == 0 && divisor == 0 && remainder == 0 &&
+                default_swap_msc &&
                 !force_copy && !draw->have_fake_front &&
                 draw->present_count > 0) {
                unsigned prev_idx =

@@ -294,8 +294,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    free(props_buf);
 
    props.timestamp_frequency = kbase_cntfrq();
-   if (props.timestamp_frequency)
+   if (props.timestamp_frequency) {
       props.timestamp_cycles_to_ns_factor = 1e9 / props.timestamp_frequency;
+      props.gpu_can_query_timestamp = true;
+      props.timestamp_device_coherent = true;
+   }
 
    struct kbase_kmod_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
    if (!dev) {
@@ -1363,8 +1366,14 @@ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
 static uint64_t
 kbase_kmod_query_timestamp(UNUSED const struct pan_kmod_dev *dev)
 {
+#if defined(__aarch64__)
+   uint64_t val = 0;
+   __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
+   return val;
+#else
    errno = ENOTSUP;
    return 0;
+#endif
 }
 
 static struct pan_kmod_perf_session *
