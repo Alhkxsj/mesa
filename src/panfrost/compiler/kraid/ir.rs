@@ -2197,6 +2197,8 @@ pub struct ShaderInfo {
     pub blend1_type: Option<DataType>,
     /// Is this a blend shader?
     pub is_blend: bool,
+    /// Is this a fragment shader?
+    pub is_fragment: bool,
 }
 
 impl ShaderInfo {

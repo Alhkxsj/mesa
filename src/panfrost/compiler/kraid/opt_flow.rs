@@ -2,10 +2,11 @@
 // Copyright © 2026 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use compiler::dataflow::ForwardDataflow;
+use compiler::dataflow::{BackwardDataflow, ForwardDataflow};
 
 use crate::flow::FlowWaitBit;
 use crate::ir::*;
+use crate::ops::{OpNop, TexGradientCoordMode, TexLodMode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
@@ -246,15 +247,141 @@ fn merge_end(shader: &mut Shader) {
     }
 }
 
+fn op_uses_helpers(op: &Op) -> bool {
+    match op {
+        Op::TexSingle(op) => matches!(
+            op.lod_mode,
+            TexLodMode::Computed
+                | TexLodMode::ComputedForceDelta
+                | TexLodMode::ComputedBias
+                | TexLodMode::ComputedBiasForceDelta
+        ),
+        Op::TexGradient(op) => op.coord_mode != TexGradientCoordMode::Derivative,
+        Op::Clper(_) | Op::WMask(_) => true,
+        _ => false,
+    }
+}
+
+fn flow_is_free_for_discard(instr: &Instr) -> bool {
+    !matches!(instr.op, Op::Branch(_))
+        && instr.flow.wait == 0
+        && !instr.flow.get_reconverge()
+        && !instr.flow.get_discard()
+        && !instr.flow.get_end_shader()
+}
+
+/// Insert and merge `.discard` flow control in fragment shaders to terminate
+/// helper invocations as soon as they are no longer needed by implicit-LOD
+/// texture ops, derivatives, or quad/subgroup ops.
+fn insert_helper_discards(shader: &mut Shader) {
+    if !shader.info.is_fragment
+        || shader.info.is_blend
+        || shader.blocks.len() == 0
+    {
+        return;
+    }
+
+    let cfg = &shader.blocks;
+    let num_blocks = cfg.len();
+    let block_uses_helpers: Vec<bool> = cfg
+        .iter()
+        .map(|b| b.instrs.iter().any(|i| op_uses_helpers(&i.op)))
+        .collect();
+
+    let mut helpers_in = vec![false; num_blocks];
+    let mut helpers_out = vec![false; num_blocks];
+
+    BackwardDataflow {
+        cfg,
+        block_in: &mut helpers_in[..],
+        block_out: &mut helpers_out[..],
+        transfer: |bi, _, h_in, h_out| {
+            let new_in = *h_out || block_uses_helpers[bi];
+            let changed = new_in != *h_in;
+            *h_in = new_in;
+            changed
+        },
+        join: |h_out, succ_in| {
+            *h_out |= *succ_in;
+        },
+    }
+    .solve();
+
+    let mut discard_at_start = vec![false; num_blocks];
+    if !helpers_in[0] {
+        discard_at_start[0] = true;
+    }
+    for bi in 1..num_blocks {
+        if helpers_in[bi] {
+            continue;
+        }
+        let preds = cfg.pred_indices(bi);
+        if preds.len() == 1 && helpers_out[preds[0]] {
+            discard_at_start[bi] = true;
+        }
+    }
+
+    let is_exit: Vec<bool> = (0..num_blocks)
+        .map(|bi| cfg.succ_indices(bi).is_empty())
+        .collect();
+
+    for (bi, block) in shader.blocks.iter_mut().enumerate() {
+        if block.instrs.is_empty() {
+            continue;
+        }
+
+        if discard_at_start[bi] {
+            // Merge into the first free instruction in the block; if none
+            // exists, only emit a NOP.discard if this is not a shader exit.
+            if let Some(instr) =
+                block.instrs.iter_mut().find(|i| flow_is_free_for_discard(i))
+            {
+                instr.flow.set_discard();
+            } else if !is_exit[bi] {
+                let mut nop = Instr::from(OpNop {});
+                nop.flow.set_discard();
+                block.instrs.insert(0, nop);
+            }
+            continue;
+        }
+
+        if helpers_in[bi] && !helpers_out[bi] {
+            let Some(last_helper_ip) =
+                block.instrs.iter().rposition(|i| op_uses_helpers(&i.op))
+            else {
+                continue;
+            };
+
+            // `.discard` takes effect after the instruction executes, so try
+            // attaching it to `last_helper_ip` itself first, then merge down
+            // into the first following free instruction.
+            if flow_is_free_for_discard(&block.instrs[last_helper_ip]) {
+                block.instrs[last_helper_ip].flow.set_discard();
+            } else if let Some(instr) = block.instrs[last_helper_ip + 1..]
+                .iter_mut()
+                .find(|i| flow_is_free_for_discard(i))
+            {
+                instr.flow.set_discard();
+            } else if !is_exit[bi] {
+                let mut nop = Instr::from(OpNop {});
+                nop.flow.set_discard();
+                block.instrs.insert(last_helper_ip + 1, nop);
+            }
+        }
+    }
+}
+
 impl Shader<'_> {
     /// This pass optimizes and merges flow wait bits.
     ///
     /// 1. Performs data-flow analysis to remove waits on already waited slots
     /// 2. Merges NOP waits into previous instructions where possible
     /// 3. Merges NOP.end with the previous instructions
+    /// 4. Inserts and merges helper-invocation `.discard` flow control
     pub fn opt_flow(&mut self) {
         dce_flow(self);
         merge_waits(self);
         merge_end(self);
+        insert_helper_discards(self);
     }
 }

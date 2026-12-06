@@ -299,6 +299,7 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       }
 
       NIR_PASS(progress, nir, nir_opt_phi_to_bool);
+      NIR_PASS(progress, nir, nir_opt_phi_precision);
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, nir_opt_undef);
@@ -342,6 +343,11 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
                .arch = arch,
             });
 
+   if (nir->info.stage != MESA_SHADER_VERTEX ||
+       nir->info.next_stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_opt_reassociate_for_fma);
+   }
+
    /* We need to cleanup after each iteration of late algebraic
     * optimizations, since otherwise NIR can produce weird edge cases
     * (like fneg of a constant) which we don't handle */
@@ -349,6 +355,7 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    while (late_algebraic) {
       late_algebraic = false;
       NIR_PASS(late_algebraic, nir, nir_opt_algebraic_late);
+      NIR_PASS(late_algebraic, nir, nir_opt_algebraic_distribute_src_mods);
       NIR_PASS(_, nir, nir_lower_alu_width, bi_vectorize_filter, &arch);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -424,6 +431,7 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
     * being unused after a termination is crossed.
     */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_opt_move_discards_to_top);
       NIR_PASS(_, nir, nir_lower_terminate_to_demote);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       if (arch <= 7)
@@ -457,6 +465,10 @@ bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    case nir_intrinsic_vote_all:
       val = nir_ieq_imm(b, nir_ballot(b, 1, 32, nir_inot(b, intr->src[0].ssa)), 0);
+      break;
+
+   case nir_intrinsic_last_invocation:
+      val = nir_ufind_msb(b, nir_ballot(b, 1, 32, nir_imm_true(b)));
       break;
 
    case nir_intrinsic_load_subgroup_id: {

@@ -56,6 +56,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
             | nir_lower_logic64
             | nir_lower_shift64
             | nir_lower_imul_2x32_64),
+        late_lower_int64: true,
         lower_fisnormal: true,
         lower_uadd_carry: true,
         lower_usub_borrow: true,
@@ -91,6 +92,9 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         has_udot_4x8_sat: true,
         has_sdot_4x8: true,
         has_sdot_4x8_sat: true,
+        has_sudot_4x8: true,
+        has_sudot_4x8_sat: true,
+        has_rotate32: true,
 
         divergence_analysis_options: if merge_wg {
             nir_divergence_across_subgroups
