@@ -815,13 +815,21 @@ panfrost_should_checksum(const struct panfrost_device *dev,
     * size of the writeback buffer, so don't checksum formats
     * that use too much space. */
 
-   unsigned bytes_per_pixel_max = (dev->arch == 6) ? 6 : 4;
+   unsigned bytes_per_pixel_max =
+      (dev->arch >= 11) ? 8 : (dev->arch == 6) ? 6 : 4;
 
    unsigned bytes_per_pixel = MAX2(pres->base.nr_samples, 1) *
                               util_format_get_blocksize(pres->base.format);
 
 #ifdef HAVE_PAN_KMOD_KBASE
-   if (panfrost_is_kbase(dev) && (pres->base.bind & PAN_BIND_SHARED_MASK))
+   /* On kbase, externally-imported dmabufs keep crc=false via from_handle().
+    * Generic PIPE_BIND_SHARED buffers without display/scanout flags may be
+    * written by external producers, so disable CRC there; internally-created
+    * DRI3 display/scanout backbuffers are GPU-write-only (X11 read-only) and
+    * safely benefit from Mali Transaction Elimination (matching PanVK's
+    * crc_safe_external). */
+   if (panfrost_is_kbase(dev) && (pres->base.bind & PIPE_BIND_SHARED) &&
+       !(pres->base.bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT)))
       return false;
 #endif
 

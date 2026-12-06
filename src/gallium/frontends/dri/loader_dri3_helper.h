@@ -225,6 +225,9 @@ struct loader_dri3_drawable {
 #define LOADER_DRI3_KBASE_GPU_DEPTH 3
    struct pipe_fence_handle *gpu_fences[LOADER_DRI3_KBASE_GPU_DEPTH];
    unsigned gpu_fence_idx;
+   uint32_t kbase_presents_sent;
+   uint32_t kbase_presents_polled;
+   int64_t kbase_last_poll_ns;
 };
 
 PUBLIC void

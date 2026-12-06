@@ -21,6 +21,8 @@
 #include "panfrost_tracepoints.h"
 
 #ifdef HAVE_PAN_KMOD_KBASE
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
@@ -1320,6 +1322,8 @@ GENX(csf_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
 
    struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
 
+   batch->csf.ir_fbds_emitted = false;
+
    /* Default framebuffer descriptor */
    const int crc_rt = GENX(pan_select_crc_rt)(fb, fb->tile_size);
    const bool has_zs_ext = (fb->zs.view.zs || fb->zs.view.s || crc_rt >= 0);
@@ -1347,6 +1351,31 @@ GENX(csf_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
 
    if (batch->draw_count == 0)
       return;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* Guaranteed non-OOM small batches (<= 8K non-indirect vertices, <= 32
+    * draws, <= 2048x2048 FB, >= 8 MiB pre-allocated initial tiler heap) cannot
+    * exhaust the already-committed initial chunks; skip packing 3 redundant
+    * incremental-rendering FBDs + pan_preload_fb and skip the blocking
+    * cs_load32(counter) stall before cs_run_fragment.  Point oom_ctx->fbds[]
+    * at the valid primary FBD as defense-in-depth. */
+   struct panfrost_screen *screen = pan_screen(batch->ctx->base.screen);
+   if (panfrost_is_kbase(dev) && !batch->csf.has_indirect &&
+       batch->csf.vertex_count <= 8192 && batch->draw_count <= 32 &&
+       batch->key.width <= 2048 && batch->key.height <= 2048 &&
+       screen->csf_tiler_heap.chunk_size >= (2u << 20) &&
+       screen->csf_tiler_heap.initial_chunks >= 4 &&
+       !(dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))) {
+      struct pan_csf_tiler_oom_ctx *oom_ctx = batch->csf.tiler_oom_ctx.cpu;
+      if (oom_ctx) {
+         for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; i++)
+            oom_ctx->fbds[i].gpu = batch->framebuffer.gpu;
+      }
+      return;
+   }
+#endif
+
+   batch->csf.ir_fbds_emitted = true;
 
    struct pan_csf_tiler_oom_ctx *tiler_oom_ctx = batch->csf.tiler_oom_ctx.cpu;
    struct pan_fb_info alt_fb;
@@ -1443,7 +1472,7 @@ GENX(csf_emit_fragment_job)(struct panfrost_batch *batch,
 
    /* Use different framebuffer descriptor if incremental rendering was
     * triggered while tiling */
-   if (batch->draw_count > 0) {
+   if (batch->draw_count > 0 && batch->csf.ir_fbds_emitted) {
       struct cs_index counter = cs_reg32(b, 78);
       cs_load32_to(b, counter, cs_reg64(b, TILER_OOM_CTX_REG), 0);
       cs_wait_slot(b, PANFROST_SB_LS);
@@ -1982,6 +2011,28 @@ csf_emit_draw_id_register(struct panfrost_batch *batch, unsigned offset)
    return drawid;
 }
 
+#if PAN_ARCH >= 12
+static enum mali_idvs_shading_mode
+csf_idvs_shading_mode(struct panfrost_batch *batch)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
+   struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
+   if (ctx->csf.kbase_dvs_enabled && vs && fs &&
+       vs->info.vs.idvs && vs->info.vs.secondary_enable &&
+       !vs->info.writes_global &&
+       ctx->rasterizer && !ctx->rasterizer->base.rasterizer_discard &&
+       panfrost_fs_required(fs, ctx->blend, &ctx->pipe_framebuffer,
+                            ctx->depth_stencil))
+      return MALI_IDVS_SHADING_MODE_DEFERRED;
+#else
+   (void)batch;
+#endif
+   return MALI_IDVS_SHADING_MODE_EARLY;
+}
+#endif
+
 void
 GENX(csf_launch_draw)(struct panfrost_batch *batch,
                       const struct pipe_draw_info *info, unsigned drawid_offset,
@@ -1989,6 +2040,12 @@ GENX(csf_launch_draw)(struct panfrost_batch *batch,
                       unsigned vertex_count)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+
+   uint64_t draw_verts =
+      (uint64_t)draw->count * (uint64_t)MAX2(info->instance_count, 1u);
+   uint64_t total_verts = (uint64_t)batch->csf.vertex_count + draw_verts;
+   batch->csf.vertex_count =
+      total_verts > UINT32_MAX ? UINT32_MAX : (uint32_t)total_verts;
 
    csf_select_endpoint_sb(batch, PANFROST_SB_RENDER);
    struct cs_builder *b = batch->csf.cs.builder;
@@ -2015,7 +2072,7 @@ GENX(csf_launch_draw)(struct panfrost_batch *batch,
 
 #if PAN_ARCH >= 12
    cs_run_idvs2(b, flags_override, true, drawid,
-                MALI_IDVS_SHADING_MODE_EARLY);
+                csf_idvs_shading_mode(batch));
 #else
    cs_run_idvs(b, flags_override, true, cs_shader_res_sel(0, 0, 1, 0),
                cs_shader_res_sel(2, 2, 2, 0), drawid);
@@ -2029,6 +2086,8 @@ GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
                                const struct pipe_draw_indirect_info *indirect)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+
+   batch->csf.has_indirect = true;
 
    csf_select_endpoint_sb(batch, PANFROST_SB_RENDER);
    struct cs_builder *b = batch->csf.cs.builder;
@@ -2065,7 +2124,7 @@ GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
       cs_wait_slot(b, PANFROST_SB_LS);
 #if PAN_ARCH >= 12
       cs_run_idvs2(b, flags_override, true, drawid,
-                  MALI_IDVS_SHADING_MODE_EARLY);
+                   csf_idvs_shading_mode(batch));
 #else
       cs_run_idvs(b, flags_override, true, cs_shader_res_sel(0, 0, 1, 0),
                   cs_shader_res_sel(2, 2, 2, 0), drawid);
@@ -2138,6 +2197,8 @@ GENX(csf_launch_draw_fullscreen)(struct panfrost_batch *batch,
       emit_tiler_oom_context(b, batch);
       cs_vt_start(batch->csf.cs.builder, cs_now());
    }
+   if (batch->csf.vertex_count <= UINT32_MAX - 3u)
+      batch->csf.vertex_count += 3u;
 
    /* Build draw call. */
    uint64_t resources = panfrost_emit_resources(batch, MESA_SHADER_FRAGMENT);
@@ -2229,14 +2290,48 @@ csf_kbase_init_context(struct panfrost_context *ctx)
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    uint8_t prio = get_kbase_group_priority(ctx);
 
+   uint64_t dvs_buf = 0;
+   ctx->csf.kbase_dvs_bo = NULL;
+   ctx->csf.kbase_dvs_enabled = false;
+#if PAN_ARCH >= 12
+   /* 5th-Gen Valhall Deferred Vertex Shading (DVS): 6 pages per shader core
+    * matching vendor & PanVK layout (gpu_va | 6). Opt-out via
+    * PANFROST_KBASE_DVS=0/off/none, with graceful ENOTSUP fallback. */
+   const char *dvs_opt = getenv("PANFROST_KBASE_DVS");
+   bool want_dvs = !dvs_opt || (strcmp(dvs_opt, "0") != 0 &&
+                                strcmp(dvs_opt, "off") != 0 &&
+                                strcmp(dvs_opt, "none") != 0);
+   if (want_dvs) {
+      const uint32_t dvs_pages_per_core = 6;
+      const uint32_t cores =
+         MAX2(util_last_bit64(dev->kmod.dev->props.shader_present), 1);
+      const uint64_t dvs_size =
+         (uint64_t)(dvs_pages_per_core * cores + 1) * 4096;
+      ctx->csf.kbase_dvs_bo = panfrost_bo_create(
+         dev, dvs_size, PAN_BO_INVISIBLE, "DVS work buffer");
+      if (ctx->csf.kbase_dvs_bo) {
+         assert(!(ctx->csf.kbase_dvs_bo->ptr.gpu & 0xfff));
+         dvs_buf = ctx->csf.kbase_dvs_bo->ptr.gpu | dvs_pages_per_core;
+      }
+   }
+#endif
+
    ctx->csf.kbase_group =
-      kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, true, 0);
+      kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, true, dvs_buf);
+   if (!ctx->csf.kbase_group && dvs_buf && errno == ENOTSUP) {
+      panfrost_bo_unreference(ctx->csf.kbase_dvs_bo);
+      ctx->csf.kbase_dvs_bo = NULL;
+      dvs_buf = 0;
+      ctx->csf.kbase_group =
+         kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, true, 0);
+   }
    if (!ctx->csf.kbase_group && errno == ENOTSUP) {
       ctx->csf.kbase_group =
          kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, false, 0);
    }
    if (!ctx->csf.kbase_group)
       goto err_kbase_group;
+   ctx->csf.kbase_dvs_enabled = (dvs_buf != 0);
 
    ctx->csf.kbase_queue = kbase_csf_queue_create_in_group(
       dev->kmod.kbase_csf, ctx->csf.kbase_group, 0, 64 * 1024, prio);
@@ -2380,6 +2475,9 @@ err_kbase_queue:
    kbase_csf_group_unref(ctx->csf.kbase_group);
    ctx->csf.kbase_group = NULL;
 err_kbase_group:
+   panfrost_bo_unreference(ctx->csf.kbase_dvs_bo);
+   ctx->csf.kbase_dvs_bo = NULL;
+   ctx->csf.kbase_dvs_enabled = false;
    return -1;
 }
 #endif
@@ -2590,6 +2688,10 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
          kbase_csf_group_unref(ctx->csf.kbase_group);
          ctx->csf.kbase_group = NULL;
       }
+
+      panfrost_bo_unreference(ctx->csf.kbase_dvs_bo);
+      ctx->csf.kbase_dvs_bo = NULL;
+      ctx->csf.kbase_dvs_enabled = false;
 
       if (ctx->csf.kbase_heap) {
          kbase_kmod_heap_destroy(ctx->csf.kbase_heap);

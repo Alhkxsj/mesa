@@ -46,7 +46,9 @@
 #include "pipe/p_screen.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "dri_screen.h"
 #include "dri_util.h"
@@ -67,6 +69,9 @@ static struct loader_dri3_blit_context blit_context = {
 
 static void
 dri3_flush_present_events(struct loader_dri3_drawable *draw);
+
+static void
+dri3_flush_present_events_maybe(struct loader_dri3_drawable *draw);
 
 static struct loader_dri3_buffer *
 dri3_find_back_alloc(struct loader_dri3_drawable *draw);
@@ -335,15 +340,26 @@ dri3_kbase_execute_present_job(struct loader_dri3_drawable *draw,
                                  job->target_msc,
                                  job->divisor,
                                  job->remainder, 0, NULL);
-   xcb_discard_reply(draw->conn, cookie.sequence);
-
    if (job->region) {
       xcb_void_cookie_t rcookie =
          xcb_xfixes_destroy_region_checked(draw->conn, job->region);
       xcb_discard_reply(draw->conn, rcookie.sequence);
    }
 
-   xcb_flush(draw->conn);
+   if (job->options & XCB_PRESENT_OPTION_ASYNC) {
+      /* On SwapInterval=0 MAILBOX, pace the background worker to one in-flight
+       * PresentPixmap at a time so Termux:X11 releases the previous front
+       * buffer before the worker pops the next frame.  This prevents flooding
+       * X11 with all 4 backbuffers (which starved dri3_find_back into blocking
+       * on xcb_wait_for_special_event) and ensures PresentIdleNotify is already
+       * queued before kbase_presents_sent wakes the render-thread poll. */
+      xcb_generic_error_t *err = xcb_request_check(draw->conn, cookie);
+      free(err);
+   } else {
+      xcb_discard_reply(draw->conn, cookie.sequence);
+      xcb_flush(draw->conn);
+   }
+   p_atomic_inc(&draw->kbase_presents_sent);
 }
 
 static void *
@@ -612,6 +628,9 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->present_count = 0;
    memset(draw->gpu_fences, 0, sizeof(draw->gpu_fences));
    draw->gpu_fence_idx = 0;
+   draw->kbase_presents_sent = 0;
+   draw->kbase_presents_polled = 0;
+   draw->kbase_last_poll_ns = 0;
    mtx_init(&draw->mtx, mtx_plain);
    cnd_init(&draw->event_cnd);
 
@@ -943,7 +962,7 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
 
    if (!prefer_a_different) {
       /* Increase the likelyhood of reusing current buffer */
-      dri3_flush_present_events(draw);
+      dri3_flush_present_events_maybe(draw);
 
       /* Reuse current back buffer if it's idle */
       buffer = draw->buffers[draw->cur_back];
@@ -996,6 +1015,26 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
       if (prefer_a_different && best_id == -1 &&
           !draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)]->busy)
          best_id = current_back_id;
+
+      /* If poll throttling skipped draining X11 events above and no buffer
+       * looks idle yet, unconditionally drain once before blocking on XCB. */
+      if (best_id == -1 && draw->kbase_present && draw->swap_interval == 0) {
+         dri3_flush_present_events(draw);
+         for (b = 0; b < max_num; b++) {
+            int id = LOADER_DRI3_BACK_ID((b + current_back_id) % LOADER_DRI3_MAX_BACK);
+            buffer = draw->buffers[id];
+            if (buffer && !buffer->busy &&
+                (!prefer_a_different || id != current_back_id) &&
+                (best_id == -1 || buffer->last_swap > best_swap)) {
+               best_id = id;
+               best_swap = buffer->last_swap;
+            }
+         }
+         if (prefer_a_different && best_id == -1 &&
+             draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)] &&
+             !draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)]->busy)
+            best_id = current_back_id;
+      }
    } while (best_id == -1 && dri3_wait_for_event_locked(draw, NULL));
 
    if (best_id != -1)
@@ -1259,6 +1298,10 @@ dri3_flush_present_events(struct loader_dri3_drawable *draw)
    if (draw->has_event_waiter)
       return;
 
+   uint32_t kbase_sent = 0;
+   if (draw->kbase_present)
+      kbase_sent = p_atomic_read(&draw->kbase_presents_sent);
+
    if (draw->special_event) {
       xcb_generic_event_t    *ev;
 
@@ -1269,6 +1312,23 @@ dri3_flush_present_events(struct loader_dri3_drawable *draw)
             break;
       }
    }
+
+   if (draw->kbase_present) {
+      draw->kbase_presents_polled = kbase_sent;
+      draw->kbase_last_poll_ns = os_time_get_nano();
+   }
+}
+
+static void
+dri3_flush_present_events_maybe(struct loader_dri3_drawable *draw)
+{
+   if (draw->kbase_present && draw->swap_interval == 0 && !draw->first_init) {
+      uint32_t sent = p_atomic_read(&draw->kbase_presents_sent);
+      if (sent == draw->kbase_presents_polled &&
+          (os_time_get_nano() - draw->kbase_last_poll_ns) < 4000000)
+         return;
+   }
+   dri3_flush_present_events(draw);
 }
 
 /** loader_dri3_swap_buffers_msc
@@ -1396,7 +1456,7 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
          draw->cur_blit_source = LOADER_DRI3_FRONT_ID;
    }
 
-   dri3_flush_present_events(draw);
+   dri3_flush_present_events_maybe(draw);
 
    if (draw->type == LOADER_DRI3_DRAWABLE_WINDOW) {
       dri3_fence_reset(draw->conn, back);
@@ -2341,7 +2401,7 @@ dri3_update_drawable(struct loader_dri3_drawable *draw)
       else
          draw->window = draw->drawable;
    }
-   dri3_flush_present_events(draw);
+   dri3_flush_present_events_maybe(draw);
    mtx_unlock(&draw->mtx);
    return true;
 }

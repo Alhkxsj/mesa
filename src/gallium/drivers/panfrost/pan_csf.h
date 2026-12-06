@@ -93,6 +93,10 @@ struct panfrost_csf_batch {
    struct pan_ptr tiler_oom_ctx;
 
    struct mali_tiler_context_packed *pending_tiler_desc;
+
+   uint32_t vertex_count;
+   bool has_indirect;
+   bool ir_fbds_emitted;
 };
 
 struct panfrost_csf_context {
@@ -119,6 +123,8 @@ struct panfrost_csf_context {
    struct kbase_csf_group *kbase_group;
    struct kbase_csf_queue *kbase_queue;
    struct kbase_kmod_heap *kbase_heap;
+   struct panfrost_bo *kbase_dvs_bo;
+   bool kbase_dvs_enabled;
    uint64_t kbase_last_target;
    uint32_t kbase_last_flush_id;
 #endif
