@@ -797,6 +797,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->texture_buffer_offset_alignment = 64;
 
    caps->query_time_elapsed = caps->query_timestamp =
+      !panfrost_is_kbase(dev) &&
       dev->kmod.dev->props.gpu_can_query_timestamp &&
       dev->kmod.dev->props.timestamp_frequency != 0;
 
@@ -909,7 +910,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->supported_prim_modes =
    caps->supported_prim_modes_with_restart = modes;
 
-   caps->native_fence_fd = true;
+   caps->native_fence_fd = !panfrost_is_kbase(dev);
 
    caps->context_priority_mask = from_kmod_group_allow_priority_flags(
       dev->kmod.dev->props.allowed_group_priorities_mask);

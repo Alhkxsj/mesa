@@ -15,6 +15,9 @@
 #include "util/os_time.h"
 #include "util/u_inlines.h"
 #include "kmod/pan_kmod.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_csf.h"
+#endif
 
 void
 panfrost_fence_reference(struct pipe_screen *pscreen,
@@ -25,7 +28,15 @@ panfrost_fence_reference(struct pipe_screen *pscreen,
    struct pipe_fence_handle *old = *ptr;
 
    if (pipe_reference(&old->reference, &fence->reference)) {
-      pan_kmod_sync_destroy(dev->kmod.dev, old->syncobj);
+#ifdef HAVE_PAN_KMOD_KBASE
+      if (panfrost_is_kbase(dev)) {
+         if (old->kbase_queue)
+            kbase_csf_queue_unref(old->kbase_queue);
+      } else
+#endif
+      {
+         pan_kmod_sync_destroy(dev->kmod.dev, old->syncobj);
+      }
       free(old);
    }
 
@@ -41,6 +52,28 @@ panfrost_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
 
    if (fence->signaled)
       return true;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (!fence->kbase_queue || !fence->kbase_target) {
+         fence->signaled = true;
+         return true;
+      }
+
+      uint64_t abs_timeout;
+      if (timeout == 0)
+         abs_timeout = 0;
+      else if (timeout == OS_TIMEOUT_INFINITE)
+         abs_timeout = UINT64_MAX;
+      else
+         abs_timeout = os_time_get_absolute_timeout(timeout);
+
+      ret = kbase_csf_wait(&fence->kbase_queue, 1, &fence->kbase_target,
+                           abs_timeout);
+      fence->signaled = (ret > 0 || (ret < 0 && errno == ECANCELED));
+      return fence->signaled;
+   }
+#endif
 
    uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
    if (abs_timeout == OS_TIMEOUT_INFINITE)
@@ -58,6 +91,11 @@ panfrost_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
 {
    struct panfrost_device *dev = pan_device(screen);
    int fd = -1;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev))
+      return -1;
+#endif
 
    pan_kmod_sync_export_file(dev->kmod.dev, f->syncobj, &fd);
    return fd;
@@ -111,6 +149,25 @@ panfrost_fence_create(struct panfrost_context *ctx)
 {
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    int fd = -1, ret;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      struct pipe_fence_handle *f = calloc(1, sizeof(*f));
+      if (!f)
+         return NULL;
+
+      pipe_reference_init(&f->reference, 1);
+      if (ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0) {
+         kbase_csf_queue_ref(ctx->csf.kbase_queue);
+         f->kbase_queue = ctx->csf.kbase_queue;
+         f->kbase_target = ctx->csf.kbase_last_target;
+      } else {
+         f->signaled = true;
+      }
+
+      return f;
+   }
+#endif
 
    /* Snapshot the last rendering out fence. We'd rather have another
     * syncobj instead of a sync file, but this is all we get.

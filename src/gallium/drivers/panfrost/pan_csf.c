@@ -20,9 +20,26 @@
 #include "pan_trace.h"
 #include "panfrost_tracepoints.h"
 
+#ifdef HAVE_PAN_KMOD_KBASE
+#include <unistd.h>
+#include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
+#include "util/libsync.h"
+#endif
+
 #if PAN_ARCH < 10
 #error "CSF helpers are only used for gen >= 10"
 #endif
+
+static const struct drm_panthor_csif_info *
+csf_get_csif_props(const struct panfrost_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev))
+      return &dev->kmod.kbase_csif;
+#endif
+   return panthor_kmod_get_csif_props(dev->kmod.dev);
+}
 
 static struct cs_buffer
 csf_alloc_cs_buffer(void *cookie)
@@ -270,7 +287,7 @@ csf_oom_handler_init(struct panfrost_context *ctx)
    struct panfrost_bo *cs_bo = NULL, *reg_save_bo = NULL;
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    const struct drm_panthor_csif_info *csif_info =
-      panthor_kmod_get_csif_props(dev->kmod.dev);
+      csf_get_csif_props(dev);
 
    cs_bo =
       panfrost_bo_create(dev, 4096, 0, "Temporary CS buffer");
@@ -481,7 +498,7 @@ GENX(csf_init_batch)(struct panfrost_batch *batch)
       return -1;
 
    const struct drm_panthor_csif_info *csif_info =
-      panthor_kmod_get_csif_props(dev->kmod.dev);
+      csf_get_csif_props(dev);
 
    const struct cs_builder_conf conf = {
       .nr_registers = csif_info->cs_reg_count,
@@ -785,13 +802,25 @@ static enum pipe_reset_status
 csf_sync_ctx_state(struct panfrost_context *ctx)
 {
    struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+   if (!ctx->csf.is_init)
+      return PIPE_NO_RESET;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (kbase_csf_context_status_fast(dev->kmod.kbase_csf) < 0) {
+         update_reset_status(ctx, PIPE_GUILTY_CONTEXT_RESET);
+         return PIPE_GUILTY_CONTEXT_RESET;
+      }
+      update_reset_status(ctx, PIPE_NO_RESET);
+      return PIPE_NO_RESET;
+   }
+#endif
+
    struct drm_panthor_group_get_state state = {
       .group_handle = ctx->csf.group_handle,
    };
    int ret;
-
-   if (!ctx->csf.is_init)
-      return PIPE_NO_RESET;
 
    ret = pan_kmod_ioctl(panfrost_device_fd(dev),
                         DRM_IOCTL_PANTHOR_GROUP_GET_STATE, &state);
@@ -899,6 +928,98 @@ csf_submit_wait_and_dump(struct panfrost_batch *batch,
    }
 }
 
+#ifdef HAVE_PAN_KMOD_KBASE
+static int
+csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
+                        uint32_t cs_size, bool init_sb_state,
+                        uint64_t *out_target)
+{
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   const struct drm_panthor_csif_info *csif = csf_get_csif_props(dev);
+   uint64_t ring_buf[64] = {0};
+   struct cs_buffer ring_cs = {
+      .cpu = ring_buf,
+      .gpu = 0,
+      .capacity = ARRAY_SIZE(ring_buf),
+   };
+   const struct cs_builder_conf bconf = {
+      .nr_registers = csif->cs_reg_count,
+      .nr_kernel_registers = MAX2(csif->unpreserved_cs_reg_count, 4),
+      .ls_sb_slot = PANFROST_SB_LS,
+   };
+   struct cs_builder b;
+   cs_builder_init(&b, &bconf, ring_cs);
+
+#if PAN_ARCH >= 11
+   /* Keep v11+ scoreboard selectors aligned with Panfrost's slot layout on
+    * every ring entry (init_sb_state kept for future per-submit elision). */
+   (void)init_sb_state;
+   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT,
+                      PANFROST_SB_RENDER);
+   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT,
+                      1u << PANFROST_SB_RENDER);
+   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_OTHER,
+                      PANFROST_SB_LS);
+   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_DEFERRED,
+                      PANFROST_SB_DEFERRED);
+#else
+   (void)init_sb_state;
+#endif
+
+   uint8_t sreg = (bconf.nr_registers - bconf.nr_kernel_registers - 4) & ~1u;
+   struct cs_index addr64 = cs_reg64(&b, sreg);
+   struct cs_index val32 = cs_reg32(&b, sreg + 2);
+   struct cs_index val64 = cs_reg64(&b, sreg + 2);
+
+   cs_move32_to(&b, val32, kbase_csf_context_flush_id(dev->kmod.kbase_csf));
+   cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
+                   cs_defer(0, PANFROST_SB_LS));
+   cs_wait_slot(&b, PANFROST_SB_LS);
+
+   cs_move64_to(&b, addr64, cs_start);
+   cs_move32_to(&b, val32, cs_size);
+   cs_call(&b, addr64, val32);
+
+   cs_wait_slots(&b, BITFIELD_MASK(8));
+
+   cs_move64_to(&b, addr64, kbase_csf_queue_seqno_va(ctx->csf.kbase_queue));
+   cs_move64_to(&b, val64, 1);
+   cs_sync64_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val64, addr64,
+                 cs_defer(0, PANFROST_SB_DEFERRED));
+   cs_wait_slot(&b, PANFROST_SB_DEFERRED);
+   cs_end(&b);
+
+   if (!cs_is_valid(&b)) {
+      cs_builder_fini(&b);
+      return EINVAL;
+   }
+
+   uint32_t ring_size = cs_root_chunk_size(&b);
+   cs_builder_fini(&b);
+
+   uint64_t target = ctx->csf.kbase_last_target + 1;
+   struct kbase_csf_submit_entry entry = {
+      .queue = ctx->csf.kbase_queue,
+      .commands = ring_buf,
+      .size = ring_size,
+      .target = target,
+   };
+   if (kbase_csf_submit(&entry, 1)) {
+      int err = errno ? errno : EIO;
+      ctx->csf.kbase_last_target =
+         kbase_csf_queue_published_target(ctx->csf.kbase_queue);
+      return err;
+   }
+
+   ctx->csf.kbase_last_target = target;
+   if (out_target)
+      *out_target = target;
+   return 0;
+}
+#endif
+
 int
 GENX(csf_submit_batch)(struct panfrost_batch *batch)
 {
@@ -915,6 +1036,79 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
    uint32_t cs_size = cs_root_chunk_size(batch->csf.cs.builder);
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      uint64_t target = 0;
+
+      if (ctx->in_sync_fd >= 0) {
+         sync_wait(ctx->in_sync_fd, -1);
+         close(ctx->in_sync_fd);
+         ctx->in_sync_fd = -1;
+      }
+
+      if (!ctx->is_noop)
+         ret = csf_kbase_submit_stream(ctx, cs_start, cs_size, false, &target);
+
+      if (!ret && !ctx->is_noop) {
+         if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+            ASSERTED int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                                               &target, UINT64_MAX);
+            assert(wret > 0);
+
+            struct pan_csf_tiler_oom_ctx *tiler_oom_ctx =
+               batch->csf.tiler_oom_ctx.cpu;
+            if (tiler_oom_ctx != NULL && tiler_oom_ctx->counter > 0) {
+               perf_debug(ctx, "Incremental rendering was triggered %i time(s)",
+                          tiler_oom_ctx->counter);
+            }
+
+            bool crash = (dev->debug & PAN_DBG_SYNC) &&
+                         *((uint64_t *)batch->csf.cs.state.cpu) != 0;
+
+            if (dev->debug & PAN_DBG_TRACE) {
+               uint32_t regs[256] = {0};
+               pandecode_interpret_cs(dev->decode_ctx, cs_start, cs_size,
+                                      panfrost_device_gpu_id(dev), regs);
+               if (dev->debug & PAN_DBG_DUMP)
+                  pandecode_dump_mappings(dev->decode_ctx);
+            }
+
+            if (crash) {
+               mesa_loge("Incomplete job or timeout\n");
+               abort();
+            }
+         }
+
+         assert(batch->invisible_pool.bos.size == 0);
+
+         util_dynarray_foreach(&batch->pool.bos, struct panfrost_bo *, bo)
+            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target);
+
+         util_dynarray_foreach(&batch->csf.cs_chunk_pool.bos,
+                               struct panfrost_bo *, bo)
+            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target);
+
+         util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
+            unsigned i =
+               ptr - util_dynarray_element(&batch->bos, pan_bo_access, 0);
+            pan_bo_access flags = *ptr;
+
+            if (!flags)
+               continue;
+
+            struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+            panfrost_context_report_bo_access(ctx, bo, flags);
+            panfrost_bo_record_kbase_sync(bo, ctx->csf.kbase_queue, target);
+         }
+      } else if (ret) {
+         csf_check_ctx_state_and_reinit(batch->ctx);
+      }
+
+      return ret;
+   }
+#endif
+
    uint32_t vm_sync_handle = panthor_kmod_vm_sync_handle(dev->kmod.vm);
    struct util_dynarray syncops;
 
@@ -1950,6 +2144,181 @@ get_device_reset_status(struct pipe_context *pctx)
    return reset_status;
 }
 
+#ifdef HAVE_PAN_KMOD_KBASE
+static uint8_t
+get_kbase_group_priority(struct panfrost_context *ctx)
+{
+   if (ctx->flags & PIPE_CONTEXT_REALTIME_PRIORITY)
+      return 3;
+   else if (ctx->flags & PIPE_CONTEXT_HIGH_PRIORITY)
+      return 0;
+   else if (ctx->flags & PIPE_CONTEXT_LOW_PRIORITY)
+      return 2;
+
+   return 1;
+}
+
+static int
+csf_kbase_init_context(struct panfrost_context *ctx)
+{
+   struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   uint8_t prio = get_kbase_group_priority(ctx);
+
+   ctx->csf.kbase_group =
+      kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, true, 0);
+   if (!ctx->csf.kbase_group && errno == ENOTSUP) {
+      ctx->csf.kbase_group =
+         kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, false, 0);
+   }
+   if (!ctx->csf.kbase_group)
+      goto err_kbase_group;
+
+   ctx->csf.kbase_queue = kbase_csf_queue_create_in_group(
+      dev->kmod.kbase_csf, ctx->csf.kbase_group, 0, 64 * 1024, prio);
+   if (!ctx->csf.kbase_queue)
+      goto err_kbase_queue;
+
+   uint32_t mem_group = 0;
+   uint32_t prod_id = panfrost_device_gpu_prod_id(dev);
+   if ((prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) &&
+       access("/sys/devices/platform/mgm", F_OK) == 0)
+      mem_group = 6;
+
+   uint32_t chunk_size = screen->csf_tiler_heap.chunk_size;
+   uint32_t initial_chunks = screen->csf_tiler_heap.initial_chunks;
+   uint32_t max_chunks = screen->csf_tiler_heap.max_chunks;
+
+   ctx->csf.kbase_heap = kbase_kmod_heap_create(
+      dev->kmod.dev, dev->kmod.vm, chunk_size, initial_chunks, max_chunks,
+      65535, mem_group, true);
+   if (!ctx->csf.kbase_heap && mem_group != 0) {
+      ctx->csf.kbase_heap = kbase_kmod_heap_create(
+         dev->kmod.dev, dev->kmod.vm, chunk_size, initial_chunks, max_chunks,
+         65535, 0, true);
+   }
+   if (!ctx->csf.kbase_heap) {
+      ctx->csf.kbase_heap = kbase_kmod_heap_create(
+         dev->kmod.dev, dev->kmod.vm, chunk_size, initial_chunks, max_chunks,
+         65535, 0, false);
+   }
+   if (!ctx->csf.kbase_heap)
+      goto err_kbase_heap;
+
+   uint64_t first_chunk_va = kbase_kmod_heap_first_chunk(ctx->csf.kbase_heap);
+   uint64_t heap_ctx_va = kbase_kmod_heap_context(ctx->csf.kbase_heap);
+
+   ctx->csf.heap.desc_bo =
+      panfrost_bo_create(dev, pan_size(TILER_HEAP), 0, "Tiler Heap");
+   if (!ctx->csf.heap.desc_bo)
+      goto err_kbase_heap_desc_bo;
+
+   pan_cast_and_pack(ctx->csf.heap.desc_bo->ptr.cpu, TILER_HEAP, heap) {
+      heap.size = chunk_size;
+      heap.base = first_chunk_va;
+      heap.bottom = heap.base + 64;
+      heap.top = heap.base + heap.size;
+   }
+
+   ctx->csf.tmp_geom_bo = panfrost_bo_create(
+      dev, POSITION_FIFO_SIZE, PAN_BO_INVISIBLE, "Temporary Geometry buffer");
+   if (!ctx->csf.tmp_geom_bo)
+      goto err_kbase_tmp_geom_bo;
+
+   struct panfrost_bo *cs_bo =
+      panfrost_bo_create(dev, 4096, 0, "Temporary CS buffer");
+   if (!cs_bo)
+      goto err_kbase_cs_bo;
+
+   if (csf_oom_handler_init(ctx))
+      goto err_kbase_oom;
+
+   struct cs_buffer init_buffer = {
+      .cpu = cs_bo->ptr.cpu,
+      .gpu = cs_bo->ptr.gpu,
+      .capacity = panfrost_bo_size(cs_bo) / sizeof(uint64_t),
+   };
+   const struct drm_panthor_csif_info *csif_info = csf_get_csif_props(dev);
+   const struct cs_builder_conf bconf = {
+      .nr_registers = csif_info->cs_reg_count,
+      .nr_kernel_registers = MAX2(csif_info->unpreserved_cs_reg_count, 4),
+      .ls_sb_slot = 0,
+   };
+   struct cs_builder b;
+   cs_builder_init(&b, &bconf, init_buffer);
+   struct cs_index heap = cs_reg64(&b, 72);
+   cs_move64_to(&b, heap, heap_ctx_va);
+   cs_heap_set(&b, heap);
+
+   struct cs_index addr_reg = cs_reg64(&b, 86);
+   struct cs_index length_reg = cs_reg32(&b, 88);
+   cs_move64_to(&b, addr_reg, ctx->csf.tiler_oom_handler.cs_bo->ptr.gpu);
+   cs_move32_to(&b, length_reg, ctx->csf.tiler_oom_handler.length);
+   cs_set_exception_handler(&b, MALI_CS_EXCEPTION_TYPE_TILER_OOM,
+                            addr_reg, length_reg);
+
+   assert(cs_is_valid(&b));
+   cs_end(&b);
+
+   uint64_t cs_start = cs_root_chunk_gpu_addr(&b);
+   uint32_t cs_size = cs_root_chunk_size(&b);
+   cs_builder_fini(&b);
+
+   uint64_t target = 0;
+   int ret = csf_kbase_submit_stream(ctx, cs_start, cs_size, true, &target);
+
+   if (dev->debug & PAN_DBG_TRACE) {
+      uint32_t regs[256] = {0};
+      pandecode_interpret_cs(dev->decode_ctx, cs_start, cs_size,
+                             panfrost_device_gpu_id(dev), regs);
+   }
+
+   if (ret)
+      goto err_kbase_submit;
+
+   int wret =
+      kbase_csf_wait(&ctx->csf.kbase_queue, 1, &target, UINT64_MAX);
+   if (wret <= 0) {
+      mesa_loge("panfrost: kbase CSF init wait failed (ret=%d, errno=%d)\n",
+                wret, errno);
+      goto err_kbase_submit;
+   }
+
+   panfrost_bo_unreference(cs_bo);
+
+   ctx->csf.reset_status = PIPE_NO_RESET;
+   ctx->base.get_device_reset_status = get_device_reset_status;
+   ctx->csf.is_init = true;
+   return 0;
+
+err_kbase_submit:
+   panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
+   panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
+   ctx->csf.tiler_oom_handler.cs_bo = NULL;
+   ctx->csf.tiler_oom_handler.save_bo = NULL;
+err_kbase_oom:
+   panfrost_bo_unreference(cs_bo);
+err_kbase_cs_bo:
+   panfrost_bo_unreference(ctx->csf.tmp_geom_bo);
+   ctx->csf.tmp_geom_bo = NULL;
+err_kbase_tmp_geom_bo:
+   panfrost_bo_unreference(ctx->csf.heap.desc_bo);
+   ctx->csf.heap.desc_bo = NULL;
+err_kbase_heap_desc_bo:
+   kbase_kmod_heap_destroy(ctx->csf.kbase_heap);
+   ctx->csf.kbase_heap = NULL;
+err_kbase_heap:
+   kbase_csf_queue_stop(ctx->csf.kbase_queue);
+   kbase_csf_queue_unref(ctx->csf.kbase_queue);
+   ctx->csf.kbase_queue = NULL;
+err_kbase_queue:
+   kbase_csf_group_unref(ctx->csf.kbase_group);
+   ctx->csf.kbase_group = NULL;
+err_kbase_group:
+   return -1;
+}
+#endif
+
 int
 GENX(csf_init_context)(struct panfrost_context *ctx)
 {
@@ -1957,6 +2326,12 @@ GENX(csf_init_context)(struct panfrost_context *ctx)
 
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
    struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev))
+      return csf_kbase_init_context(ctx);
+#endif
+
    struct drm_panthor_queue_create qc[] = {{
       .priority = 1,
       .ringbuf_size = 64 * 1024,
@@ -2043,7 +2418,7 @@ GENX(csf_init_context)(struct panfrost_context *ctx)
       .capacity = panfrost_bo_size(cs_bo) / sizeof(uint64_t),
    };
    const struct drm_panthor_csif_info *csif_info =
-      panthor_kmod_get_csif_props(dev->kmod.dev);
+      csf_get_csif_props(dev);
    const struct cs_builder_conf bconf = {
       .nr_registers = csif_info->cs_reg_count,
       .nr_kernel_registers = MAX2(csif_info->unpreserved_cs_reg_count, 4),
@@ -2128,6 +2503,48 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
       return;
 
    struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0) {
+         int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                                   &ctx->csf.kbase_last_target,
+                                   UINT64_MAX);
+         if (wret <= 0)
+            mesa_loge("panfrost: kbase CSF cleanup wait failed (ret=%d, errno=%d)\n",
+                      wret, errno);
+      }
+
+      if (ctx->csf.kbase_queue) {
+         kbase_csf_queue_stop(ctx->csf.kbase_queue);
+         kbase_csf_queue_unref(ctx->csf.kbase_queue);
+         ctx->csf.kbase_queue = NULL;
+      }
+
+      if (ctx->csf.kbase_group) {
+         kbase_csf_group_unref(ctx->csf.kbase_group);
+         ctx->csf.kbase_group = NULL;
+      }
+
+      if (ctx->csf.kbase_heap) {
+         kbase_kmod_heap_destroy(ctx->csf.kbase_heap);
+         ctx->csf.kbase_heap = NULL;
+      }
+
+      panfrost_bo_unreference(ctx->csf.tmp_geom_bo);
+      panfrost_bo_unreference(ctx->csf.heap.desc_bo);
+      panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
+      panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
+      ctx->csf.tmp_geom_bo = NULL;
+      ctx->csf.heap.desc_bo = NULL;
+      ctx->csf.tiler_oom_handler.cs_bo = NULL;
+      ctx->csf.tiler_oom_handler.save_bo = NULL;
+      ctx->csf.kbase_last_target = 0;
+      ctx->csf.is_init = false;
+      return;
+   }
+#endif
+
    struct drm_panthor_tiler_heap_destroy thd = {
       .handle = ctx->csf.heap.handle,
    };

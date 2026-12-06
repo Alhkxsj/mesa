@@ -39,6 +39,9 @@
 #define PAN_BO_SHAREABLE (1 << 5)
 
 struct panfrost_device;
+#ifdef HAVE_PAN_KMOD_KBASE
+struct kbase_csf_queue;
+#endif
 
 struct panfrost_bo {
    /* Must be first for casting */
@@ -79,6 +82,13 @@ struct panfrost_bo {
 
    /* Lock used to protect concurrent access to flags and label. */
    simple_mtx_t lock;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct {
+      struct kbase_csf_queue *queue;
+      uint64_t target;
+   } kbase_sync;
+#endif
 };
 
 static inline size_t
@@ -101,13 +111,14 @@ struct panfrost_bo *panfrost_bo_from_kmod_bo(struct panfrost_device *dev,
  * Waiting is always done for writers, but if wait_readers is set then readers
  * are also waited for.
  */
-static inline bool
-panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns, bool wait_readers)
-{
-   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+bool panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns,
+                      bool wait_readers);
 
-   return pan_kmod_bo_wait(bo->kmod_bo, timeout_ns, !wait_readers);
-}
+#ifdef HAVE_PAN_KMOD_KBASE
+void panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
+                                   struct kbase_csf_queue *queue,
+                                   uint64_t target);
+#endif
 
 void panfrost_bo_reference(struct panfrost_bo *bo);
 void panfrost_bo_unreference(struct panfrost_bo *bo);

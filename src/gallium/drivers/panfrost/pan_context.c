@@ -32,6 +32,9 @@
 #include "compiler/pan_compiler.h"
 #include "compiler/nir/nir_serialize.h"
 #include "kmod/pan_kmod.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_csf.h"
+#endif
 #include "decode.h"
 #include "pan_blitter.h"
 #include "pan_device.h"
@@ -632,13 +635,15 @@ panfrost_destroy(struct pipe_context *pipe)
 
    util_dynarray_fini(&panfrost->global_buffers);
 
-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->in_sync_obj);
+   if (!panfrost_is_kbase(dev))
+      pan_kmod_sync_destroy(dev->kmod.dev, panfrost->in_sync_obj);
    if (panfrost->in_sync_fd != -1) {
       close(panfrost->in_sync_fd);
       panfrost->in_sync_fd = -1;
    }
 
-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
+   if (!panfrost_is_kbase(dev))
+      pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
    ralloc_free(pipe);
 }
 
@@ -1038,6 +1043,18 @@ panfrost_fence_server_sync(struct pipe_context *pctx,
    int fd = -1;
    assert(!value);
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (f && f->kbase_queue && f->kbase_target) {
+         ret = kbase_csf_wait(&f->kbase_queue, 1, &f->kbase_target, UINT64_MAX);
+         if (ret <= 0)
+            mesa_loge("panfrost: kbase fence_server_sync wait failed (ret=%d, errno=%d)\n",
+                      ret, errno);
+      }
+      return;
+   }
+#endif
+
    ret = pan_kmod_sync_export_file(dev->kmod.dev, f->syncobj, &fd);
    assert(!ret);
 
@@ -1078,13 +1095,15 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    int ret;
 
-   /* Create a syncobj in a signaled state. Will be updated to point to the
-    * last queued job out_sync every time we submit a new job.
-    */
-   ret = pan_kmod_sync_create(dev->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx->syncobj);
-   if (ret) {
-      ralloc_free(ctx);
-      return NULL;
+   if (!panfrost_is_kbase(dev)) {
+      /* Create a syncobj in a signaled state. Will be updated to point to the
+       * last queued job out_sync every time we submit a new job.
+       */
+      ret = pan_kmod_sync_create(dev->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx->syncobj);
+      if (ret) {
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
 
    gallium->screen = screen;
@@ -1187,8 +1206,10 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */
    ctx->in_sync_fd = -1;
-   ret = pan_kmod_sync_create(dev->kmod.dev, 0, &ctx->in_sync_obj);
-   assert(!ret);
+   if (!panfrost_is_kbase(dev)) {
+      ret = pan_kmod_sync_create(dev->kmod.dev, 0, &ctx->in_sync_obj);
+      assert(!ret);
+   }
 
    ctx->printf.bo =
       panfrost_bo_create(dev, PAN_PRINTF_BUFFER_SIZE, 0, "Printf Buffer");

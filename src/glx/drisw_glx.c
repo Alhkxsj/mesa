@@ -620,7 +620,15 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
 
    /* this is only relevant if zink bits are set */
    glx_driver &= (GLX_DRIVER_ZINK_INFER | GLX_DRIVER_ZINK_YES);
-   const char *driver = glx_driver && !kopper_disable ? "zink" : "swrast";
+   const bool use_zink = glx_driver && !kopper_disable;
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+   const bool kbase_panfrost =
+      !use_zink && kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost");
+   const char *driver = use_zink ? "zink" :
+                        kbase_panfrost ? "panfrost" : "swrast";
 
    psc = calloc(1, sizeof *psc);
    if (psc == NULL)

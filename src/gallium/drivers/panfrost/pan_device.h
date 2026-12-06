@@ -25,6 +25,9 @@
 #include "pan_util.h"
 
 #include "kmod/pan_kmod.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "drm-uapi/panthor_drm.h"
+#endif
 
 #include <genxml/gen_macros.h>
 
@@ -59,6 +62,9 @@ extern "C" {
 #define NR_BO_CACHE_BUCKETS (MAX_BO_CACHE_BUCKET - MIN_BO_CACHE_BUCKET + 1)
 
 struct panfrost_precomp_cache;
+#ifdef HAVE_PAN_KMOD_KBASE
+struct kbase_csf_context;
+#endif
 
 struct panfrost_device {
    /* For ralloc */
@@ -71,6 +77,11 @@ struct panfrost_device {
 
       /* VM attached to this device. */
       struct pan_kmod_vm *vm;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+      struct kbase_csf_context *kbase_csf;
+      struct drm_panthor_csif_info kbase_csif;
+#endif
    } kmod;
 
    /* For pandecode */
@@ -160,6 +171,16 @@ struct panfrost_device {
 
    struct panfrost_precomp_cache *precomp_cache;
 };
+
+static inline bool
+panfrost_is_kbase(const struct panfrost_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kmod.kbase_csf != NULL;
+#else
+   return false;
+#endif
+}
 
 static inline int
 panfrost_device_fd(const struct panfrost_device *dev)

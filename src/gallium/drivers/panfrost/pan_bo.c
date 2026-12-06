@@ -20,6 +20,11 @@
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_csf.h"
+#include "util/os_time.h"
+#endif
+
 /* This file implements a userspace BO cache. Allocating and freeing
  * GPU-visible buffers is very expensive, and even the extra kernel roundtrips
  * adds more work than we would like at this point. So caching BOs in userspace
@@ -125,9 +130,37 @@ panfrost_bo_free(struct panfrost_bo *bo)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
 
+   struct panfrost_device *dev = bo->dev;
    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
-   struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+   struct pan_kmod_vm *vm = dev->kmod.vm;
    uint64_t gpu_va = bo->ptr.gpu;
+   enum pan_kmod_vm_op_mode unmap_mode =
+      PAN_KMOD_VM_OP_MODE_DEFER_TO_NEXT_IDLE_POINT;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      struct kbase_csf_queue *q = NULL;
+      uint64_t target = 0;
+
+      simple_mtx_lock(&bo->lock);
+      q = bo->kbase_sync.queue;
+      target = bo->kbase_sync.target;
+      bo->kbase_sync.queue = NULL;
+      bo->kbase_sync.target = 0;
+      simple_mtx_unlock(&bo->lock);
+
+      if (q) {
+         if (target) {
+            int wret = kbase_csf_wait(&q, 1, &target, UINT64_MAX);
+            if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
+               mesa_loge("panfrost: kbase BO free wait failed (ret=%d, errno=%d)\n",
+                         wret, errno);
+         }
+         kbase_csf_queue_unref(q);
+      }
+      unmap_mode = PAN_KMOD_VM_OP_MODE_IMMEDIATE;
+   }
+#endif
 
    /* reset_bo_slot() will undo the poisoning done in simple_mtx_destroy(), but
     * we need it for the valgrind annotation.
@@ -146,8 +179,7 @@ panfrost_bo_free(struct panfrost_bo *bo)
          },
    };
 
-   ASSERTED int ret = pan_kmod_vm_bind(
-      vm, PAN_KMOD_VM_OP_MODE_DEFER_TO_NEXT_IDLE_POINT, &vm_op, 1);
+   ASSERTED int ret = pan_kmod_vm_bind(vm, unmap_mode, &vm_op, 1);
    assert(!ret);
 
    pan_kmod_bo_put(kmod_bo);
@@ -506,6 +538,7 @@ panfrost_bo_import(struct panfrost_device *dev, int fd)
 
       bo->ptr.gpu = vm_op.va.start;
       bo->flags = PAN_BO_SHARED;
+      simple_mtx_init(&bo->lock, mtx_plain);
       p_atomic_set(&bo->refcnt, 1);
 
       /* mmap imported BOs when PAN_MESA_DEBUG=dump */
@@ -560,6 +593,97 @@ panfrost_bo_from_kmod_bo(struct panfrost_device *dev,
    assert(bo->kmod_bo == kmod_bo);
 
    return bo;
+}
+
+#ifdef HAVE_PAN_KMOD_KBASE
+void
+panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
+                               struct kbase_csf_queue *queue,
+                               uint64_t target)
+{
+   if (!bo || !queue || !target)
+      return;
+
+   struct kbase_csf_queue *old_q = NULL;
+   uint64_t old_target = 0;
+
+   simple_mtx_lock(&bo->lock);
+   if (bo->kbase_sync.queue == queue) {
+      bo->kbase_sync.target = MAX2(bo->kbase_sync.target, target);
+      simple_mtx_unlock(&bo->lock);
+      return;
+   }
+
+   kbase_csf_queue_ref(queue);
+   old_q = bo->kbase_sync.queue;
+   old_target = bo->kbase_sync.target;
+   bo->kbase_sync.queue = queue;
+   bo->kbase_sync.target = target;
+   simple_mtx_unlock(&bo->lock);
+
+   if (old_q) {
+      if (old_target) {
+         int wret = kbase_csf_wait(&old_q, 1, &old_target, UINT64_MAX);
+         if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
+            mesa_loge("panfrost: kbase BO cross-queue sync wait failed (ret=%d, errno=%d)\n",
+                      wret, errno);
+      }
+      kbase_csf_queue_unref(old_q);
+   }
+}
+#endif
+
+bool
+panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns, bool wait_readers)
+{
+   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(bo->dev)) {
+      struct kbase_csf_queue *q = NULL;
+      uint64_t target = 0;
+
+      simple_mtx_lock(&bo->lock);
+      q = bo->kbase_sync.queue;
+      target = bo->kbase_sync.target;
+      if (!q || !target) {
+         simple_mtx_unlock(&bo->lock);
+         return true;
+      }
+      kbase_csf_queue_ref(q);
+      simple_mtx_unlock(&bo->lock);
+
+      uint64_t abs_timeout;
+      if (timeout_ns <= 0)
+         abs_timeout = 0;
+      else if (timeout_ns == INT64_MAX)
+         abs_timeout = UINT64_MAX;
+      else
+         abs_timeout = os_time_get_absolute_timeout((uint64_t)timeout_ns);
+
+      int ret = kbase_csf_wait(&q, 1, &target, abs_timeout);
+      if (ret > 0 || (ret < 0 && errno == ECANCELED)) {
+         struct kbase_csf_queue *drop_q = NULL;
+
+         simple_mtx_lock(&bo->lock);
+         if (bo->kbase_sync.queue == q && bo->kbase_sync.target == target) {
+            drop_q = bo->kbase_sync.queue;
+            bo->kbase_sync.queue = NULL;
+            bo->kbase_sync.target = 0;
+         }
+         simple_mtx_unlock(&bo->lock);
+
+         if (drop_q)
+            kbase_csf_queue_unref(drop_q);
+         kbase_csf_queue_unref(q);
+         return true;
+      }
+      kbase_csf_queue_unref(q);
+      return false;
+   }
+#endif
+
+   return pan_kmod_bo_wait(bo->kmod_bo, timeout_ns, !wait_readers);
 }
 
 const char *

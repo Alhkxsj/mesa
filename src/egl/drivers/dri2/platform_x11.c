@@ -1235,6 +1235,7 @@ dri2_initialize_x11(_EGLDisplay *disp)
 
    dri2_detect_swrast_kopper(disp);
 
+   bool kbase_panfrost = false;
 #ifdef HAVE_LIBDRM
    /* If LIBGL_KOPPER_DRI2 is enabled, skip the X11 render device checks.
     * We're going to enable Zink anyway.
@@ -1244,15 +1245,32 @@ dri2_initialize_x11(_EGLDisplay *disp)
       /* the status here is ignored for zink-with-kopper and swrast,
        * otherwise return whatever error/fallback status as failure
        */
-      if (!status && !dri2_dpy->kopper && !disp->Options.ForceSoftware)
-         return EGL_FALSE;
+      if (!status && !dri2_dpy->kopper && !disp->Options.ForceSoftware) {
+         const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+         if (!kbase_dev)
+            kbase_dev = getenv("PANVK_KBASE_DEVICE");
+         const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+         if (kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost")) {
+            char *drv = strdup("panfrost");
+            if (!drv)
+               return EGL_FALSE;
+            free(dri2_dpy->driver_name);
+            dri2_dpy->driver_name = drv;
+            dri2_dpy->swrast_not_kms = true;
+            dri2_dpy->fd_render_gpu = -1;
+            dri2_dpy->fd_display_gpu = -1;
+            kbase_panfrost = true;
+         } else {
+            return EGL_FALSE;
+         }
+      }
    }
 #endif
 
    if (dri2_dpy->kopper)
       return dri2_initialize_x11_kopper(disp, force_zink);
 
-   if (disp->Options.ForceSoftware)
+   if (disp->Options.ForceSoftware || kbase_panfrost)
       return dri2_initialize_x11_swrast(disp);
 
 #ifdef HAVE_LIBDRM

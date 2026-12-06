@@ -389,6 +389,31 @@ dri2_initialize_surfaceless(_EGLDisplay *disp)
     */
    driver_loaded = surfaceless_probe_device(disp, disp->Options.ForceSoftware,
                                             disp->Options.Zink);
+   if (!driver_loaded && !disp->Options.ForceSoftware) {
+      const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+      if (!kbase_dev)
+         kbase_dev = getenv("PANVK_KBASE_DEVICE");
+      const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+      if (kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost")) {
+         dri2_dpy->fd_render_gpu = open(kbase_dev, O_RDWR | O_CLOEXEC);
+         if (dri2_dpy->fd_render_gpu >= 0) {
+            dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+            dri2_dpy->driver_name = strdup("panfrost");
+            dri2_dpy->loader_funcs = &image_loader_funcs;
+            disp->Device = _eglFindDevice(-1, true);
+            if (dri2_dpy->driver_name && disp->Device && dri2_create_screen(disp)) {
+               driver_loaded = true;
+            } else {
+               disp->Device = NULL;
+               free(dri2_dpy->driver_name);
+               dri2_dpy->driver_name = NULL;
+               close(dri2_dpy->fd_render_gpu);
+               dri2_dpy->fd_render_gpu = -1;
+               dri2_dpy->fd_display_gpu = -1;
+            }
+         }
+      }
+   }
    if (!driver_loaded && disp->Options.ForceSoftware) {
       _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast without DRM.");
       driver_loaded = surfaceless_probe_device_sw(disp);

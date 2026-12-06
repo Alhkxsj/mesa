@@ -35,6 +35,26 @@
 #include "pan_tiling.h"
 #include "pan_trace.h"
 #include "pan_util.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_kmod.h"
+#endif
+
+static void
+panfrost_bo_kbase_cache_sync(struct panfrost_bo *bo, uint64_t offset,
+                             uint64_t size, enum pan_kmod_bo_sync_type type)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (bo && panfrost_is_kbase(bo->dev) &&
+       (bo->kmod_bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(bo->kmod_bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+      if (size == 0 || offset >= bo->kmod_bo->size)
+         return;
+      if (size > bo->kmod_bo->size - offset)
+         size = bo->kmod_bo->size - offset;
+      kbase_kmod_bo_sync(bo->kmod_bo, offset, size, type);
+   }
+#endif
+}
 
 static uint64_t
 panfrost_max_res_size_b(unsigned arch)
@@ -1614,6 +1634,11 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
       if (panfrost_bo_mmap(staging->bo))
          return NULL;
 
+      if (usage & PIPE_MAP_READ)
+         panfrost_bo_kbase_cache_sync(
+            staging->bo, 0, panfrost_bo_size(staging->bo),
+            PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+
       return staging->bo->ptr.cpu;
    }
 
@@ -1697,6 +1722,9 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
 
          if (newbo) {
             if (copy_resource) {
+               panfrost_bo_kbase_cache_sync(
+                  rsrc->bo, 0, panfrost_bo_size(rsrc->bo),
+                  PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
                memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, panfrost_bo_size(bo));
             }
 
@@ -1733,6 +1761,13 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
          panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
       }
    }
+
+   if ((usage & PIPE_MAP_READ) ||
+       ((usage & PIPE_MAP_WRITE) &&
+        !(usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE | PIPE_MAP_DISCARD_RANGE))))
+      panfrost_bo_kbase_cache_sync(
+         bo, 0, panfrost_bo_size(bo),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
    /* For access to compressed textures, we want the (x, y, w, h)
     * region-of-interest in blocks, not pixels. Then we compute the stride
@@ -2328,6 +2363,11 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 
    if (trans->staging.rsrc) {
       if (transfer->usage & PIPE_MAP_WRITE) {
+         struct panfrost_bo *staging_bo = pan_resource(trans->staging.rsrc)->bo;
+         panfrost_bo_kbase_cache_sync(staging_bo, 0,
+                                      panfrost_bo_size(staging_bo),
+                                      PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+
          if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
 
             if (prsrc->owns_label) {
@@ -2411,6 +2451,8 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
                   transfer->box.x + transfer->box.width);
 
    if (transfer->usage & PIPE_MAP_WRITE) {
+      panfrost_bo_kbase_cache_sync(prsrc->bo, 0, panfrost_bo_size(prsrc->bo),
+                                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
       pan_minmax_cache_invalidate(prsrc->index_cache,
                                   util_format_get_blocksize(prsrc->base.format),
                                   transfer->box.x, transfer->box.width);
@@ -2429,6 +2471,14 @@ panfrost_ptr_flush_region(struct pipe_context *pctx,
                           const struct pipe_box *box)
 {
    struct panfrost_resource *rsc = pan_resource(transfer->resource);
+   struct panfrost_transfer *trans = pan_transfer(transfer);
+
+   if (transfer->usage & PIPE_MAP_WRITE) {
+      struct panfrost_bo *sync_bo =
+         trans->staging.rsrc ? pan_resource(trans->staging.rsrc)->bo : rsc->bo;
+      panfrost_bo_kbase_cache_sync(sync_bo, 0, panfrost_bo_size(sync_bo),
+                                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   }
 
    if (transfer->resource->target == PIPE_BUFFER) {
       util_range_add(&rsc->base, &rsc->valid_buffer_range,
