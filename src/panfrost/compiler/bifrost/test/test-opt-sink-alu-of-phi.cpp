@@ -41,7 +41,7 @@ count_alu_op(nir_block *block, nir_op op)
 
 TEST_F(SinkAluOfPhiTest, SinkIorWithZeroElse)
 {
-   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
    nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
    nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
@@ -65,7 +65,7 @@ TEST_F(SinkAluOfPhiTest, SinkIorWithZeroElse)
 
 TEST_F(SinkAluOfPhiTest, SinkIandWithAllOnesThen)
 {
-   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
    nir_def *acc = nir_load_input(&b, 1, 16, nir_imm_int(&b, 1));
    nir_def *val = nir_load_input(&b, 1, 16, nir_imm_int(&b, 2));
 
@@ -89,7 +89,7 @@ TEST_F(SinkAluOfPhiTest, SinkIandWithAllOnesThen)
 
 TEST_F(SinkAluOfPhiTest, SinkUmaxAndUmin)
 {
-   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
    nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
    nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
@@ -118,8 +118,8 @@ TEST_F(SinkAluOfPhiTest, SinkUmaxAndUmin)
 
 TEST_F(SinkAluOfPhiTest, NestedSinksInSinglePass)
 {
-   nir_def *c1 = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
-   nir_def *c2 = nir_load_input(&b, 1, 1, nir_imm_int(&b, 1));
+   nir_def *c1 = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
+   nir_def *c2 = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 1)));
    nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
    nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 3));
 
@@ -150,7 +150,7 @@ TEST_F(SinkAluOfPhiTest, NestedSinksInSinglePass)
 
 TEST_F(SinkAluOfPhiTest, RejectsMultiUsePhi)
 {
-   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
    nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
    nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
@@ -170,7 +170,7 @@ TEST_F(SinkAluOfPhiTest, RejectsMultiUsePhi)
 
 TEST_F(SinkAluOfPhiTest, RejectsNonIdentityConstantAndNonCommutative)
 {
-   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0));
+   nir_def *cond = nir_i2b(&b, nir_load_input(&b, 1, 32, nir_imm_int(&b, 0)));
    nir_def *acc = nir_load_input(&b, 1, 32, nir_imm_int(&b, 1));
    nir_def *val = nir_load_input(&b, 1, 32, nir_imm_int(&b, 2));
 
