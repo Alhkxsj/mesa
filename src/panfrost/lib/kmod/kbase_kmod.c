@@ -856,6 +856,16 @@ kbase_kmod_is_csf(const struct pan_kmod_dev *dev)
    return kdev->is_csf;
 }
 
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   if (!dev || dev->ops != &kbase_kmod_ops)
+      return 0;
+   const struct kbase_kmod_dev *kdev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   return kdev->gpu_mem_group;
+}
+
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {

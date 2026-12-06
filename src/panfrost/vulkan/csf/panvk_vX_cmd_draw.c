@@ -2574,12 +2574,16 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
    if (!shader->fau.push_ubo_count || !push_uniforms_gpu)
       return;
 
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    const uint32_t repeat_stride = shader->fau.total_count * sizeof(uint64_t);
 
    struct cs_index desc_addr = cs_scratch_reg64(b, 0);
    struct cs_index desc_addr_hi = cs_scratch_reg32(b, 1);
+   /* Contiguous r2..r5 match the 16-byte buffer descriptor layout:
+    * [0..3]=type, [4..7]=size, [8..15]=address, fetched in one 128-bit load. */
+   struct cs_index desc_words = cs_scratch_reg_tuple(b, 2, 4);
    struct cs_index desc_type = cs_scratch_reg32(b, 2);
    struct cs_index buf_size = cs_scratch_reg32(b, 3);
    struct cs_index ubo_ptr = cs_scratch_reg64(b, 4);
@@ -2623,9 +2627,7 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          continue;
       }
 
-      cs_load32_to(b, desc_type, desc_addr, 0);
-      cs_load32_to(b, buf_size, desc_addr, 4);
-      cs_load64_to(b, ubo_ptr, desc_addr, 8);
+      cs_load_to(b, desc_words, desc_addr, BITFIELD_MASK(4), 0);
       cs_flush_loads(b);
 
       /* Clamp buf_size >= 2 GiB (negative as int32) to INT32_MAX so signed
@@ -2673,41 +2675,72 @@ emit_fau_push_ubos(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                   cs_move64_to(b, fau_dst, push_uniforms_gpu);
                }
             }
-         } cs_else(b) {
-            /* Partial-OOB robustness fallback: copy each in-bounds 16B chunk
-             * and leave out-of-bounds FAU slots at their zero-initialized value. */
-            for (uint32_t off = 0; off < total_bytes; off += 16) {
-               uint32_t chunk = MIN2(16u, total_bytes - off);
-               uint32_t nwords = chunk / 4;
-               uint32_t chunk_end = (uint32_t)pu->ubo_offset + off + chunk;
-               cs_add_imm32(b, rem_size, buf_size, -(int32_t)chunk_end);
-               cs_if(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
-                  struct cs_index data = cs_scratch_reg_tuple(b, 8, nwords);
-                  cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
-                             pu->ubo_offset + off);
-                  cs_flush_loads(b);
-                  if (!wide_repeat) {
-                     for (uint32_t r = 0; r < repeat_count; r++)
-                        cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
-                                 (int32_t)(r * repeat_stride + dst_base + off));
-                  } else {
-                     for (uint32_t r = 0; r < repeat_count; r++) {
-                        cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
-                                 (int32_t)(dst_base + off));
-                        if (r + 1 < repeat_count)
-                           cs_add_imm64(b, fau_dst, fau_dst,
-                                        (int32_t)repeat_stride);
+         }
+         if (dev->vk.enabled_features.robustBufferAccess) {
+            cs_else(b) {
+               /* Partial-OOB robustness fallback: copy each in-bounds 16B chunk
+                * and leave out-of-bounds FAU slots at their zero-initialized value. */
+               for (uint32_t off = 0; off < total_bytes; off += 16) {
+                  uint32_t chunk = MIN2(16u, total_bytes - off);
+                  uint32_t nwords = chunk / 4;
+                  uint32_t chunk_end = (uint32_t)pu->ubo_offset + off + chunk;
+                  cs_add_imm32(b, rem_size, buf_size, -(int32_t)chunk_end);
+                  cs_if(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
+                     struct cs_index data = cs_scratch_reg_tuple(b, 8, nwords);
+                     cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(nwords),
+                                pu->ubo_offset + off);
+                     cs_flush_loads(b);
+                     if (!wide_repeat) {
+                        for (uint32_t r = 0; r < repeat_count; r++)
+                           cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                                    (int32_t)(r * repeat_stride + dst_base + off));
+                     } else {
+                        for (uint32_t r = 0; r < repeat_count; r++) {
+                           cs_store(b, data, fau_dst, BITFIELD_MASK(nwords),
+                                    (int32_t)(dst_base + off));
+                           if (r + 1 < repeat_count)
+                              cs_add_imm64(b, fau_dst, fau_dst,
+                                           (int32_t)repeat_stride);
+                        }
+                        cs_move64_to(b, fau_dst, push_uniforms_gpu);
                      }
-                     cs_move64_to(b, fau_dst, push_uniforms_gpu);
                   }
                }
             }
+         } else {
+            /* Nested cs_if ends right at the outer cs_if boundary; flush the
+             * pending_if label/block before the enclosing cs_if_end() runs. */
+            cs_flush_pending_if(b);
          }
       }
    }
 
    cs_flush_stores(b);
 #endif
+}
+
+static bool
+vs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_shader_variant *vs)
+{
+   if (!vs->fau.push_ubo_count)
+      return false;
+
+   return gfx_state_dirty(cmdbuf, VS) ||
+          gfx_state_dirty(cmdbuf, TES) ||
+          gfx_state_dirty(cmdbuf, GS) ||
+          gfx_sets_dirty(cmdbuf, vs->fau.push_ubo_set_mask);
+}
+
+static bool
+fs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_shader_variant *fs)
+{
+   if (!fs || !fs->fau.push_ubo_count)
+      return false;
+
+   return fs_user_dirty(cmdbuf) ||
+          gfx_sets_dirty(cmdbuf, fs->fau.push_ubo_set_mask);
 }
 
 static VkResult
@@ -2720,9 +2753,9 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    VkResult result;
 
-   if (vs->fau.push_ubo_count && vs_desc_dirty(cmdbuf))
+   if (vs_push_ubos_dirty(cmdbuf, vs))
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   if (fs && fs->fau.push_ubo_count && fs_desc_dirty(cmdbuf))
+   if (fs_push_ubos_dirty(cmdbuf, fs))
       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
 
    uint32_t vs_repeat_count = 1;

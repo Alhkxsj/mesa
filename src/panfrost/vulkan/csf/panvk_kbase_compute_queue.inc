@@ -631,19 +631,21 @@ kbase_graphics_heap_create(struct panvk_gpu_queue *queue)
    if (dev->vk.enabled_features.vertexPipelineStoresAndAtomics)
       initial_chunks = MAX2(initial_chunks, KBASE_VERTEX_STORES_INITIAL_CHUNKS);
 
-   /* On Dimensity flagship Mali-G720/G925 (MT6989/MT6991), try binding the
-    * tiler heap to MTK SLC memory group 6 so polygon lists stay in SLC between
-    * VT tiling and fragment binning; fall back seamlessly to group 0 if the
-    * kernel MGM rejects it. */
-   const uint32_t prod_id =
-      phys_dev->kmod.dev ? (phys_dev->kmod.dev->props.gpu_id >> 16) : 0;
-   if (prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0)) {
+   /* Reuse the device-level MTK SLC memory group determined once at kbase
+    * device init (pan_prod_id + /sys/devices/platform/mgm + PANVK_KBASE_MEM_GROUP
+    * override) so polygon lists stay in SLC between VT tiling and fragment
+    * binning without redundant sysfs probes. Fall back to group 0 only if the
+    * kernel MGM rejects the group (not on genuine OOM). */
+   const uint8_t slc_group = kbase_kmod_dev_gpu_mem_group(dev->kmod.dev);
+   if (slc_group != 0) {
       struct kbase_kmod_heap *slc_heap = kbase_kmod_heap_create(
          dev->kmod.dev, dev->kmod.vm, phys_dev->csf.tiler.chunk_size,
-         initial_chunks, phys_dev->csf.tiler.max_chunks, UINT16_MAX, 6,
+         initial_chunks, phys_dev->csf.tiler.max_chunks, UINT16_MAX, slc_group,
          panvk_kbase_heap_buf_desc_enabled());
       if (slc_heap)
          return slc_heap;
+      if (errno == ENOMEM)
+         return NULL;
    }
 
    return kbase_kmod_heap_create(dev->kmod.dev, dev->kmod.vm,
@@ -1316,30 +1318,10 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       queue->kbase.tiler_submit_count = 0;
       queue->kbase.tiler_draw_count = 0;
    }
-   uint32_t wave_count = submit->command_buffer_count;
+   const uint32_t cmdbuf_count = submit->command_buffer_count;
    struct kbase_compute_entry entries_stack[PANVK_SUBQUEUE_COUNT];
    struct kbase_compute_entry *entries = NULL;
    bool entries_heap = false;
-   if (wave_count == 1) {
-      entries = entries_stack;
-      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
-         entries[j].size = 0;
-         entries[j].stream_cpu = NULL;
-         entries[j].gpu_timeline_wait = false;
-      }
-   } else if (wave_count > 1) {
-      entries = calloc((size_t)wave_count * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
-      if (!entries) {
-         if (replacement && kbase_kmod_heap_destroy(replacement)) {
-            queue->kbase.retired_heap = replacement;
-            dev->kbase.quarantined = true;
-         }
-         if (cpu_waits_heap)
-            free(cpu_waits);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-      entries_heap = true;
-   }
    struct kbase_compute_entry rearm[2];
    uint64_t planned[PANVK_SUBQUEUE_COUNT];
    memcpy(planned, queue->kbase.targets, sizeof(planned));
@@ -1362,6 +1344,66 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          goto out;
       gpu_wait_count++;
    }
+   /* Size each batched wave safely against the 512-word ring entry budget,
+    * reserving words for fixed prologue/epilogue, first-batch GPU waits, and
+    * fused completion waits + timeline signals on the final batch. */
+   enum {
+      KBASE_RING_ENTRY_WORDS = 512,
+      KBASE_RING_FIXED_WORDS = 48,
+      KBASE_RING_WORDS_PER_WAIT = 8,
+      KBASE_RING_WORDS_PER_SIGNAL = 8,
+      KBASE_RING_WORDS_PER_CALL = 5,
+   };
+   const bool batch_enabled = PANVK_PERF(KBASE_SUBMIT_BATCH);
+   const uint32_t tail_signal_words =
+      timeline_signal_count
+         ? (PANVK_SUBQUEUE_COUNT - 1u) * KBASE_RING_WORDS_PER_WAIT +
+              timeline_signal_count * KBASE_RING_WORDS_PER_SIGNAL
+         : 0u;
+   const uint32_t first_wait_words = gpu_wait_count * KBASE_RING_WORDS_PER_WAIT;
+   const uint32_t first_reserved =
+      KBASE_RING_FIXED_WORDS + first_wait_words + tail_signal_words;
+   const uint32_t first_avail =
+      KBASE_RING_ENTRY_WORDS > first_reserved
+         ? (KBASE_RING_ENTRY_WORDS - first_reserved)
+         : KBASE_RING_WORDS_PER_CALL;
+   const uint32_t rest_reserved = KBASE_RING_FIXED_WORDS + tail_signal_words;
+   const uint32_t rest_avail =
+      KBASE_RING_ENTRY_WORDS > rest_reserved
+         ? (KBASE_RING_ENTRY_WORDS - rest_reserved)
+         : KBASE_RING_WORDS_PER_CALL;
+   const uint32_t first_batch_limit =
+      batch_enabled ? CLAMP(first_avail / KBASE_RING_WORDS_PER_CALL, 1u,
+                            (uint32_t)KBASE_MAX_BATCH_STREAMS)
+                    : 1u;
+   const uint32_t rest_batch_limit =
+      batch_enabled ? CLAMP(rest_avail / KBASE_RING_WORDS_PER_CALL, 1u,
+                            (uint32_t)KBASE_MAX_BATCH_STREAMS)
+                    : 1u;
+   uint32_t planned_batches = 0;
+   if (cmdbuf_count) {
+      if (cmdbuf_count <= first_batch_limit) {
+         planned_batches = 1;
+      } else {
+         uint32_t rem = cmdbuf_count - first_batch_limit;
+         planned_batches = 1 + (rem + rest_batch_limit - 1) / rest_batch_limit;
+      }
+   }
+   if (planned_batches == 1) {
+      entries = entries_stack;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         entries[j].size = 0;
+         entries[j].stream_cpu = NULL;
+         entries[j].gpu_timeline_wait = false;
+      }
+   } else if (planned_batches > 1) {
+      entries = calloc((size_t)planned_batches * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
+      if (!entries) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto out;
+      }
+      entries_heap = true;
+   }
    if (renew_heap) {
       for (unsigned j = 0; j < 2; j++) {
          if (planned[j] == UINT64_MAX) {
@@ -1378,8 +1420,6 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          }
       }
    }
-   const bool batch_enabled = PANVK_PERF(KBASE_SUBMIT_BATCH);
-   const uint32_t batch_limit = batch_enabled ? KBASE_MAX_BATCH_STREAMS : 1u;
    uint32_t batch_count = 0;
    uint32_t last_wave_flush_id = 0;
    bool last_compute_skip_pre_flush = false;
@@ -1387,10 +1427,11 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    uint32_t last_compute_wait_count = 0;
    struct panvk_kbase_csf_stream last_compute_streams[KBASE_MAX_BATCH_STREAMS];
    uint32_t last_compute_stream_count = 0;
-   for (uint32_t start = 0; start < wave_count; start += batch_limit) {
-      uint32_t end = MIN2(start + batch_limit, wave_count);
+   for (uint32_t start = 0; start < cmdbuf_count; ) {
       const bool is_first_batch = (start == 0);
-      const bool is_last_batch = (end == wave_count);
+      const uint32_t limit = is_first_batch ? first_batch_limit : rest_batch_limit;
+      uint32_t end = MIN2(start + limit, cmdbuf_count);
+      const bool is_last_batch = (end == cmdbuf_count);
       const uint32_t b_idx = batch_count++;
       uint32_t wave_flush_id = panvk_get_flush_id(dev);
       const uint32_t batch_wait_count =
@@ -1461,6 +1502,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          }
          entry->stream_cpu = first_cpu;
       }
+      start = end;
    }
    result = vk_sync_wait_many(&dev->vk, cpu_wait_count, cpu_waits,
                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);

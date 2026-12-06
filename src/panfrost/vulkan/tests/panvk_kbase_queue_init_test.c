@@ -419,6 +419,13 @@ panthor_kmod_get_flush_id(const struct pan_kmod_dev *dev)
    abort();
 }
 
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   (void)dev;
+   return 0;
+}
+
 struct kbase_kmod_heap *
 kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
                        uint32_t chunk_size, uint32_t initial_chunks,
