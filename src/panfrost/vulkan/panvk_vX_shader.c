@@ -869,20 +869,30 @@ collect_fau_push_ubo(struct nir_builder *b, nir_intrinsic_instr *intr,
 
    uint32_t offset = nir_src_as_uint(intr->src[1]);
    uint32_t bytes = (intr->def.bit_size / 8) * intr->def.num_components;
-   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 384)
+   /* Keep ubo_offset + 352B max span comfortably inside CSF LOAD_MULTIPLE's
+    * signed 16-bit byte offset range ([-32768, 32767]). */
+   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 16384)
       return false;
 
    uint8_t set = (uint8_t)(table - 1);
    uint16_t min_qw = (uint16_t)(offset / 8);
    uint16_t max_qw = (uint16_t)DIV_ROUND_UP(offset + bytes, 8);
+   if (ALIGN_POT(max_qw, 2) - (min_qw & ~1u) > 44)
+      return false;
 
    struct fau_push_ubo_collect *c = data;
    for (uint32_t i = 0; i < c->count; i++) {
       if (c->cands[i].set == set && c->cands[i].desc_idx == desc_idx) {
-         c->cands[i].min_qw = MIN2(c->cands[i].min_qw, min_qw);
-         c->cands[i].max_qw = MAX2(c->cands[i].max_qw, max_qw);
-         c->cands[i].load_count++;
-         return false;
+         uint16_t merged_min = MIN2(c->cands[i].min_qw, min_qw);
+         uint16_t merged_max = MAX2(c->cands[i].max_qw, max_qw);
+         uint16_t merged_start = merged_min & ~1u;
+         uint16_t merged_end = ALIGN_POT(merged_max, 2);
+         if (merged_end - merged_start <= 44) {
+            c->cands[i].min_qw = merged_min;
+            c->cands[i].max_qw = merged_max;
+            c->cands[i].load_count++;
+            return false;
+         }
       }
    }
 
@@ -919,7 +929,7 @@ rewrite_fau_push_ubo(struct nir_builder *b, nir_intrinsic_instr *intr,
 
    uint32_t offset = nir_src_as_uint(intr->src[1]);
    uint32_t bytes = (intr->def.bit_size / 8) * intr->def.num_components;
-   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 384)
+   if ((offset & 3u) != 0 || bytes == 0 || offset + bytes > 16384)
       return false;
 
    uint8_t set = (uint8_t)(table - 1);
@@ -945,7 +955,8 @@ rewrite_fau_push_ubo(struct nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 static void
-lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
+lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader,
+                    bool allow_cs)
 {
 #if PAN_ARCH < 11
    return;
@@ -954,7 +965,8 @@ lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
       return;
 
    if (nir->info.stage != MESA_SHADER_VERTEX &&
-       nir->info.stage != MESA_SHADER_FRAGMENT)
+       nir->info.stage != MESA_SHADER_FRAGMENT &&
+       !(nir->info.stage == MESA_SHADER_COMPUTE && allow_cs))
       return;
 
    /* Reserve 8 FAU slots (16 32-bit words) for compiler-promoted immediates. */
@@ -967,6 +979,24 @@ lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
             nir_metadata_all, &col);
    if (col.count == 0)
       return;
+
+   /* Prioritize candidates by load_count descending (tie-break smaller span)
+    * so the limited FAU budget eliminates the most load_ubo instructions. */
+   for (uint32_t i = 1; i < col.count; i++) {
+      struct fau_push_ubo_cand key = col.cands[i];
+      uint32_t key_qw = ALIGN_POT(key.max_qw, 2) - (key.min_qw & ~1u);
+      uint32_t j = i;
+      while (j > 0) {
+         const struct fau_push_ubo_cand *prev = &col.cands[j - 1];
+         uint32_t prev_qw = ALIGN_POT(prev->max_qw, 2) - (prev->min_qw & ~1u);
+         if (prev->load_count > key.load_count ||
+             (prev->load_count == key.load_count && prev_qw <= key_qw))
+            break;
+         col.cands[j] = col.cands[j - 1];
+         j--;
+      }
+      col.cands[j] = key;
+   }
 
    for (uint32_t i = 0;
         i < col.count && shader->fau.push_ubo_count < PANVK_MAX_FAU_PUSH_UBOS;
@@ -983,6 +1013,24 @@ lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
       if (shader->fau.total_count + qwords > max_fau)
          continue;
 
+      /* Skip if this range overlaps a higher-priority selected range from the
+       * same UBO descriptor so no FAU slots are duplicated. */
+      uint32_t start_byte = (uint32_t)start_qw * 8u;
+      uint32_t end_byte = (uint32_t)end_qw * 8u;
+      bool overlaps = false;
+      for (uint32_t k = 0; k < shader->fau.push_ubo_count; k++) {
+         const struct panvk_fau_push_ubo *ex = &shader->fau.push_ubos[k];
+         if (ex->set == cand->set && ex->desc_idx == cand->desc_idx) {
+            uint32_t ex_end = (uint32_t)ex->ubo_offset + (uint32_t)ex->qword_count * 8u;
+            if (start_byte < ex_end && end_byte > ex->ubo_offset) {
+               overlaps = true;
+               break;
+            }
+         }
+      }
+      if (overlaps)
+         continue;
+
       struct panvk_fau_push_ubo *pu =
          &shader->fau.push_ubos[shader->fau.push_ubo_count++];
       *pu = (struct panvk_fau_push_ubo){
@@ -990,7 +1038,7 @@ lower_fau_push_ubos(nir_shader *nir, struct panvk_shader_variant *shader)
          .fau_offset = (uint8_t)shader->fau.total_count,
          .qword_count = (uint8_t)qwords,
          .desc_idx = cand->desc_idx,
-         .ubo_offset = (uint16_t)(start_qw * 8u),
+         .ubo_offset = (uint16_t)start_byte,
       };
       shader->fau.push_ubo_set_mask |= (uint8_t)BITFIELD_BIT(cand->set);
       shader->fau.total_count += qwords;
@@ -1214,13 +1262,14 @@ panvk_lower_nir_io(nir_shader *nir)
 }
 
 static VkResult
-panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
-                  VkShaderCreateFlagsEXT shader_flags,
-                  const struct pan_compile_inputs *compile_input,
-                  const struct vk_graphics_pipeline_state *state,
-                  const uint32_t *noperspective_varyings,
-                  struct panvk_shader_desc_info *desc_info,
-                  struct panvk_shader_variant *shader)
+panvk_compile_nir_ex(struct panvk_device *dev, nir_shader *nir,
+                     VkShaderCreateFlagsEXT shader_flags,
+                     const struct pan_compile_inputs *compile_input,
+                     const struct vk_graphics_pipeline_state *state,
+                     const uint32_t *noperspective_varyings,
+                     struct panvk_shader_desc_info *desc_info,
+                     struct panvk_shader_variant *shader,
+                     bool allow_cs_fau_push_ubo)
 {
    const bool dump_asm =
       shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
@@ -1246,7 +1295,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    lower_load_push_consts(nir, shader);
 #if PAN_ARCH >= 10
-   lower_fau_push_ubos(nir, shader);
+   lower_fau_push_ubos(nir, shader, allow_cs_fau_push_ubo);
 #endif
 
    /* Reserve sysvals/push-const, the compiler may fill the remaining space with
@@ -1383,6 +1432,20 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    }
 
    return VK_SUCCESS;
+}
+
+static VkResult
+panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+                  VkShaderCreateFlagsEXT shader_flags,
+                  const struct pan_compile_inputs *compile_input,
+                  const struct vk_graphics_pipeline_state *state,
+                  const uint32_t *noperspective_varyings,
+                  struct panvk_shader_desc_info *desc_info,
+                  struct panvk_shader_variant *shader)
+{
+   return panvk_compile_nir_ex(dev, nir, shader_flags, compile_input, state,
+                               noperspective_varyings, desc_info, shader,
+                               false);
 }
 
 #if PAN_ARCH >= 9
@@ -5968,9 +6031,9 @@ panvk_compile_shader(struct panvk_device *dev,
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
-                                 noperspective_varyings,
-                                 &shader->desc_info, variant);
+      result = panvk_compile_nir_ex(dev, nir, info->flags, &inputs, state,
+                                    noperspective_varyings,
+                                    &shader->desc_info, variant, true);
       if (result != VK_SUCCESS) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          return result;

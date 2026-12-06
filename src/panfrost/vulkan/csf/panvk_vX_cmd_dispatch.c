@@ -24,6 +24,7 @@
 #include "panvk_instr.h"
 #include "panvk_macros.h"
 #include "panvk_meta.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_tracepoints.h"
 
@@ -419,6 +420,31 @@ update_pipeline_stats_dispatch(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static bool
+compute_sets_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   uint32_t used_set_mask)
+{
+   if (!compute_state_dirty(cmdbuf, DESC_STATE))
+      return false;
+
+   if (!PANVK_PERF(CSF_DESC_DIRTY) ||
+       !cmdbuf->state.compute.csf_dirty_sets_valid)
+      return true;
+
+   return (cmdbuf->state.compute.csf_dirty_sets & used_set_mask) != 0;
+}
+
+static bool
+cs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_shader_variant *cs)
+{
+   if (!cs->fau.push_ubo_count)
+      return false;
+
+   return compute_state_dirty(cmdbuf, CS) ||
+          compute_sets_dirty(cmdbuf, cs->fau.push_ubo_set_mask);
+}
+
 static void
 cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
@@ -468,6 +494,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       (shader_uses_sysval(cs, compute, num_work_groups.x) ||
        shader_uses_sysval(cs, compute, num_work_groups.y) ||
        shader_uses_sysval(cs, compute, num_work_groups.z));
+   if (cs_push_ubos_dirty(cmdbuf, cs))
+      compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+
    uint64_t push_uniforms_gpu = cmdbuf->state.compute.push_uniforms;
    if (compute_state_dirty(cmdbuf, PUSH_UNIFORMS) ||
        !push_uniforms_gpu || indirect_patches_nwg) {
@@ -477,6 +506,12 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       if (result != VK_SUCCESS)
          return;
       push_uniforms_gpu = push_uniforms.gpu;
+      if (cs->fau.push_ubo_count) {
+         struct cs_builder *cb =
+            panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+         panvk_per_arch(cmd_emit_fau_push_ubos)(
+            cmdbuf, cb, desc_state, cs, push_uniforms.gpu, 1, false, false);
+      }
       /* Indirect dispatch patches num_work_groups directly in GPU memory, so
        * never cache that FAU buffer for reuse by a later direct dispatch. */
       cmdbuf->state.compute.push_uniforms =

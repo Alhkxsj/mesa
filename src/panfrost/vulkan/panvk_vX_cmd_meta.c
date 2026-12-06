@@ -678,6 +678,7 @@ panvk_per_arch(meta_compute_end)(
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
    cmdbuf->state.pipeline_stats.meta_depth--;
+   cmdbuf->state.compute.csf_dirty_sets_valid = false;
 #endif
    compute_state_set_dirty(cmdbuf, CS);
    compute_state_set_dirty(cmdbuf, DESC_STATE);

@@ -561,6 +561,8 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->dirty_vs_push_ubo = true;
       if (dst.stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
          deps->dirty_fs_push_ubo = true;
+      if (dst.stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+         deps->dirty_cs_push_ubo = true;
    }
 }
 
@@ -800,6 +802,8 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
       if (deps.dirty_fs_push_ubo)
          gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      if (deps.dirty_cs_push_ubo)
+         compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
    } else {
       if (deps.dirty_vs_push_ubo) {
          const struct panvk_shader_variant *vs = NULL;
@@ -820,6 +824,13 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
             if (fs && fs->fau.push_ubo_count > 0)
                gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
          }
+      }
+
+      if (deps.dirty_cs_push_ubo && cmdbuf->state.compute.shader) {
+         const struct panvk_shader_variant *cs =
+            panvk_shader_only_variant(cmdbuf->state.compute.shader);
+         if (cs && cs->fau.push_ubo_count > 0)
+            compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
       }
    }
 

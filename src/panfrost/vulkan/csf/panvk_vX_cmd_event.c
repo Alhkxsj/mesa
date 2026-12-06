@@ -310,6 +310,16 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
             gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
       }
    }
+   if (deps.dirty_cs_push_ubo) {
+      if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+         compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+      } else if (cmdbuf->state.compute.shader) {
+         const struct panvk_shader_variant *cs =
+            panvk_shader_only_variant(cmdbuf->state.compute.shader);
+         if (cs && cs->fau.push_ubo_count > 0)
+            compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+      }
+   }
 
    STACK_ARRAY(uint64_t, crc_addrs, info->imageMemoryBarrierCount);
 
