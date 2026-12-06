@@ -35,6 +35,10 @@
 #include "mesa_interface.h"
 #include "util/macros.h"
 #include <c11/threads.h>
+#include <pthread.h>
+
+struct pipe_screen;
+struct pipe_fence_handle;
 
 enum loader_dri3_buffer_type {
    loader_dri3_buffer_back = 0,
@@ -78,12 +82,28 @@ struct loader_dri3_buffer {
    uint32_t     flags;
    uint32_t     width, height;
    uint64_t     last_swap;
+   int          dmabuf_fd;      /* dup'd dma-buf fd for kbase cache sync, or -1 */
 };
 
 
 #define LOADER_DRI3_MAX_BACK   4
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
+
+struct loader_dri3_kbase_present_job {
+   int buf_id;
+   xcb_pixmap_t pixmap;
+   int dmabuf_fd;
+   struct pipe_fence_handle *fence;
+   struct pipe_screen *pscreen;
+   uint32_t serial;
+   xcb_xfixes_region_t region;
+   xcb_sync_fence_t idle_fence;
+   uint32_t options;
+   uint64_t target_msc;
+   uint64_t divisor;
+   uint64_t remainder;
+};
 
 static inline int
 loader_dri3_pixmap_buf_id(enum loader_dri3_buffer_type buffer_type)
@@ -186,6 +206,25 @@ struct loader_dri3_drawable {
    cnd_t event_cnd;
    unsigned last_special_event_sequence;
    bool has_event_waiter;
+
+   /* Mali kbase DRM-less zero-copy DRI3 + async Present worker state */
+   bool kbase_present;
+   bool use_raw_fd_modifier;
+   bool no_present_idle_fence;
+   bool sync_present;
+   bool present_thread_running;
+   bool present_thread_stop;
+   bool present_in_flight;
+   pthread_t present_thread;
+   pthread_mutex_t present_mtx;
+   pthread_cond_t present_cond;
+   struct loader_dri3_kbase_present_job present_queue[LOADER_DRI3_MAX_BACK];
+   unsigned present_head;
+   unsigned present_tail;
+   unsigned present_count;
+#define LOADER_DRI3_KBASE_GPU_DEPTH 3
+   struct pipe_fence_handle *gpu_fences[LOADER_DRI3_KBASE_GPU_DEPTH];
+   unsigned gpu_fence_idx;
 };
 
 PUBLIC void

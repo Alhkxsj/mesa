@@ -820,6 +820,11 @@ panfrost_should_checksum(const struct panfrost_device *dev,
    unsigned bytes_per_pixel = MAX2(pres->base.nr_samples, 1) *
                               util_format_get_blocksize(pres->base.format);
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev) && (pres->base.bind & PAN_BIND_SHARED_MASK))
+      return false;
+#endif
+
    return pres->base.bind & PIPE_BIND_RENDER_TARGET && panfrost_is_2d(pres) &&
           bytes_per_pixel <= bytes_per_pixel_max &&
           !(dev->debug & PAN_DBG_NO_CRC);
@@ -1138,7 +1143,7 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
       uint32_t flags = PAN_BO_DELAY_MMAP;
 
       /* If the resource is never exported, we can make the BO private. */
-      if (template->bind & PIPE_BIND_SHARED)
+      if (template->bind & PAN_BIND_SHARED_MASK)
          flags |= PAN_BO_SHAREABLE;
 
       char *res_label =

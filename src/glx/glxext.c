@@ -1012,7 +1012,8 @@ __glXInitialize(Display * dpy)
       /* dri3 is tried as long as this doesn't error; whether modifiers work is not relevant */
       glx_driver |= GLX_DRIVER_DRI3;
       /* nouveau wants to fallback to zink so if we get a screen enable try_zink */
-      if (!debug_get_bool_option("LIBGL_KOPPER_DISABLE", false))
+      if (!debug_get_bool_option("LIBGL_KOPPER_DISABLE", false) &&
+          (!env || !strcmp(env, "zink")))
          glx_driver |= GLX_DRIVER_ZINK_INFER;
 #if defined(HAVE_ZINK)
       if (!(glx_driver & GLX_DRIVER_DRI3))

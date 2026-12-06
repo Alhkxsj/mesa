@@ -144,9 +144,10 @@ panfrost_bo_free(struct panfrost_bo *bo)
 
       simple_mtx_lock(&bo->lock);
       q = bo->kbase_sync.queue;
-      target = bo->kbase_sync.target;
+      target = MAX2(bo->kbase_sync.read_target, bo->kbase_sync.write_target);
       bo->kbase_sync.queue = NULL;
-      bo->kbase_sync.target = 0;
+      bo->kbase_sync.read_target = 0;
+      bo->kbase_sync.write_target = 0;
       simple_mtx_unlock(&bo->lock);
 
       if (q) {
@@ -599,7 +600,7 @@ panfrost_bo_from_kmod_bo(struct panfrost_device *dev,
 void
 panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
                                struct kbase_csf_queue *queue,
-                               uint64_t target)
+                               uint64_t target, bool is_write)
 {
    if (!bo || !queue || !target)
       return;
@@ -609,16 +610,19 @@ panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
 
    simple_mtx_lock(&bo->lock);
    if (bo->kbase_sync.queue == queue) {
-      bo->kbase_sync.target = MAX2(bo->kbase_sync.target, target);
+      bo->kbase_sync.read_target = MAX2(bo->kbase_sync.read_target, target);
+      if (is_write)
+         bo->kbase_sync.write_target = MAX2(bo->kbase_sync.write_target, target);
       simple_mtx_unlock(&bo->lock);
       return;
    }
 
    kbase_csf_queue_ref(queue);
    old_q = bo->kbase_sync.queue;
-   old_target = bo->kbase_sync.target;
+   old_target = MAX2(bo->kbase_sync.read_target, bo->kbase_sync.write_target);
    bo->kbase_sync.queue = queue;
-   bo->kbase_sync.target = target;
+   bo->kbase_sync.read_target = target;
+   bo->kbase_sync.write_target = is_write ? target : 0;
    simple_mtx_unlock(&bo->lock);
 
    if (old_q) {
@@ -645,7 +649,9 @@ panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns, bool wait_readers)
 
       simple_mtx_lock(&bo->lock);
       q = bo->kbase_sync.queue;
-      target = bo->kbase_sync.target;
+      target = wait_readers
+                  ? MAX2(bo->kbase_sync.read_target, bo->kbase_sync.write_target)
+                  : bo->kbase_sync.write_target;
       if (!q || !target) {
          simple_mtx_unlock(&bo->lock);
          return true;
@@ -666,10 +672,15 @@ panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns, bool wait_readers)
          struct kbase_csf_queue *drop_q = NULL;
 
          simple_mtx_lock(&bo->lock);
-         if (bo->kbase_sync.queue == q && bo->kbase_sync.target == target) {
-            drop_q = bo->kbase_sync.queue;
-            bo->kbase_sync.queue = NULL;
-            bo->kbase_sync.target = 0;
+         if (bo->kbase_sync.queue == q) {
+            if (ret < 0 || bo->kbase_sync.read_target <= target)
+               bo->kbase_sync.read_target = 0;
+            if (ret < 0 || bo->kbase_sync.write_target <= target)
+               bo->kbase_sync.write_target = 0;
+            if (!bo->kbase_sync.read_target && !bo->kbase_sync.write_target) {
+               drop_q = bo->kbase_sync.queue;
+               bo->kbase_sync.queue = NULL;
+            }
          }
          simple_mtx_unlock(&bo->lock);
 

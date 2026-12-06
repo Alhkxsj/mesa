@@ -23,6 +23,7 @@
 
 #include <fcntl.h>
 
+#include "drm-uapi/drm.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/panfrost_drm.h"
 
@@ -911,6 +912,10 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->supported_prim_modes_with_restart = modes;
 
    caps->native_fence_fd = !panfrost_is_kbase(dev);
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev))
+      caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+#endif
 
    caps->context_priority_mask = from_kmod_group_allow_priority_flags(
       dev->kmod.dev->props.allowed_group_priorities_mask);

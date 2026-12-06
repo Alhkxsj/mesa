@@ -45,6 +45,7 @@
 #include <stdbool.h>
 
 struct pipe_screen;
+struct pipe_fence_handle;
 struct dri_screen;
 struct mesa_glinterop_device_info;
 struct mesa_glinterop_export_in;
@@ -139,6 +140,12 @@ dri_query_renderer_integer(struct dri_screen *_screen, int param,
 
 PUBLIC void
 dri_flush_drawable(struct dri_drawable *dPriv);
+PUBLIC void
+dri_flush_with_fence(struct dri_context *cPriv,
+                     struct dri_drawable *dPriv,
+                     unsigned flags,
+                     enum __DRI2throttleReason reason,
+                     struct pipe_fence_handle **out_fence);
 PUBLIC void
 dri_flush(struct dri_context *cPriv,
           struct dri_drawable *dPriv,

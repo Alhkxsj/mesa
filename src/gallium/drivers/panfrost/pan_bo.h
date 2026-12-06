@@ -86,7 +86,8 @@ struct panfrost_bo {
 #ifdef HAVE_PAN_KMOD_KBASE
    struct {
       struct kbase_csf_queue *queue;
-      uint64_t target;
+      uint64_t read_target;
+      uint64_t write_target;
    } kbase_sync;
 #endif
 };
@@ -117,7 +118,7 @@ bool panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns,
 #ifdef HAVE_PAN_KMOD_KBASE
 void panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
                                    struct kbase_csf_queue *queue,
-                                   uint64_t target);
+                                   uint64_t target, bool is_write);
 #endif
 
 void panfrost_bo_reference(struct panfrost_bo *bo);

@@ -617,11 +617,46 @@ csf_emit_batch_end(struct panfrost_batch *batch)
 #if PAN_ARCH >= 10
    trace_panfrost_start_cache_flush(&batch->trace, &_tcs);
 #endif
+   enum mali_cs_other_flush_mode other_flush =
+      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* Pure display-target/scanout render batches with no auxiliary GPU writes
+    * (no SSBO/image/XFB/RTT writes) cannot alias Texture L1 or shader caches
+    * read by subsequent frames; keep L2/LSC clean for WSI/CPU visibility while
+    * preserving read-only Texture L1 / shader caches across frames. */
+   if (panfrost_is_kbase(dev) && batch->type == PANFROST_BATCH_RENDER &&
+       batch->draws != 0 && batch->key.nr_cbufs == 1 &&
+       batch->key.cbufs[0].texture) {
+      struct panfrost_resource *cb0 =
+         pan_resource(batch->key.cbufs[0].texture);
+      struct panfrost_resource *zs =
+         batch->key.zsbuf.texture ? pan_resource(batch->key.zsbuf.texture) : NULL;
+      if ((cb0->base.bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+          (!zs || !(zs->base.bind & PIPE_BIND_SAMPLER_VIEW))) {
+         bool extra_write = false;
+         util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
+            unsigned i =
+               ptr - util_dynarray_element(&batch->bos, pan_bo_access, 0);
+            if (!(*ptr & PAN_BO_ACCESS_WRITE))
+               continue;
+            struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+            if (bo != cb0->bo &&
+                (!zs || (bo != zs->bo &&
+                         (!zs->separate_stencil ||
+                          bo != zs->separate_stencil->bo)))) {
+               extra_write = true;
+               break;
+            }
+         }
+         if (!extra_write)
+            other_flush = MALI_CS_OTHER_FLUSH_MODE_NONE;
+      }
+   }
+#endif
    struct cs_index flush_id = cs_reg32(b, 74);
    cs_move32_to(b, flush_id, 0);
    cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
-                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
-                   cs_defer(0, 0));
+                   other_flush, flush_id, cs_defer(0, 0));
    cs_wait_slot(b, PANFROST_SB_LS);
 
 #if PAN_ARCH >= 10
@@ -932,6 +967,7 @@ csf_submit_wait_and_dump(struct panfrost_batch *batch,
 static int
 csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
                         uint32_t cs_size, bool init_sb_state,
+                        bool needs_pre_flush, bool needs_post_wait,
                         uint64_t *out_target)
 {
    struct panfrost_device *dev = pan_device(ctx->base.screen);
@@ -951,17 +987,18 @@ csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
    cs_builder_init(&b, &bconf, ring_cs);
 
 #if PAN_ARCH >= 11
-   /* Keep v11+ scoreboard selectors aligned with Panfrost's slot layout on
-    * every ring entry (init_sb_state kept for future per-submit elision). */
-   (void)init_sb_state;
-   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT,
-                      PANFROST_SB_RENDER);
-   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT,
-                      1u << PANFROST_SB_RENDER);
-   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_OTHER,
-                      PANFROST_SB_LS);
-   cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_DEFERRED,
-                      PANFROST_SB_DEFERRED);
+   /* Initialize v11+ scoreboard selectors once per queue; csf_init_batch and
+    * csf_oom_handler_init preserve this slot layout on subsequent submits. */
+   if (init_sb_state) {
+      cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT,
+                         PANFROST_SB_RENDER);
+      cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT,
+                         1u << PANFROST_SB_RENDER);
+      cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_OTHER,
+                         PANFROST_SB_LS);
+      cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_DEFERRED,
+                         PANFROST_SB_DEFERRED);
+   }
 #else
    (void)init_sb_state;
 #endif
@@ -971,24 +1008,28 @@ csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
    struct cs_index val32 = cs_reg32(&b, sreg + 2);
    struct cs_index val64 = cs_reg64(&b, sreg + 2);
 
-   cs_move32_to(&b, val32, kbase_csf_context_flush_id(dev->kmod.kbase_csf));
-   cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
-                   cs_defer(0, PANFROST_SB_LS));
-   cs_wait_slot(&b, PANFROST_SB_LS);
+   uint32_t flush_id = kbase_csf_context_flush_id(dev->kmod.kbase_csf);
+   if (init_sb_state || needs_pre_flush || flush_id == 0 ||
+       flush_id != ctx->csf.kbase_last_flush_id) {
+      cs_move32_to(&b, val32, needs_pre_flush ? 0 : flush_id);
+      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                      MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
+                      cs_defer(0, PANFROST_SB_LS));
+      cs_wait_slot(&b, PANFROST_SB_LS);
+   }
 
    cs_move64_to(&b, addr64, cs_start);
    cs_move32_to(&b, val32, cs_size);
    cs_call(&b, addr64, val32);
 
-   cs_wait_slots(&b, BITFIELD_MASK(8));
+   if (needs_post_wait)
+      cs_wait_slots(&b, BITFIELD_MASK(8));
 
    cs_move64_to(&b, addr64, kbase_csf_queue_seqno_va(ctx->csf.kbase_queue));
    cs_move64_to(&b, val64, 1);
    cs_sync64_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val64, addr64,
                  cs_defer(0, PANFROST_SB_DEFERRED));
-   cs_wait_slot(&b, PANFROST_SB_DEFERRED);
    cs_end(&b);
 
    if (!cs_is_valid(&b)) {
@@ -1014,6 +1055,7 @@ csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
    }
 
    ctx->csf.kbase_last_target = target;
+   ctx->csf.kbase_last_flush_id = flush_id;
    if (out_target)
       *out_target = target;
    return 0;
@@ -1047,8 +1089,23 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
          ctx->in_sync_fd = -1;
       }
 
-      if (!ctx->is_noop)
-         ret = csf_kbase_submit_stream(ctx, cs_start, cs_size, false, &target);
+      if (!ctx->is_noop) {
+         bool needs_pre_flush = false;
+         util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
+            if (!(*ptr & PAN_BO_ACCESS_READ))
+               continue;
+            unsigned i =
+               ptr - util_dynarray_element(&batch->bos, pan_bo_access, 0);
+            struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+            if (bo->flags & (PAN_BO_SHARED | PAN_BO_SHAREABLE)) {
+               needs_pre_flush = true;
+               break;
+            }
+         }
+         ret = csf_kbase_submit_stream(ctx, cs_start, cs_size,
+                                       ctx->csf.kbase_last_target == 0,
+                                       needs_pre_flush, false, &target);
+      }
 
       if (!ret && !ctx->is_noop) {
          if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
@@ -1083,11 +1140,13 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
          assert(batch->invisible_pool.bos.size == 0);
 
          util_dynarray_foreach(&batch->pool.bos, struct panfrost_bo *, bo)
-            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target);
+            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target,
+                                          true);
 
          util_dynarray_foreach(&batch->csf.cs_chunk_pool.bos,
                                struct panfrost_bo *, bo)
-            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target);
+            panfrost_bo_record_kbase_sync(*bo, ctx->csf.kbase_queue, target,
+                                          true);
 
          util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
             unsigned i =
@@ -1099,7 +1158,8 @@ GENX(csf_submit_batch)(struct panfrost_batch *batch)
 
             struct panfrost_bo *bo = pan_lookup_bo(dev, i);
             panfrost_context_report_bo_access(ctx, bo, flags);
-            panfrost_bo_record_kbase_sync(bo, ctx->csf.kbase_queue, target);
+            panfrost_bo_record_kbase_sync(bo, ctx->csf.kbase_queue, target,
+                                          !!(flags & PAN_BO_ACCESS_WRITE));
          }
       } else if (ret) {
          csf_check_ctx_state_and_reinit(batch->ctx);
@@ -2265,7 +2325,8 @@ csf_kbase_init_context(struct panfrost_context *ctx)
    cs_builder_fini(&b);
 
    uint64_t target = 0;
-   int ret = csf_kbase_submit_stream(ctx, cs_start, cs_size, true, &target);
+   int ret = csf_kbase_submit_stream(ctx, cs_start, cs_size, true, true, true,
+                                     &target);
 
    if (dev->debug & PAN_DBG_TRACE) {
       uint32_t regs[256] = {0};
@@ -2540,6 +2601,7 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
       ctx->csf.tiler_oom_handler.cs_bo = NULL;
       ctx->csf.tiler_oom_handler.save_bo = NULL;
       ctx->csf.kbase_last_target = 0;
+      ctx->csf.kbase_last_flush_id = 0;
       ctx->csf.is_init = false;
       return;
    }

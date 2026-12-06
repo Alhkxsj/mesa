@@ -470,23 +470,35 @@ dri3_create_screen(int screen, struct glx_display * priv, bool driver_name_is_in
 
    psc->fd_display_gpu = -1;
 
+   bool is_kbase_dri3 = false;
+
    psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
    if (psc->fd_render_gpu < 0) {
-      int conn_error = xcb_connection_has_error(c);
+      int kfd = x11_dri3_open_kbase_device(c);
+      if (kfd >= 0) {
+         psc->fd_render_gpu = kfd;
+         psc->fd_display_gpu = kfd;
+         is_kbase_dri3 = true;
+      } else {
+         int conn_error = xcb_connection_has_error(c);
 
-      glx_screen_cleanup(&psc->base);
-      free(psc);
-      InfoMessageF("screen %d does not appear to be DRI3 capable\n", screen);
+         glx_screen_cleanup(&psc->base);
+         free(psc);
+         InfoMessageF("screen %d does not appear to be DRI3 capable\n", screen);
 
-      if (conn_error)
-         ErrorMessageF("Connection closed during DRI3 initialization failure");
+         if (conn_error)
+            ErrorMessageF("Connection closed during DRI3 initialization failure");
 
-      return NULL;
+         return NULL;
+      }
    }
 
-   loader_get_user_preferred_fd(&psc->fd_render_gpu, &psc->fd_display_gpu);
-
-   driverName = loader_get_driver_for_fd(psc->fd_render_gpu);
+   if (is_kbase_dri3) {
+      driverName = strdup("panfrost");
+   } else {
+      loader_get_user_preferred_fd(&psc->fd_render_gpu, &psc->fd_display_gpu);
+      driverName = loader_get_driver_for_fd(psc->fd_render_gpu);
+   }
    if (!driverName) {
       ErrorMessageF("No driver found\n");
       goto handle_error;

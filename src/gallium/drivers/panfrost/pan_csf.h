@@ -120,6 +120,7 @@ struct panfrost_csf_context {
    struct kbase_csf_queue *kbase_queue;
    struct kbase_kmod_heap *kbase_heap;
    uint64_t kbase_last_target;
+   uint32_t kbase_last_flush_id;
 #endif
 };
 

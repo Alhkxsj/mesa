@@ -21,10 +21,16 @@
  * OF THIS SOFTWARE.
  */
 
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <string.h>
+#ifdef __linux__
+#include <linux/dma-buf.h>
+#endif
 
 #include <X11/xshmfence.h>
 #include <xcb/xcb.h>
@@ -36,6 +42,7 @@
 
 #include "loader_dri_helper.h"
 #include "loader_dri3_helper.h"
+#include "pipe-loader/pipe_loader.h"
 #include "pipe/p_screen.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -246,18 +253,24 @@ loader_dri3_blit_image(struct loader_dri3_drawable *draw,
 static inline void
 dri3_fence_reset(xcb_connection_t *c, struct loader_dri3_buffer *buffer)
 {
+   if (!buffer || !buffer->shm_fence)
+      return;
    xshmfence_reset(buffer->shm_fence);
 }
 
 static inline void
 dri3_fence_set(struct loader_dri3_buffer *buffer)
 {
+   if (!buffer || !buffer->shm_fence)
+      return;
    xshmfence_trigger(buffer->shm_fence);
 }
 
 static inline void
 dri3_fence_trigger(xcb_connection_t *c, struct loader_dri3_buffer *buffer)
 {
+   if (!buffer || !buffer->sync_fence)
+      return;
    xcb_sync_trigger_fence(c, buffer->sync_fence);
 }
 
@@ -265,6 +278,8 @@ static inline void
 dri3_fence_await(xcb_connection_t *c, struct loader_dri3_drawable *draw,
                  struct loader_dri3_buffer *buffer)
 {
+   if (!buffer || !buffer->shm_fence)
+      return;
    xcb_flush(c);
    xshmfence_await(buffer->shm_fence);
    if (draw) {
@@ -275,8 +290,148 @@ dri3_fence_await(xcb_connection_t *c, struct loader_dri3_drawable *draw,
 }
 
 static void
+dri3_kbase_sync_dmabuf_read(int dmabuf_fd)
+{
+#ifdef __linux__
+   if (dmabuf_fd < 0)
+      return;
+   struct dma_buf_sync sync = {
+      .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+   };
+   int r;
+   do {
+      r = ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+   } while (r == -1 && errno == EINTR);
+#else
+   (void)dmabuf_fd;
+#endif
+}
+
+static void
+dri3_kbase_execute_present_job(struct loader_dri3_drawable *draw,
+                               struct loader_dri3_kbase_present_job *job)
+{
+   if (job->fence && job->pscreen) {
+      job->pscreen->fence_finish(job->pscreen, NULL, job->fence,
+                                 OS_TIMEOUT_INFINITE);
+      job->pscreen->fence_reference(job->pscreen, &job->fence, NULL);
+   }
+
+   dri3_kbase_sync_dmabuf_read(job->dmabuf_fd);
+
+   xcb_void_cookie_t cookie =
+      xcb_present_pixmap_checked(draw->conn,
+                                 draw->drawable,
+                                 job->pixmap,
+                                 job->serial,
+                                 0,                    /* valid */
+                                 job->region,          /* update */
+                                 0,                    /* x_off */
+                                 0,                    /* y_off */
+                                 None,                 /* target_crtc */
+                                 None,                 /* wait_fence */
+                                 job->idle_fence,      /* idle_fence */
+                                 job->options,
+                                 job->target_msc,
+                                 job->divisor,
+                                 job->remainder, 0, NULL);
+   xcb_discard_reply(draw->conn, cookie.sequence);
+
+   if (job->region) {
+      xcb_void_cookie_t rcookie =
+         xcb_xfixes_destroy_region_checked(draw->conn, job->region);
+      xcb_discard_reply(draw->conn, rcookie.sequence);
+   }
+
+   xcb_flush(draw->conn);
+}
+
+static void *
+dri3_kbase_present_worker(void *arg)
+{
+   struct loader_dri3_drawable *draw = arg;
+
+   pthread_mutex_lock(&draw->present_mtx);
+   for (;;) {
+      while (draw->present_count == 0 && !draw->present_thread_stop)
+         pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+
+      if (draw->present_count == 0 && draw->present_thread_stop)
+         break;
+
+      struct loader_dri3_kbase_present_job job =
+         draw->present_queue[draw->present_head];
+      draw->present_head = (draw->present_head + 1) % LOADER_DRI3_MAX_BACK;
+      draw->present_count--;
+      draw->present_in_flight = true;
+      pthread_cond_broadcast(&draw->present_cond);
+      pthread_mutex_unlock(&draw->present_mtx);
+
+      dri3_kbase_execute_present_job(draw, &job);
+
+      pthread_mutex_lock(&draw->present_mtx);
+      draw->present_in_flight = false;
+      pthread_cond_broadcast(&draw->present_cond);
+   }
+   pthread_mutex_unlock(&draw->present_mtx);
+
+   return NULL;
+}
+
+static bool
+dri3_kbase_ensure_present_worker(struct loader_dri3_drawable *draw)
+{
+   if (draw->present_thread_running)
+      return true;
+
+   draw->present_thread_stop = false;
+   if (pthread_create(&draw->present_thread, NULL,
+                      dri3_kbase_present_worker, draw) != 0)
+      return false;
+
+   draw->present_thread_running = true;
+   return true;
+}
+
+static void
+dri3_kbase_drain_present_worker(struct loader_dri3_drawable *draw)
+{
+   if (!draw->kbase_present || !draw->present_thread_running)
+      return;
+
+   pthread_mutex_lock(&draw->present_mtx);
+   while (draw->present_count > 0 || draw->present_in_flight)
+      pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+   pthread_mutex_unlock(&draw->present_mtx);
+}
+
+static void
+dri3_kbase_stop_present_worker(struct loader_dri3_drawable *draw)
+{
+   if (!draw->kbase_present || !draw->present_thread_running)
+      return;
+
+   pthread_mutex_lock(&draw->present_mtx);
+   while (draw->present_count > 0 || draw->present_in_flight)
+      pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+   draw->present_thread_stop = true;
+   pthread_cond_broadcast(&draw->present_cond);
+   pthread_mutex_unlock(&draw->present_mtx);
+
+   pthread_join(draw->present_thread, NULL);
+   draw->present_thread_running = false;
+}
+
+static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
+   if (draw->kbase_present) {
+      draw->max_num_back = (draw->swap_interval <= 0) ? 4 : 3;
+      if (draw->max_num_back > LOADER_DRI3_MAX_BACK)
+         draw->max_num_back = LOADER_DRI3_MAX_BACK;
+      return;
+   }
+
    switch (draw->last_present_mode) {
    case XCB_PRESENT_COMPLETE_MODE_FLIP: {
       if (draw->swap_interval == 0)
@@ -314,6 +469,8 @@ loader_dri3_set_swap_interval(struct loader_dri3_drawable *draw, int interval)
       loader_dri3_swapbuffer_barrier(draw);
 
    draw->swap_interval = interval;
+   if (draw->kbase_present)
+      dri3_update_max_num_back(draw);
 }
 
 static void
@@ -340,10 +497,18 @@ dri3_free_render_buffer(struct loader_dri3_drawable *draw,
    if (!buffer)
       return;
 
+   dri3_kbase_drain_present_worker(draw);
+
+   if (buffer->dmabuf_fd >= 0) {
+      close(buffer->dmabuf_fd);
+      buffer->dmabuf_fd = -1;
+   }
    if (buffer->own_pixmap)
       xcb_free_pixmap(draw->conn, buffer->pixmap);
-   xcb_sync_destroy_fence(draw->conn, buffer->sync_fence);
-   xshmfence_unmap_shm(buffer->shm_fence);
+   if (buffer->sync_fence)
+      xcb_sync_destroy_fence(draw->conn, buffer->sync_fence);
+   if (buffer->shm_fence)
+      xshmfence_unmap_shm(buffer->shm_fence);
    dri2_destroy_image(buffer->image);
    if (buffer->linear_buffer)
       dri2_destroy_image(buffer->linear_buffer);
@@ -359,6 +524,19 @@ void
 loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 {
    int i;
+
+   dri3_kbase_stop_present_worker(draw);
+
+   if (draw->kbase_present && draw->dri_screen_render_gpu) {
+      struct pipe_screen *pscreen =
+         dri_get_pipe_screen(draw->dri_screen_render_gpu);
+      if (pscreen) {
+         for (i = 0; i < LOADER_DRI3_KBASE_GPU_DEPTH; i++) {
+            if (draw->gpu_fences[i])
+               pscreen->fence_reference(pscreen, &draw->gpu_fences[i], NULL);
+         }
+      }
+   }
 
    driDestroyDrawable(draw->dri_drawable);
 
@@ -376,6 +554,11 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 
    if (draw->region)
       xcb_xfixes_destroy_region(draw->conn, draw->region);
+
+   if (draw->kbase_present) {
+      pthread_cond_destroy(&draw->present_cond);
+      pthread_mutex_destroy(&draw->present_mtx);
+   }
 
    cnd_destroy(&draw->event_cnd);
    mtx_destroy(&draw->mtx);
@@ -417,8 +600,54 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
 
    draw->cur_blit_source = -1;
    draw->back_format = DRM_FORMAT_INVALID;
+   draw->kbase_present = false;
+   draw->use_raw_fd_modifier = false;
+   draw->no_present_idle_fence = false;
+   draw->sync_present = false;
+   draw->present_thread_running = false;
+   draw->present_thread_stop = false;
+   draw->present_in_flight = false;
+   draw->present_head = 0;
+   draw->present_tail = 0;
+   draw->present_count = 0;
+   memset(draw->gpu_fences, 0, sizeof(draw->gpu_fences));
+   draw->gpu_fence_idx = 0;
    mtx_init(&draw->mtx, mtx_plain);
    cnd_init(&draw->event_cnd);
+
+   {
+      const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+      if (!kbase_dev || !*kbase_dev)
+         kbase_dev = getenv("PANVK_KBASE_DEVICE");
+      const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+      const char *screen_drv =
+         (dri_screen_render_gpu && dri_screen_render_gpu->dev)
+            ? dri_screen_render_gpu->dev->driver_name
+            : NULL;
+      if (kbase_dev && *kbase_dev &&
+          ((override && strcmp(override, "panfrost") == 0) ||
+           (screen_drv && strcmp(screen_drv, "panfrost") == 0))) {
+         const char *dri3_opt = getenv("PANFROST_KBASE_DRI3");
+         if (!dri3_opt || !*dri3_opt)
+            dri3_opt = getenv("PANVK_KBASE_DRI3");
+         const char *termux_wsi = getenv("WSI_X11_TERMUX");
+         const bool raw_fd =
+            (dri3_opt && (strcmp(dri3_opt, "raw") == 0 ||
+                          strcmp(dri3_opt, "termux") == 0)) ||
+            (!dri3_opt && termux_wsi && strcmp(termux_wsi, "0") != 0);
+         const char *idle_fence_opt = getenv("PANFROST_KBASE_DRI3_IDLE_FENCE");
+         const char *sync_present_opt = getenv("PANFROST_KBASE_SYNC_PRESENT");
+
+         draw->kbase_present = true;
+         draw->use_raw_fd_modifier = raw_fd;
+         draw->no_present_idle_fence =
+            raw_fd || !(idle_fence_opt && strcmp(idle_fence_opt, "1") == 0);
+         draw->sync_present =
+            sync_present_opt && strcmp(sync_present_opt, "0") != 0;
+         pthread_mutex_init(&draw->present_mtx, NULL);
+         pthread_cond_init(&draw->present_cond, NULL);
+      }
+   }
 
    {
       unsigned char adaptive_sync = 0;
@@ -448,13 +677,28 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->dri_drawable = dri_create_drawable(dri_screen_render_gpu, dri_config,
                                             type == LOADER_DRI3_DRAWABLE_PIXMAP, draw);
 
-   if (!draw->dri_drawable)
+   if (!draw->dri_drawable) {
+      if (draw->kbase_present) {
+         pthread_cond_destroy(&draw->present_cond);
+         pthread_mutex_destroy(&draw->present_mtx);
+      }
+      cnd_destroy(&draw->event_cnd);
+      mtx_destroy(&draw->mtx);
       return 1;
+   }
 
    cookie = xcb_get_geometry(draw->conn, draw->drawable);
    reply = xcb_get_geometry_reply(draw->conn, cookie, &error);
    if (reply == NULL || error != NULL) {
+      free(reply);
+      free(error);
       driDestroyDrawable(draw->dri_drawable);
+      if (draw->kbase_present) {
+         pthread_cond_destroy(&draw->present_cond);
+         pthread_mutex_destroy(&draw->present_mtx);
+      }
+      cnd_destroy(&draw->event_cnd);
+      mtx_destroy(&draw->mtx);
       return 1;
    }
 
@@ -652,6 +896,11 @@ loader_dri3_wait_for_sbc(struct loader_dri3_drawable *draw,
                          int64_t target_sbc, int64_t *ust,
                          int64_t *msc, int64_t *sbc)
 {
+   /* Drain any queued kbase present jobs before waiting on XCB events so
+    * xcb_present_pixmap has been flushed to the server for all sent SBCs.
+    */
+   dri3_kbase_drain_present_worker(draw);
+
    /* From the GLX_OML_sync_control spec:
     *
     *     "If <target_sbc> = 0, the function will block until all previous
@@ -838,6 +1087,7 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
 {
    struct loader_dri3_buffer *back;
    unsigned flags = __DRI2_FLUSH_DRAWABLE;
+   struct pipe_fence_handle *kbase_fence = NULL;
 
    /* Check we have the right attachments */
    if (!draw->have_back || draw->type != LOADER_DRI3_DRAWABLE_WINDOW)
@@ -845,11 +1095,26 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
 
    if (flush)
       flags |= __DRI2_FLUSH_CONTEXT;
-   loader_dri3_flush(draw, flags, __DRI2_THROTTLE_COPYSUBBUFFER);
+   if (draw->kbase_present) {
+      struct dri_context *dri_context = draw->vtable->get_dri_context(draw);
+      if (dri_context) {
+         dri_flush_with_fence(dri_context, draw->dri_drawable, flags,
+                              __DRI2_THROTTLE_COPYSUBBUFFER, &kbase_fence);
+      }
+   } else {
+      loader_dri3_flush(draw, flags, __DRI2_THROTTLE_COPYSUBBUFFER);
+   }
 
    back = dri3_find_back_alloc(draw);
-   if (!back)
+   if (!back) {
+      if (kbase_fence && draw->dri_screen_render_gpu) {
+         struct pipe_screen *pscreen =
+            dri_get_pipe_screen(draw->dri_screen_render_gpu);
+         if (pscreen)
+            pscreen->fence_reference(pscreen, &kbase_fence, NULL);
+      }
       return;
+   }
 
    y = draw->height - y - height;
 
@@ -865,6 +1130,18 @@ loader_dri3_copy_sub_buffer(struct loader_dri3_drawable *draw,
    }
 
    loader_dri3_swapbuffer_barrier(draw);
+   if (draw->kbase_present) {
+      if (kbase_fence && draw->dri_screen_render_gpu) {
+         struct pipe_screen *pscreen =
+            dri_get_pipe_screen(draw->dri_screen_render_gpu);
+         if (pscreen) {
+            pscreen->fence_finish(pscreen, NULL, kbase_fence,
+                                  OS_TIMEOUT_INFINITE);
+            pscreen->fence_reference(pscreen, &kbase_fence, NULL);
+         }
+      }
+      dri3_kbase_sync_dmabuf_read(back->dmabuf_fd);
+   }
    dri3_fence_reset(draw->conn, back);
    dri3_copy_area(draw->conn,
                   back->pixmap,
@@ -1008,6 +1285,14 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    struct loader_dri3_buffer *back;
    int64_t ret = 0;
    bool wait_for_next_buffer = false;
+   struct pipe_fence_handle *kbase_fence = NULL;
+   struct pipe_screen *kbase_pscreen = NULL;
+   bool kbase_enqueued = false;
+   bool kbase_sync_inline = false;
+   bool kbase_has_superseded = false;
+   struct pipe_fence_handle *kbase_pacing_fence = NULL;
+   struct loader_dri3_kbase_present_job kbase_job = { 0 };
+   struct loader_dri3_kbase_present_job kbase_superseded = { 0 };
 
    /* GLX spec:
     *   void glXSwapBuffers(Display *dpy, GLXDrawable draw);
@@ -1037,12 +1322,42 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    if (!draw->have_back || draw->type == LOADER_DRI3_DRAWABLE_PIXMAP)
       return ret;
 
-   draw->vtable->flush_drawable(draw, flush_flags);
+   if (draw->kbase_present && draw->type == LOADER_DRI3_DRAWABLE_WINDOW) {
+      struct dri_context *dri_context = draw->vtable->get_dri_context(draw);
+      unsigned kbase_flags = flush_flags;
+
+      /* EGL passes flush_flags == 0 and relies on egl_dri3_flush_drawable to
+       * flush the drawable & invalidate ancillary buffers.
+       */
+      if (kbase_flags == 0)
+         kbase_flags = __DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_INVALIDATE_ANCILLARY;
+
+      if (dri_context) {
+         dri_flush_with_fence(dri_context, draw->dri_drawable, kbase_flags,
+                              __DRI2_NOTHROTTLE_SWAPBUFFER, &kbase_fence);
+      }
+      if (draw->dri_screen_render_gpu)
+         kbase_pscreen = dri_get_pipe_screen(draw->dri_screen_render_gpu);
+   } else {
+      draw->vtable->flush_drawable(draw, flush_flags);
+   }
 
    back = dri3_find_back_alloc(draw);
    /* Could only happen when error case, like display is already closed. */
-   if (!back)
+   if (!back) {
+      if (kbase_fence && kbase_pscreen)
+         kbase_pscreen->fence_reference(kbase_pscreen, &kbase_fence, NULL);
       return ret;
+   }
+
+   if (draw->kbase_present && draw->type == LOADER_DRI3_DRAWABLE_WINDOW &&
+       draw->swap_interval != 0 &&
+       target_msc == 0 && divisor == 0 && remainder == 0) {
+      /* Ensure prior queued present jobs have been submitted before waiting
+       * for recv_sbc == send_sbc under draw->mtx.
+       */
+      dri3_kbase_drain_present_worker(draw);
+   }
 
    mtx_lock(&draw->mtx);
 
@@ -1161,48 +1476,132 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
       if (draw->cur_blit_source != -1)
          options |= XCB_PRESENT_OPTION_COPY;
 
-      if (draw->multiplanes_available)
+      if (draw->multiplanes_available && !draw->kbase_present)
          options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
 
       back->busy = 1;
       back->last_swap = draw->send_sbc;
 
-      if (!draw->region) {
-         draw->region = xcb_generate_id(draw->conn);
-         xcb_xfixes_create_region(draw->conn, draw->region, 0, NULL);
-      }
-
       xcb_xfixes_region_t region = 0;
       xcb_rectangle_t xcb_rects[64];
 
-      if (n_rects > 0 && n_rects <= ARRAY_SIZE(xcb_rects)) {
-         for (int i = 0; i < n_rects; i++) {
-            const int *rect = &rects[i * 4];
-            xcb_rects[i].x = rect[0];
-            xcb_rects[i].y = draw->height - rect[1] - rect[3];
-            xcb_rects[i].width = rect[2];
-            xcb_rects[i].height = rect[3];
+      if (draw->kbase_present) {
+         if (n_rects > 0 && n_rects <= ARRAY_SIZE(xcb_rects)) {
+            for (int i = 0; i < n_rects; i++) {
+               const int *rect = &rects[i * 4];
+               xcb_rects[i].x = rect[0];
+               xcb_rects[i].y = draw->height - rect[1] - rect[3];
+               xcb_rects[i].width = rect[2];
+               xcb_rects[i].height = rect[3];
+            }
+
+            region = xcb_generate_id(draw->conn);
+            xcb_xfixes_create_region(draw->conn, region, n_rects, xcb_rects);
          }
 
-         region = draw->region;
-         xcb_xfixes_set_region(draw->conn, region, n_rects, xcb_rects);
-      }
+         if (kbase_fence && kbase_pscreen)
+            kbase_pscreen->fence_reference(kbase_pscreen, &kbase_pacing_fence,
+                                           kbase_fence);
 
-      xcb_present_pixmap(draw->conn,
-                         draw->drawable,
-                         back->pixmap,
-                         (uint32_t) draw->send_sbc,
-                         0,                                    /* valid */
-                         region,                               /* update */
-                         0,                                    /* x_off */
-                         0,                                    /* y_off */
-                         None,                                 /* target_crtc */
-                         None,
-                         back->sync_fence,
-                         options,
-                         target_msc,
-                         divisor,
-                         remainder, 0, NULL);
+         kbase_job.buf_id = LOADER_DRI3_BACK_ID(draw->cur_back);
+         kbase_job.pixmap = back->pixmap;
+         kbase_job.dmabuf_fd = back->dmabuf_fd;
+         kbase_job.fence = kbase_fence;
+         kbase_job.pscreen = kbase_pscreen;
+         kbase_job.serial = (uint32_t) draw->send_sbc;
+         kbase_job.region = region;
+         kbase_job.idle_fence =
+            (draw->no_present_idle_fence || draw->use_raw_fd_modifier)
+               ? XCB_NONE
+               : back->sync_fence;
+         kbase_job.options = options;
+         kbase_job.target_msc = target_msc;
+         kbase_job.divisor = divisor;
+         kbase_job.remainder = remainder;
+         kbase_fence = NULL;
+
+         if (!draw->sync_present && dri3_kbase_ensure_present_worker(draw)) {
+            pthread_mutex_lock(&draw->present_mtx);
+            /* True MAILBOX coalescing for SwapInterval=0: if a previous
+             * un-presented frame is still queued behind the active present,
+             * supersede it in-place and immediately recycle its backbuffer so
+             * GPU throughput is never throttled by X11 Present IPC roundtrips.
+             */
+            if (draw->swap_interval == 0 &&
+                target_msc == 0 && divisor == 0 && remainder == 0 &&
+                !force_copy && !draw->have_fake_front &&
+                draw->present_count > 0) {
+               unsigned prev_idx =
+                  (draw->present_tail + LOADER_DRI3_MAX_BACK - 1) %
+                  LOADER_DRI3_MAX_BACK;
+               kbase_superseded = draw->present_queue[prev_idx];
+               draw->present_queue[prev_idx] = kbase_job;
+               kbase_has_superseded = true;
+               pthread_cond_signal(&draw->present_cond);
+            } else {
+               while (draw->present_count == LOADER_DRI3_MAX_BACK)
+                  pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+               draw->present_queue[draw->present_tail] = kbase_job;
+               draw->present_tail =
+                  (draw->present_tail + 1) % LOADER_DRI3_MAX_BACK;
+               draw->present_count++;
+               pthread_cond_signal(&draw->present_cond);
+            }
+            pthread_mutex_unlock(&draw->present_mtx);
+            if (kbase_has_superseded &&
+                kbase_superseded.buf_id >= 0 &&
+                kbase_superseded.buf_id < LOADER_DRI3_MAX_BACK) {
+               struct loader_dri3_buffer *sup_buf =
+                  draw->buffers[kbase_superseded.buf_id];
+               if (sup_buf && sup_buf->pixmap == kbase_superseded.pixmap) {
+                  sup_buf->busy = 0;
+                  sup_buf->last_swap = 0;
+               }
+            }
+            kbase_enqueued = true;
+         } else {
+            kbase_sync_inline = true;
+         }
+      } else {
+         if (!draw->region) {
+            draw->region = xcb_generate_id(draw->conn);
+            xcb_xfixes_create_region(draw->conn, draw->region, 0, NULL);
+         }
+
+         if (n_rects > 0 && n_rects <= ARRAY_SIZE(xcb_rects)) {
+            for (int i = 0; i < n_rects; i++) {
+               const int *rect = &rects[i * 4];
+               xcb_rects[i].x = rect[0];
+               xcb_rects[i].y = draw->height - rect[1] - rect[3];
+               xcb_rects[i].width = rect[2];
+               xcb_rects[i].height = rect[3];
+            }
+
+            region = draw->region;
+            xcb_xfixes_set_region(draw->conn, region, n_rects, xcb_rects);
+         }
+
+         xcb_sync_fence_t idle_fence =
+            (draw->no_present_idle_fence || draw->use_raw_fd_modifier)
+               ? XCB_NONE
+               : back->sync_fence;
+
+         xcb_present_pixmap(draw->conn,
+                            draw->drawable,
+                            back->pixmap,
+                            (uint32_t) draw->send_sbc,
+                            0,                                    /* valid */
+                            region,                               /* update */
+                            0,                                    /* x_off */
+                            0,                                    /* y_off */
+                            None,                                 /* target_crtc */
+                            None,
+                            idle_fence,
+                            options,
+                            target_msc,
+                            divisor,
+                            remainder, 0, NULL);
+      }
    } else {
       /* This can only be reached by double buffered GLXPbuffer. */
       assert(draw->type == LOADER_DRI3_DRAWABLE_PBUFFER);
@@ -1252,7 +1651,8 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
       new_back->last_swap = src->last_swap;
    }
 
-   xcb_flush(draw->conn);
+   if (!kbase_enqueued && !kbase_sync_inline)
+      xcb_flush(draw->conn);
    if (draw->stamp)
       ++(*draw->stamp);
 
@@ -1267,6 +1667,45 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
       !draw->queries_buffer_age && draw->block_on_depleted_buffers;
 
    mtx_unlock(&draw->mtx);
+
+   if (kbase_has_superseded) {
+      if (kbase_superseded.fence && kbase_superseded.pscreen)
+         kbase_superseded.pscreen->fence_reference(kbase_superseded.pscreen,
+                                                   &kbase_superseded.fence,
+                                                   NULL);
+      if (kbase_superseded.region) {
+         xcb_void_cookie_t rcookie =
+            xcb_xfixes_destroy_region_checked(draw->conn,
+                                              kbase_superseded.region);
+         xcb_discard_reply(draw->conn, rcookie.sequence);
+      }
+   }
+
+   if (kbase_sync_inline) {
+      dri3_kbase_execute_present_job(draw, &kbase_job);
+   } else if (kbase_enqueued && kbase_pscreen) {
+      /* Pace GPU submissions to LOADER_DRI3_KBASE_GPU_DEPTH (3) frames in
+       * flight so MAILBOX coalescing measures real GPU throughput without
+       * unbounded CPU-ahead latency or BO pool growth.
+       */
+      struct pipe_fence_handle *old_fence =
+         draw->gpu_fences[draw->gpu_fence_idx];
+      draw->gpu_fences[draw->gpu_fence_idx] = kbase_pacing_fence;
+      kbase_pacing_fence = NULL;
+      draw->gpu_fence_idx =
+         (draw->gpu_fence_idx + 1) % LOADER_DRI3_KBASE_GPU_DEPTH;
+      if (old_fence) {
+         kbase_pscreen->fence_finish(kbase_pscreen, NULL, old_fence,
+                                     OS_TIMEOUT_INFINITE);
+         kbase_pscreen->fence_reference(kbase_pscreen, &old_fence, NULL);
+      }
+   }
+
+   if (kbase_pacing_fence && kbase_pscreen)
+      kbase_pscreen->fence_reference(kbase_pscreen, &kbase_pacing_fence, NULL);
+
+   if (kbase_fence && kbase_pscreen)
+      kbase_pscreen->fence_reference(kbase_pscreen, &kbase_fence, NULL);
 
    dri_invalidate_drawable(draw->dri_drawable);
 
@@ -1419,96 +1858,110 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
    struct dri_image *pixmap_buffer = NULL, *linear_buffer_display_gpu = NULL;
    enum pipe_format format = loader_fourcc_to_pipe_format(fourcc);
    xcb_pixmap_t pixmap;
-   xcb_sync_fence_t sync_fence;
-   struct xshmfence *shm_fence;
-   int buffer_fds[4], fence_fd;
+   xcb_sync_fence_t sync_fence = 0;
+   struct xshmfence *shm_fence = NULL;
+   int buffer_fds[4], fence_fd = -1;
    int num_planes = 0;
    uint64_t *modifiers = NULL;
    uint32_t count = 0;
-   int i, mod;
+   int i = -1, mod;
    int ret;
 
    /* Create an xshmfence object and
     * prepare to send that to the X server
     */
+   if (!draw->use_raw_fd_modifier) {
+      fence_fd = xshmfence_alloc_shm();
+      if (fence_fd < 0)
+         return NULL;
 
-   fence_fd = xshmfence_alloc_shm();
-   if (fence_fd < 0)
-      return NULL;
-
-   shm_fence = xshmfence_map_shm(fence_fd);
-   if (shm_fence == NULL)
-      goto no_shm_fence;
+      shm_fence = xshmfence_map_shm(fence_fd);
+      if (shm_fence == NULL)
+         goto no_shm_fence;
+   }
 
    /* Allocate the image from the driver
     */
    buffer = calloc(1, sizeof *buffer);
    if (!buffer)
       goto no_buffer;
+   buffer->dmabuf_fd = -1;
 
    buffer->cpp = dri3_cpp_for_fourcc(fourcc);
    if (!buffer->cpp)
       goto no_image;
 
    if (draw->dri_screen_render_gpu == draw->dri_screen_display_gpu) {
-      if (draw->multiplanes_available && draw->dri_screen_render_gpu->base.screen->resource_create_with_modifiers) {
-         xcb_dri3_get_supported_modifiers_cookie_t mod_cookie;
-         xcb_dri3_get_supported_modifiers_reply_t *mod_reply;
-         xcb_generic_error_t *error = NULL;
+      uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+      unsigned int image_use = __DRI_IMAGE_USE_SHARE |
+                               __DRI_IMAGE_USE_SCANOUT |
+                               __DRI_IMAGE_USE_BACKBUFFER |
+                               (draw->is_protected_content ?
+                                __DRI_IMAGE_USE_PROTECTED : 0);
 
-         mod_cookie = xcb_dri3_get_supported_modifiers(draw->conn,
-                                                       draw->window,
-                                                       depth, buffer->cpp * 8);
-         mod_reply = xcb_dri3_get_supported_modifiers_reply(draw->conn,
-                                                            mod_cookie,
-                                                            &error);
-         if (!mod_reply)
-            goto no_image;
+      if (draw->kbase_present) {
+         image_use |= __DRI_IMAGE_USE_LINEAR;
+         buffer->image = dri_create_image(draw->dri_screen_render_gpu,
+                                          width, height, format,
+                                          &linear_mod, 1,
+                                          image_use,
+                                          buffer);
+      } else {
+         if (draw->multiplanes_available && draw->dri_screen_render_gpu->base.screen->resource_create_with_modifiers) {
+            xcb_dri3_get_supported_modifiers_cookie_t mod_cookie;
+            xcb_dri3_get_supported_modifiers_reply_t *mod_reply;
+            xcb_generic_error_t *error = NULL;
 
-         if (mod_reply->num_window_modifiers) {
-            count = mod_reply->num_window_modifiers;
-            modifiers = malloc(count * sizeof(uint64_t));
-            if (!modifiers) {
-               free(mod_reply);
+            mod_cookie = xcb_dri3_get_supported_modifiers(draw->conn,
+                                                          draw->window,
+                                                          depth, buffer->cpp * 8);
+            mod_reply = xcb_dri3_get_supported_modifiers_reply(draw->conn,
+                                                               mod_cookie,
+                                                               &error);
+            if (!mod_reply)
                goto no_image;
+
+            if (mod_reply->num_window_modifiers) {
+               count = mod_reply->num_window_modifiers;
+               modifiers = malloc(count * sizeof(uint64_t));
+               if (!modifiers) {
+                  free(mod_reply);
+                  goto no_image;
+               }
+
+               memcpy(modifiers,
+                      xcb_dri3_get_supported_modifiers_window_modifiers(mod_reply),
+                      count * sizeof(uint64_t));
+
+               if (!has_supported_modifier(draw, fourcc, modifiers, count)) {
+                  free(modifiers);
+                  count = 0;
+                  modifiers = NULL;
+               }
             }
 
-            memcpy(modifiers,
-                   xcb_dri3_get_supported_modifiers_window_modifiers(mod_reply),
-                   count * sizeof(uint64_t));
+            if (mod_reply->num_screen_modifiers && modifiers == NULL) {
+               count = mod_reply->num_screen_modifiers;
+               modifiers = malloc(count * sizeof(uint64_t));
+               if (!modifiers) {
+                  free(mod_reply);
+                  goto no_image;
+               }
 
-            if (!has_supported_modifier(draw, fourcc, modifiers, count)) {
-               free(modifiers);
-               count = 0;
-               modifiers = NULL;
+               memcpy(modifiers,
+                      xcb_dri3_get_supported_modifiers_screen_modifiers(mod_reply),
+                      count * sizeof(uint64_t));
             }
+
+            free(mod_reply);
          }
-
-         if (mod_reply->num_screen_modifiers && modifiers == NULL) {
-            count = mod_reply->num_screen_modifiers;
-            modifiers = malloc(count * sizeof(uint64_t));
-            if (!modifiers) {
-               free(mod_reply);
-               goto no_image;
-            }
-
-            memcpy(modifiers,
-                   xcb_dri3_get_supported_modifiers_screen_modifiers(mod_reply),
-                   count * sizeof(uint64_t));
-         }
-
-         free(mod_reply);
+         buffer->image = dri_create_image(draw->dri_screen_render_gpu,
+                                          width, height, format,
+                                          modifiers, count,
+                                          image_use,
+                                          buffer);
+         free(modifiers);
       }
-      buffer->image = dri_create_image(draw->dri_screen_render_gpu,
-                                       width, height, format,
-                                       modifiers, count,
-                                       __DRI_IMAGE_USE_SHARE |
-                                       __DRI_IMAGE_USE_SCANOUT |
-                                       __DRI_IMAGE_USE_BACKBUFFER |
-                                       (draw->is_protected_content ?
-                                        __DRI_IMAGE_USE_PROTECTED : 0),
-                                       buffer);
-      free(modifiers);
 
       pixmap_buffer = buffer->image;
 
@@ -1622,42 +2075,112 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
       dri2_destroy_image(linear_buffer_display_gpu);
    }
 
+   if (draw->kbase_present && num_planes > 0 && buffer_fds[0] >= 0) {
+      buffer->dmabuf_fd = fcntl(buffer_fds[0], F_DUPFD_CLOEXEC, 3);
+      if (buffer->dmabuf_fd < 0)
+         goto no_buffer_attrib;
+   }
+
    pixmap = xcb_generate_id(draw->conn);
 
    xcb_void_cookie_t cookie_pix, cookie_fence;
-   if (draw->multiplanes_available &&
-       buffer->modifier != DRM_FORMAT_MOD_INVALID) {
+   if (draw->use_raw_fd_modifier) {
       cookie_pix = xcb_dri3_pixmap_from_buffers_checked(draw->conn,
                                                         pixmap,
                                                         draw->window,
-                                                        num_planes,
+                                                        1,
                                                         width, height,
                                                         buffer->strides[0], buffer->offsets[0],
-                                                        buffer->strides[1], buffer->offsets[1],
-                                                        buffer->strides[2], buffer->offsets[2],
-                                                        buffer->strides[3], buffer->offsets[3],
+                                                        0, 0,
+                                                        0, 0,
+                                                        0, 0,
                                                         depth, buffer->cpp * 8,
-                                                        buffer->modifier,
+                                                        1274,
                                                         buffer_fds);
-   } else {
+      /* libxcb consumes buffer_fds[0]; mark remaining fds as consumed/close any extra */
+      buffer_fds[0] = -1;
+      for (int j = 1; j < num_planes; j++) {
+         if (buffer_fds[j] != -1) {
+            close(buffer_fds[j]);
+            buffer_fds[j] = -1;
+         }
+      }
+      if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffers(raw)"))
+         goto no_buffer_attrib;
+   } else if (draw->kbase_present) {
+      uint32_t size = (uint32_t)buffer->strides[0] * (uint32_t)height;
       cookie_pix = xcb_dri3_pixmap_from_buffer_checked(draw->conn,
                                                        pixmap,
                                                        draw->drawable,
-                                                       0,
+                                                       size,
                                                        width, height, buffer->strides[0],
                                                        depth, buffer->cpp * 8,
                                                        buffer_fds[0]);
+      buffer_fds[0] = -1;
+      for (int j = 1; j < num_planes; j++) {
+         if (buffer_fds[j] != -1) {
+            close(buffer_fds[j]);
+            buffer_fds[j] = -1;
+         }
+      }
+      if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffer(kbase)"))
+         goto no_buffer_attrib;
+
+      cookie_fence = xcb_dri3_fence_from_fd_checked(draw->conn,
+                                                    pixmap,
+                                                    (sync_fence = xcb_generate_id(draw->conn)),
+                                                    false,
+                                                    fence_fd);
+      fence_fd = -1;
+      /* Flush immediately after FenceFromFD so Termux:X11 does not batch its
+       * SCM_RIGHTS FD with the next buffer's PixmapFromBuffer request.
+       */
+      xcb_flush(draw->conn);
+      if (!check_xcb_error(cookie_fence, "xcb_dri3_fence_from_fd")) {
+         xcb_free_pixmap(draw->conn, pixmap);
+         goto no_buffer_attrib;
+      }
+   } else {
+      if (draw->multiplanes_available &&
+          buffer->modifier != DRM_FORMAT_MOD_INVALID) {
+         cookie_pix = xcb_dri3_pixmap_from_buffers_checked(draw->conn,
+                                                           pixmap,
+                                                           draw->window,
+                                                           num_planes,
+                                                           width, height,
+                                                           buffer->strides[0], buffer->offsets[0],
+                                                           buffer->strides[1], buffer->offsets[1],
+                                                           buffer->strides[2], buffer->offsets[2],
+                                                           buffer->strides[3], buffer->offsets[3],
+                                                           depth, buffer->cpp * 8,
+                                                           buffer->modifier,
+                                                           buffer_fds);
+         for (int j = 0; j < num_planes; j++)
+            buffer_fds[j] = -1;
+      } else {
+         cookie_pix = xcb_dri3_pixmap_from_buffer_checked(draw->conn,
+                                                          pixmap,
+                                                          draw->drawable,
+                                                          0,
+                                                          width, height, buffer->strides[0],
+                                                          depth, buffer->cpp * 8,
+                                                          buffer_fds[0]);
+         buffer_fds[0] = -1;
+      }
+      cookie_fence = xcb_dri3_fence_from_fd_checked(draw->conn,
+                                                    pixmap,
+                                                    (sync_fence = xcb_generate_id(draw->conn)),
+                                                    false,
+                                                    fence_fd);
+      fence_fd = -1;
+      /* Group error checking to limit round-trips. */
+      if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffer[s]"))
+         goto no_buffer_attrib;
+      if (!check_xcb_error(cookie_fence, "xcb_dri3_fence_from_fd")) {
+         xcb_free_pixmap(draw->conn, pixmap);
+         goto no_buffer_attrib;
+      }
    }
-   cookie_fence = xcb_dri3_fence_from_fd_checked(draw->conn,
-                                                 pixmap,
-                                                 (sync_fence = xcb_generate_id(draw->conn)),
-                                                 false,
-                                                 fence_fd);
-   /* Group error checking to limit round-trips. */
-   if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffer[s]"))
-      goto no_buffer_attrib;
-   if (!check_xcb_error(cookie_fence, "xcb_dri3_fence_from_fd"))
-      goto no_buffer_attrib;
 
    buffer->pixmap = pixmap;
    buffer->own_pixmap = true;
@@ -1673,10 +2196,17 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
    return buffer;
 
 no_buffer_attrib:
-   do {
+   if (buffer->dmabuf_fd >= 0) {
+      close(buffer->dmabuf_fd);
+      buffer->dmabuf_fd = -1;
+   }
+   if (i >= num_planes)
+      i = num_planes - 1;
+   while (i >= 0) {
       if (buffer_fds[i] != -1)
          close(buffer_fds[i]);
-   } while (--i >= 0);
+      i--;
+   }
    dri2_destroy_image(pixmap_buffer);
 no_linear_buffer:
    if (draw->dri_screen_render_gpu != draw->dri_screen_display_gpu)
@@ -1684,9 +2214,11 @@ no_linear_buffer:
 no_image:
    free(buffer);
 no_buffer:
-   xshmfence_unmap_shm(shm_fence);
+   if (shm_fence)
+      xshmfence_unmap_shm(shm_fence);
 no_shm_fence:
-   close(fence_fd);
+   if (fence_fd >= 0)
+      close(fence_fd);
    return NULL;
 }
 
@@ -1966,6 +2498,7 @@ dri3_get_pixmap_buffer(struct dri_drawable *driDrawable, unsigned int fourcc,
    buffer = calloc(1, sizeof *buffer);
    if (!buffer)
       goto no_buffer;
+   buffer->dmabuf_fd = -1;
 
    fence_fd = xshmfence_alloc_shm();
    if (fence_fd < 0)
@@ -2117,7 +2650,7 @@ dri3_get_buffer(struct dri_drawable *driDrawable,
       dri3_set_render_buffer(draw, buf_id, buffer);
    }
 
-   if (fence_await)
+   if (fence_await && !(draw->no_present_idle_fence || draw->use_raw_fd_modifier))
       dri3_fence_await(draw->conn, draw, buffer);
 
    /*
@@ -2327,6 +2860,7 @@ loader_dri3_swapbuffer_barrier(struct loader_dri3_drawable *draw)
 {
    int64_t ust, msc, sbc;
 
+   dri3_kbase_drain_present_worker(draw);
    (void) loader_dri3_wait_for_sbc(draw, 0, &ust, &msc, &sbc);
 }
 

@@ -25,6 +25,7 @@
 
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
@@ -80,6 +81,56 @@ x11_dri3_open(xcb_connection_t *conn,
    free(fixes_reply);
 
    return fd;
+}
+
+int
+x11_dri3_open_kbase_device(xcb_connection_t *conn)
+{
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      return -1;
+
+   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+   if (!override || strcmp(override, "panfrost") != 0)
+      return -1;
+
+   const char *opt = getenv("PANFROST_KBASE_X11_DRI3");
+   if (opt && strcmp(opt, "0") == 0)
+      return -1;
+
+   const char *heap = getenv("PANVK_KBASE_DMA_HEAP");
+   if (!heap || !*heap)
+      heap = "/dev/dma_heap/system";
+   if (access(heap, R_OK) != 0)
+      return -1;
+
+   xcb_prefetch_extension_data(conn, &xcb_dri3_id);
+   xcb_prefetch_extension_data(conn, &xcb_present_id);
+
+   const xcb_query_extension_reply_t *extension =
+      xcb_get_extension_data(conn, &xcb_dri3_id);
+   if (!(extension && extension->present))
+      return -1;
+
+   extension = xcb_get_extension_data(conn, &xcb_present_id);
+   if (!(extension && extension->present))
+      return -1;
+
+   xcb_xfixes_query_version_cookie_t fixes_cookie =
+      xcb_xfixes_query_version(conn,
+                               XCB_XFIXES_MAJOR_VERSION,
+                               XCB_XFIXES_MINOR_VERSION);
+   xcb_xfixes_query_version_reply_t *fixes_reply =
+      xcb_xfixes_query_version_reply(conn, fixes_cookie, NULL);
+   if (!fixes_reply || fixes_reply->major_version < 2) {
+      free(fixes_reply);
+      return -1;
+   }
+   free(fixes_reply);
+
+   return open(kbase_dev, O_RDWR | O_CLOEXEC);
 }
 
 /* Only request versions of these protocols which we actually support. */

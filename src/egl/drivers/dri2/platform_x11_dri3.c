@@ -512,6 +512,26 @@ dri3_x11_connect(struct dri2_egl_display *dri2_dpy, bool swrast)
    dri2_dpy->fd_render_gpu =
       x11_dri3_open(dri2_dpy->conn, dri2_dpy->screen->root, 0);
    if (dri2_dpy->fd_render_gpu < 0) {
+      if (!swrast) {
+         int kfd = x11_dri3_open_kbase_device(dri2_dpy->conn);
+         if (kfd >= 0) {
+            char *drv = strdup("panfrost");
+            if (!drv) {
+               close(kfd);
+               return false;
+            }
+            free(dri2_dpy->driver_name);
+            dri2_dpy->driver_name = drv;
+            dri2_dpy->fd_render_gpu = kfd;
+            dri2_dpy->fd_display_gpu = kfd;
+            dri2_dpy->is_kbase_dri3 = true;
+            dri2_dpy->swrast = false;
+            dri2_dpy->swrast_not_kms = false;
+            dri2_dpy->kopper = false;
+            return true;
+         }
+      }
+
       int conn_error = xcb_connection_has_error(dri2_dpy->conn);
       if (!swrast) {
          _eglLog(_EGL_WARNING, "DRI3 error: Could not get DRI3 device");

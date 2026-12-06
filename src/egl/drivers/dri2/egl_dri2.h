@@ -255,6 +255,7 @@ struct dri2_egl_display {
    xcb_connection_t *conn;
    xcb_screen_t *screen;
    bool swap_available;
+   bool is_kbase_dri3;
 #ifdef HAVE_LIBDRM
    struct loader_screen_resources screen_resources;
 #endif
