@@ -93,6 +93,7 @@ impl WordCopies<'_> {
 
                     if op.round == FRound::NearestEven
                         && op.clamp == FClamp::None
+                        && !op.dst.lanes.is_f16_narrow()
                     {
                         if op.srcs[0].is_fneg_zero(op.dst_type) {
                             self.add_copy(ssa, op.srcs[1].clone(), op.dst_type);
