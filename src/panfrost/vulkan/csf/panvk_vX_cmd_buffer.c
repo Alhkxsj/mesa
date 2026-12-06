@@ -75,9 +75,12 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
  * points to 0.
  */
 static void
-flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
+flush_sync_points(struct panvk_cmd_buffer *cmdbuf, uint8_t subqueue_mask)
 {
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      if (!(subqueue_mask & BITFIELD_BIT(i)))
+         continue;
+
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
 
       if (!cs_is_valid(b)) {
@@ -281,12 +284,27 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
          work_subqueues |= BITFIELD_BIT(i);
    }
    cmdbuf->state.work_subqueues = work_subqueues;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
+      cmdbuf->state.final_sync_points[i] = cmdbuf->state.cs[i].relative_sync_point;
 
-   flush_sync_points(cmdbuf);
-
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const bool is_secondary =
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   /* On primary kbase command buffers with at least one active subqueue, leave
+    * completely idle subqueues (e.g. COMPUTE on pure-graphics frames) empty
+    * instead of emitting register-only progress_seqno updates + ringing their
+    * CSF doorbell. kbase_compute_submit_immediate() accumulates final_sync_points
+    * on the CPU and flushes them in the ring prologue before the idle subqueue's
+    * next real stream executes. */
+   const bool defer_idle_subqueues =
+      kbase_compute && !is_secondary && work_subqueues != 0 &&
+      !PANVK_DEBUG(ALIAS_WRITEBACK) && !PANVK_DEBUG(ALIAS_GEOMETRY);
+
+   flush_sync_points(cmdbuf,
+                     defer_idle_subqueues
+                        ? work_subqueues
+                        : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
+
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    /* Secondary command buffers run inline via cs_call inside a primary; never
     * drain L2+LSC mid-frame at secondary end. On kbase with submit batching,
     * cs_pool/desc_pool are ACE-Lite IO_COHERENT and a single submit-end CLEAN
@@ -307,6 +325,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
       } else if (kbase_compute && !(work_subqueues & BITFIELD_BIT(i))) {
+         if (defer_idle_subqueues) {
+            /* Subqueue was 100% empty before flush_sync_points() and skipped
+             * above: keep root_chunk empty so submit skips ringing its doorbell. */
+            continue;
+         }
          /* A subqueue with no work before flush_sync_points() either is
           * completely empty or contains only register-only progress_seqno
           * updates (ADD_IMM64), so it never needs a full L2+LSC cache clean.
@@ -1240,7 +1263,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    /* Write out any pending seqno changes to registers before calling
     * secondary command buffers. */
-   flush_sync_points(primary);
+   flush_sync_points(primary, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);

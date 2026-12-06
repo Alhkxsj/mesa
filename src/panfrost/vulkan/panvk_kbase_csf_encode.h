@@ -26,6 +26,8 @@ struct panvk_kbase_csf_encode_info {
    uint32_t iterator_slot;
    uint32_t iterator_mask;
    uint32_t context_register;
+   uint32_t progress_seqno_base_reg;
+   uint64_t deferred_progress[3];
    uint32_t resource_mask;
    uint64_t context_address;
    uint64_t heap_address;

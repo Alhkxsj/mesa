@@ -100,6 +100,7 @@ struct panvk_gpu_queue {
       struct panvk_priv_bo *init_stream;
       uint32_t init_size[PANVK_SUBQUEUE_COUNT];
       uint64_t targets[PANVK_SUBQUEUE_COUNT];
+      uint64_t deferred_progress[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
       struct kbase_kmod_heap *heap;
       struct kbase_kmod_heap *retired_heap;
       struct kbase_kmod_alias *desc_alias;

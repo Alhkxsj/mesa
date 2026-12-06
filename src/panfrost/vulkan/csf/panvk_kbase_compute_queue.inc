@@ -141,6 +141,7 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
                              uint32_t stream_count, uint64_t heap,
                              uint32_t flush_id, bool skip_pre_flush,
                              bool post_clean,
+                             const uint64_t deferred_progress[PANVK_SUBQUEUE_COUNT],
                              const struct panvk_kbase_timeline_wait *timeline_waits,
                              uint32_t timeline_wait_count,
                              const struct panvk_kbase_timeline_wait *completion_waits,
@@ -161,6 +162,12 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .iterator_slot = SB_ITER(0),
       .iterator_mask = dev->csf.sb.all_iters_mask,
       .context_register = PANVK_CS_REG_SUBQUEUE_CTX_START,
+      .progress_seqno_base_reg = PANVK_CS_REG_PROGRESS_SEQNO_START,
+      .deferred_progress = {
+         deferred_progress ? deferred_progress[0] : 0,
+         deferred_progress ? deferred_progress[1] : 0,
+         deferred_progress ? deferred_progress[2] : 0,
+      },
       .resource_mask = get_resource_mask(subqueue),
       .context_address = panvk_priv_mem_dev_addr(queue->subqueues[subqueue].context),
       .heap_address = subqueue == PANVK_SUBQUEUE_COMPUTE ? 0 : heap,
@@ -234,7 +241,7 @@ kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .size = stream_size,
    };
    return kbase_compute_encode_streams(queue, subqueue, &single, 1, heap,
-                                       flush_id, skip_pre_flush, false,
+                                       flush_id, skip_pre_flush, false, NULL,
                                        timeline_waits, timeline_wait_count,
                                        completion_waits, completion_wait_count,
                                        timeline_signals, timeline_signal_count,
@@ -1117,6 +1124,41 @@ static const struct panvk_kbase_completion_ops kbase_completion_ops = {
  * dimensions that have not been measured yet. */
 #define KBASE_TILER_DRAW_BUDGET 458752u
 
+struct kbase_batch_meta {
+   uint8_t active_mask;
+   uint64_t sync_points[PANVK_SUBQUEUE_COUNT];
+};
+
+static inline uint8_t
+kbase_cmdbuf_active_mask(struct panvk_cmd_buffer *cmdbuf)
+{
+   uint8_t mask = 0;
+   for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+      if (cs_root_chunk_size(panvk_get_cs_builder(cmdbuf, j)))
+         mask |= BITFIELD_BIT(j);
+   }
+   return mask;
+}
+
+static uint32_t
+kbase_next_batch_end(const struct vk_queue_submit *submit, uint32_t start,
+                     uint32_t limit)
+{
+   const uint32_t max_end = MIN2(start + limit, submit->command_buffer_count);
+   struct panvk_cmd_buffer *first =
+      container_of(submit->command_buffers[start], struct panvk_cmd_buffer, vk);
+   const uint8_t mask = kbase_cmdbuf_active_mask(first);
+   uint32_t end = start + 1;
+   while (end < max_end) {
+      struct panvk_cmd_buffer *cb =
+         container_of(submit->command_buffers[end], struct panvk_cmd_buffer, vk);
+      if (kbase_cmdbuf_active_mask(cb) != mask)
+         break;
+      end++;
+   }
+   return end;
+}
+
 static bool
 kbase_heap_renew_due(uint32_t submits, uint64_t draws, uint32_t submit_interval,
                      uint64_t draw_budget)
@@ -1332,10 +1374,15 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    const uint32_t cmdbuf_count = submit->command_buffer_count;
    struct kbase_compute_entry entries_stack[PANVK_SUBQUEUE_COUNT];
    struct kbase_compute_entry *entries = NULL;
+   struct kbase_batch_meta batch_meta_stack[1];
+   struct kbase_batch_meta *batch_meta = NULL;
    bool entries_heap = false;
    struct kbase_compute_entry rearm[2];
    uint64_t planned[PANVK_SUBQUEUE_COUNT];
    memcpy(planned, queue->kbase.targets, sizeof(planned));
+   uint64_t planned_deferred[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+   memcpy(planned_deferred, queue->kbase.deferred_progress,
+          sizeof(planned_deferred));
    uint64_t heap = renew_heap ? kbase_kmod_heap_context(replacement) :
                                 kbase_kmod_heap_context(queue->kbase.heap);
    VkResult result = VK_SUCCESS;
@@ -1360,7 +1407,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
     * fused completion waits + timeline signals on the final batch. */
    enum {
       KBASE_RING_ENTRY_WORDS = 512,
-      KBASE_RING_FIXED_WORDS = 48,
+      KBASE_RING_FIXED_WORDS = 64,
       KBASE_RING_WORDS_PER_WAIT = 8,
       KBASE_RING_WORDS_PER_SIGNAL = 8,
       KBASE_RING_WORDS_PER_CALL = 5,
@@ -1378,7 +1425,10 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       KBASE_RING_ENTRY_WORDS > first_reserved
          ? (KBASE_RING_ENTRY_WORDS - first_reserved)
          : KBASE_RING_WORDS_PER_CALL;
-   const uint32_t rest_reserved = KBASE_RING_FIXED_WORDS + tail_signal_words;
+   /* Reserve first_wait_words on every wave as well, because a subqueue that
+    * was idle in wave 0 may first become active in a later wave and must still
+    * fit all submit-level GPU waits inside its 512-word ring entry. */
+   const uint32_t rest_reserved = first_reserved;
    const uint32_t rest_avail =
       KBASE_RING_ENTRY_WORDS > rest_reserved
          ? (KBASE_RING_ENTRY_WORDS - rest_reserved)
@@ -1392,16 +1442,24 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                             (uint32_t)KBASE_MAX_BATCH_STREAMS)
                     : 1u;
    uint32_t planned_batches = 0;
-   if (cmdbuf_count) {
-      if (cmdbuf_count <= first_batch_limit) {
-         planned_batches = 1;
-      } else {
-         uint32_t rem = cmdbuf_count - first_batch_limit;
-         planned_batches = 1 + (rem + rest_batch_limit - 1) / rest_batch_limit;
+   uint32_t last_active_wave[PANVK_SUBQUEUE_COUNT] = {0, 0, 0};
+   for (uint32_t start = 0; start < cmdbuf_count; ) {
+      const uint32_t limit = (start == 0) ? first_batch_limit : rest_batch_limit;
+      uint32_t next_end = kbase_next_batch_end(submit, start, limit);
+      struct panvk_cmd_buffer *first_cb =
+         container_of(submit->command_buffers[start], struct panvk_cmd_buffer, vk);
+      uint8_t mask = kbase_cmdbuf_active_mask(first_cb);
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         if (mask & BITFIELD_BIT(j))
+            last_active_wave[j] = planned_batches;
       }
+      start = next_end;
+      planned_batches++;
    }
    if (planned_batches == 1) {
       entries = entries_stack;
+      batch_meta = batch_meta_stack;
+      memset(batch_meta, 0, sizeof(batch_meta_stack));
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
          entries[j].size = 0;
          entries[j].stream_cpu = NULL;
@@ -1409,7 +1467,12 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       }
    } else if (planned_batches > 1) {
       entries = calloc((size_t)planned_batches * PANVK_SUBQUEUE_COUNT, sizeof(*entries));
-      if (!entries) {
+      batch_meta = calloc(planned_batches, sizeof(*batch_meta));
+      if (!entries || !batch_meta) {
+         free(entries);
+         free(batch_meta);
+         entries = NULL;
+         batch_meta = NULL;
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto out;
       }
@@ -1437,24 +1500,28 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    bool last_compute_post_clean = false;
    uint32_t last_compute_wait_count = 0;
    struct panvk_kbase_csf_stream last_compute_streams[KBASE_MAX_BATCH_STREAMS];
+   uint64_t last_compute_deferred[PANVK_SUBQUEUE_COUNT] = {0};
    uint32_t last_compute_stream_count = 0;
+   uint8_t subqueue_waited_mask = 0;
    for (uint32_t start = 0; start < cmdbuf_count; ) {
       const bool is_first_batch = (start == 0);
       const uint32_t limit = is_first_batch ? first_batch_limit : rest_batch_limit;
-      uint32_t end = MIN2(start + limit, cmdbuf_count);
+      uint32_t end = kbase_next_batch_end(submit, start, limit);
       const bool is_last_batch = (end == cmdbuf_count);
       const uint32_t b_idx = batch_count++;
       uint32_t wave_flush_id = panvk_get_flush_id(dev);
-      const uint32_t batch_wait_count =
-         (is_first_batch || !batch_enabled) ? gpu_wait_count : 0;
 
       uint8_t batch_work_subqueues = 0;
+      uint64_t wave_sync_points[PANVK_SUBQUEUE_COUNT] = {0};
       for (uint32_t i = start; i < end; i++) {
          struct panvk_cmd_buffer *cmdbuf =
             container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
          batch_work_subqueues |= cmdbuf->state.work_subqueues;
+         for (unsigned s = 0; s < PANVK_SUBQUEUE_COUNT; s++)
+            wave_sync_points[s] += cmdbuf->state.final_sync_points[s];
       }
 
+      uint8_t wave_active_mask = 0;
       for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
          struct panvk_kbase_csf_stream streams[KBASE_MAX_BATCH_STREAMS];
          uint32_t stream_count = 0;
@@ -1473,8 +1540,12 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                .size = sz,
             };
          }
-         if (!stream_count)
+         if (!stream_count) {
+            for (unsigned s = 0; s < PANVK_SUBQUEUE_COUNT; s++)
+               planned_deferred[j][s] += wave_sync_points[s];
             continue;
+         }
+         wave_active_mask |= BITFIELD_BIT(j);
 
          struct kbase_compute_entry *entry =
             &entries[b_idx * PANVK_SUBQUEUE_COUNT + j];
@@ -1483,42 +1554,62 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
             goto out;
          }
          entry->target = ++planned[j];
+         /* Attach submit-level GPU waits on each subqueue's first active wave
+          * so multi-wave active-mask transitions (e.g. [gfx, compute]) never
+          * drop semaphore waits on a subqueue that was idle in wave 0. */
+         const uint32_t entry_wait_count =
+            (!batch_enabled || !(subqueue_waited_mask & BITFIELD_BIT(j)))
+               ? gpu_wait_count
+               : 0;
+         subqueue_waited_mask |= BITFIELD_BIT(j);
          const bool subqueue_has_work =
             (batch_work_subqueues & BITFIELD_BIT(j)) != 0;
          const bool skip_pre_flush =
-            batch_work_subqueues != 0 && !subqueue_has_work && !batch_wait_count;
+            batch_work_subqueues != 0 && !subqueue_has_work && !entry_wait_count;
          /* When batching defers finish_cs() clean to submit end, emit a single
-          * L2+LSC CLEAN (OTHER=NONE) on the final batch for every active
-          * writing subqueue (avoiding inter-wave wipes and VT ordering races). */
+          * L2+LSC CLEAN (OTHER=NONE) on each active subqueue's final active
+          * wave in this submit (avoiding inter-wave wipes and missing cleans
+          * on earlier-wave-only subqueues). */
+         const bool is_sq_last_wave = (b_idx == last_active_wave[j]);
          const bool post_clean =
-            batch_enabled && is_last_batch &&
+            batch_enabled && is_sq_last_wave &&
             (subqueue_has_work ||
              (batch_work_subqueues == 0 && j == PANVK_SUBQUEUE_COMPUTE));
+         uint64_t entry_deferred[PANVK_SUBQUEUE_COUNT];
+         memcpy(entry_deferred, planned_deferred[j], sizeof(entry_deferred));
+         memset(planned_deferred[j], 0, sizeof(planned_deferred[j]));
          if (is_last_batch && j == PANVK_SUBQUEUE_COMPUTE) {
             last_wave_flush_id = wave_flush_id;
             last_compute_skip_pre_flush = skip_pre_flush;
             last_compute_post_clean = post_clean;
-            last_compute_wait_count = batch_wait_count;
+            last_compute_wait_count = entry_wait_count;
             memcpy(last_compute_streams, streams,
                    stream_count * sizeof(streams[0]));
+            memcpy(last_compute_deferred, entry_deferred,
+                   sizeof(last_compute_deferred));
             last_compute_stream_count = stream_count;
          }
          if (!kbase_compute_encode_streams(queue, j, streams, stream_count,
                                            heap, wave_flush_id, skip_pre_flush,
-                                           post_clean, timeline_waits,
-                                           batch_wait_count, NULL, 0, NULL, 0,
-                                           entry)) {
+                                           post_clean, entry_deferred,
+                                           timeline_waits, entry_wait_count,
+                                           NULL, 0, NULL, 0, entry)) {
             result = VK_ERROR_UNKNOWN;
             goto out;
          }
          entry->stream_cpu = first_cpu;
       }
+      batch_meta[b_idx].active_mask = wave_active_mask;
+      memcpy(batch_meta[b_idx].sync_points, wave_sync_points,
+             sizeof(wave_sync_points));
       start = end;
    }
-   result = vk_sync_wait_many(&dev->vk, cpu_wait_count, cpu_waits,
-                              VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-   if (result != VK_SUCCESS)
-      goto out;
+   if (cpu_wait_count) {
+      result = vk_sync_wait_many(&dev->vk, cpu_wait_count, cpu_waits,
+                                 VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS)
+         goto out;
+   }
    for (uint32_t i = 0; i < cpu_wait_count; i++) {
       result = vk_sync_reset(&dev->vk, cpu_waits[i].sync);
       if (result != VK_SUCCESS) {
@@ -1614,6 +1705,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                                           last_wave_flush_id,
                                           last_compute_skip_pre_flush,
                                           last_compute_post_clean,
+                                          last_compute_deferred,
                                           timeline_waits,
                                           last_compute_wait_count,
                                           completion_waits,
@@ -1658,6 +1750,15 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       result = kbase_compute_execute(queue, wave, count, !async_submit);
       if (result != VK_SUCCESS)
          goto out;
+      for (unsigned j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+         if (batch_meta[i].active_mask & BITFIELD_BIT(j)) {
+            memset(queue->kbase.deferred_progress[j], 0,
+                   sizeof(queue->kbase.deferred_progress[j]));
+         } else {
+            for (unsigned s = 0; s < PANVK_SUBQUEUE_COUNT; s++)
+               queue->kbase.deferred_progress[j][s] += batch_meta[i].sync_points[s];
+         }
+      }
    }
    if (gpu_wait_count && !submitted_any_work) {
       /* Empty submit waiting only on binary semaphores already armed on this
@@ -1770,8 +1871,10 @@ out:
    }
    if (cpu_waits_heap)
       free(cpu_waits);
-   if (entries_heap)
+   if (entries_heap) {
       free(entries);
+      free(batch_meta);
+   }
    if (replacement && kbase_kmod_heap_destroy(replacement)) {
       queue->kbase.retired_heap = replacement;
       dev->kbase.quarantined = true;

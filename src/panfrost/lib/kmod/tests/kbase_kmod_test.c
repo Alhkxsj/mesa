@@ -502,6 +502,13 @@ __wrap_munmap(void *addr, size_t length)
 int
 __wrap_open(const char *path, int flags, ...)
 {
+   if (!strcmp(path, "/dev/dma_heap/mtk_mm-uncached") ||
+       !strcmp(path, "/dev/dma_heap/system-uncached") ||
+       !strcmp(path, "/dev/dma_heap/mtk_mm")) {
+      check(flags == (O_RDONLY | O_CLOEXEC));
+      errno = ENOENT;
+      return -1;
+   }
    if (!strcmp(path, "/dev/dma_heap/system")) {
       /* Lazy dma-heap open for exportable (vm == NULL) allocations. */
       check(flags == (O_RDONLY | O_CLOEXEC));

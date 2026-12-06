@@ -35,6 +35,7 @@ panvk_per_arch(CreateEvent)(VkDevice _device,
    };
 
    if (panvk_device_uses_kbase(device)) {
+      __atomic_store_n(&device->kbase.has_events, true, __ATOMIC_RELEASE);
       struct panvk_priv_bo *sync_bo;
       VkResult result = panvk_priv_bo_create(
          device, info.size, PAN_KMOD_BO_FLAG_CSF_EVENT,

@@ -66,6 +66,34 @@ kbase_sync64_wait(struct cs_builder *b, struct cs_index addr64,
 }
 
 static void
+kbase_add_u64_const(struct cs_builder *b, struct cs_index reg64, uint64_t delta)
+{
+   if (!delta)
+      return;
+
+   uint32_t lo = (uint32_t)delta;
+   while (lo) {
+      uint32_t step = MIN2(lo, (uint32_t)INT32_MAX);
+      cs_add_imm64(b, reg64, reg64, (int32_t)step);
+      lo -= step;
+   }
+
+   uint32_t hi = (uint32_t)(delta >> 32);
+   if (hi) {
+      struct cs_index reg_hi = {
+         .type = CS_INDEX_REGISTER,
+         .size = 1,
+         .reg = reg64.reg + 1,
+      };
+      while (hi) {
+         uint32_t step = MIN2(hi, (uint32_t)INT32_MAX);
+         cs_add_imm32(b, reg_hi, reg_hi, (int32_t)step);
+         hi -= step;
+      }
+   }
+}
+
+static void
 kbase_clean_caches(struct cs_builder *b,
                    const struct panvk_kbase_csf_encode_info *info,
                    struct cs_index flush_id)
@@ -229,6 +257,25 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
    for (uint32_t i = 0; i < info->timeline_wait_count; i++) {
       const struct panvk_kbase_timeline_wait *wait = &info->timeline_waits[i];
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
+   }
+
+   bool has_deferred_progress =
+      info->deferred_progress[0] || info->deferred_progress[1] ||
+      info->deferred_progress[2];
+   if (has_deferred_progress) {
+      if ((info->progress_seqno_base_reg & 1) ||
+          info->progress_seqno_base_reg + 6 >
+             info->register_count - info->unpreserved_count) {
+         cs_builder_fini(&b);
+         return false;
+      }
+      for (uint32_t i = 0; i < 3; i++) {
+         if (info->deferred_progress[i]) {
+            kbase_add_u64_const(&b,
+                                cs_reg64(&b, info->progress_seqno_base_reg + i * 2),
+                                info->deferred_progress[i]);
+         }
+      }
    }
 
    if (info->stream_count) {
