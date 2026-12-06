@@ -33,6 +33,13 @@ fn is_barrier(op: &Op) -> bool {
     matches!(op, Op::Barrier(_) | Op::ScheduleBarrier(_))
 }
 
+fn is_latency_hiding_msg(model: &dyn Model, op: &Op) -> bool {
+    model.op_is_message(op)
+        && !is_mem_write(op)
+        && !op.writes_discard()
+        && !matches!(op, Op::Blend(_) | Op::BlendCall(_) | Op::Barrier(_))
+}
+
 fn respects_barrier(op: &Op) -> bool {
     // ALU can freely slide past barriers
     is_barrier(op) || is_mem(op)
@@ -233,9 +240,31 @@ fn pressure_schedule_block(
         })
         .collect();
 
+    let orig_max_reg = bl.max_live_bytes().reg;
+    // Target 32-register (128B) 100% occupancy budget on v9-v14 (including
+    // Mali-G925 v13), leaving 6-register headroom for post-schedule legalize()
+    // so latency-hiding hoisting never pushes a <=32-reg shader over the cliff.
+    let cliff_budget: u32 = if model.arch() < 15 { 32 * 4 } else { 16 * 4 };
+    let safe_headroom: u32 = if model.arch() < 15 { 26 * 4 } else { 12 * 4 };
+    let pressure_budget = orig_max_reg.max(safe_headroom).min(cliff_budget);
+    let max_allowed_reg = if orig_max_reg <= cliff_budget {
+        pressure_budget
+    } else {
+        orig_max_reg
+    };
+
+    let mut orig_msg_pos_sum: usize = 0;
+    let mut new_msg_pos_sum: usize = 0;
+    for ip in body_range.clone() {
+        if is_latency_hiding_msg(model, &b.instrs[ip].op) {
+            orig_msg_pos_sum += ip;
+        }
+    }
+
     loop {
         let mut best_ip = usize::MAX;
-        let mut best_pressure = i32::MAX;
+        let mut best_key = (true, true, i32::MAX);
+        let cur_reg = live.bytes().reg;
         for ip in deps.ready() {
             let mut rel_pressure = 0_i32;
             for ssa in b.instrs[ip].iter_ssa_defs() {
@@ -248,9 +277,28 @@ fn pressure_schedule_block(
                     rel_pressure += i32::from(ssa.bytes());
                 }
             }
-            if rel_pressure <= best_pressure {
+
+            let is_msg = is_latency_hiding_msg(model, &b.instrs[ip].op);
+            let next_reg = (cur_reg as i32 + rel_pressure).max(0) as u32;
+            // In bottom-up scheduling, picking non-messages first pushes
+            // latency-hiding read messages earlier in the block. Never let
+            // latency-hiding push live bytes above pressure_budget.
+            let key = if orig_max_reg <= cliff_budget
+                && next_reg <= pressure_budget
+            {
+                // Safe under the 32-reg cliff: prioritize hoisting read
+                // messages (schedule non-messages first bottom-up), then
+                // minimize pressure.
+                (false, is_msg, rel_pressure)
+            } else {
+                // Above the cliff: focus on reducing pressure first, using
+                // message hoisting as tie-breaker.
+                (next_reg > max_allowed_reg, false, rel_pressure)
+            };
+
+            if key <= best_key {
                 best_ip = ip;
-                best_pressure = rel_pressure;
+                best_key = key;
             }
         }
 
@@ -262,6 +310,9 @@ fn pressure_schedule_block(
         assert!(schedule[best_ip] == usize::MAX);
         end_ip -= 1;
         schedule[best_ip] = end_ip;
+        if is_latency_hiding_msg(model, &b.instrs[best_ip].op) {
+            new_msg_pos_sum += end_ip;
+        }
 
         let bytes = live.insert_instr_bottom_up(model, &b.instrs[best_ip]);
         max_live = max_live.max(bytes);
@@ -272,8 +323,15 @@ fn pressure_schedule_block(
     // Assert we placed all of them
     assert!(end_ip == body_range.start);
 
-    // Replace with the new scheduling if it's better.
-    if max_live.reg < bl.max_live_bytes().reg {
+    // Accept the new schedule if it reduces register pressure, OR (only when
+    // already within the 32-reg occupancy cliff) keeps pressure within the safe
+    // headroom while hoisting read messages earlier. Never extend live ranges
+    // in high-pressure / spilling (>32-reg) shaders.
+    let better_pressure = max_live.reg < orig_max_reg;
+    let better_latency = orig_max_reg <= cliff_budget
+        && max_live.reg <= max_allowed_reg
+        && new_msg_pos_sum < orig_msg_pos_sum;
+    if better_pressure || better_latency {
         // SAFETY:
         //
         // We already asserted that we placed each instruction exactly once.

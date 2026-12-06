@@ -2617,7 +2617,25 @@ impl Shader<'_> {
         let mut live = Liveness::for_shader(self);
         let max_live = live.max_live_bytes();
         assert_eq!(max_live.mem, 0);
-        if max_live.reg > u32::from(reg_limit) {
+        if self.model.arch() < 15
+            && !DEBUG.contains(DebugFlags::SPILL)
+            && max_live.reg > 32 * 4
+            && max_live.reg <= u32::from(reg_limit)
+            && self.can_remat_to_limit(&live, 32 * 4)
+        {
+            // Recover 100% occupancy (32 regs vs 64 regs on v9-v14) using
+            // zero-cost Imm32/FAU rematerialization without any memory spills.
+            reg_limit = 32 * 4;
+            self.spill_values_remat_only(live, reg_limit.into());
+            if DEBUG.contains(DebugFlags::PRINT) {
+                eprintln!("Kraid shader after 32-reg remat:\n{self}");
+            }
+
+            pass!(self.repair_ssa());
+            pass!(self.opt_dce());
+
+            live = Liveness::for_shader(self);
+        } else if max_live.reg > u32::from(reg_limit) {
             // If we spill, we have to reduce registers by 2 to make room for
             // parallel copying memory
             reg_limit -= 8;

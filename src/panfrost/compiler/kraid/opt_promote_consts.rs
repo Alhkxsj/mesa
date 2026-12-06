@@ -46,12 +46,21 @@ impl ConstEntry {
 struct ConstTable(FxHashMap<ConstEntry, u32>);
 
 impl ConstTable {
-    fn add_op_src(&mut self, model: &dyn Model, op: &Op, src: &Src) {
+    fn add_op_src(
+        &mut self,
+        model: &dyn Model,
+        op: &Op,
+        src: &Src,
+        weight: u32,
+    ) {
         let Some(key) = ConstEntry::from_src_promotable(model, op, src) else {
             return;
         };
 
-        self.0.entry(key).and_modify(|w| *w += 1).or_insert(1);
+        self.0
+            .entry(key)
+            .and_modify(|w| *w = w.saturating_add(weight))
+            .or_insert(weight);
     }
 
     fn into_sorted(self) -> Vec<(ConstEntry, u32)> {
@@ -73,12 +82,14 @@ fn fau_emit_const(fau: &mut pan_fau_layout, imm: u32) -> u16 {
 fn promote_consts(s: &mut Shader, fau: &mut pan_fau_layout) {
     let mut const_table = ConstTable::default();
 
-    // TODO: Take into account control flow and try to use source mods to unify
-    // constants together.
-    for block in s.blocks.iter() {
+    // Weight constant uses exponentially by loop nesting depth so hot loop
+    // constants take priority for limited FAU slots.
+    for (bi, block) in s.blocks.iter().enumerate() {
+        let depth = s.blocks.loop_depth(bi).min(3);
+        let weight = 1u32 << (depth * 3);
         for instr in block.instrs.iter() {
             for src in instr.srcs() {
-                const_table.add_op_src(s.model, &instr.op, src);
+                const_table.add_op_src(s.model, &instr.op, src, weight);
             }
         }
     }

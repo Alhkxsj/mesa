@@ -112,6 +112,12 @@ panvk_per_arch(CmdPushConstants2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   uint8_t *data =
+      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
+
+   if (memcmp(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size) == 0)
+      return;
+
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
 
@@ -120,9 +126,6 @@ panvk_per_arch(CmdPushConstants2KHR)(
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
-
-   uint8_t *data =
-      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
 
    memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
 }

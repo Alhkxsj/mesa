@@ -1142,9 +1142,14 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
       }
    }
 
-   for (unsigned i = 0; i < MAX_RTS; i++) {
-      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.blend_descs[i],
-                     cmdbuf->state.gfx.fs.blend_descs[i]);
+   if (fs) {
+      uint32_t rt_outputs =
+         (fs->info.outputs_written >> FRAG_RESULT_DATA0) &
+         BITFIELD_MASK(MAX_RTS);
+      u_foreach_bit(i, rt_outputs) {
+         set_gfx_sysval(cmdbuf, dirty_sysvals, fs.blend_descs[i],
+                        cmdbuf->state.gfx.fs.blend_descs[i]);
+      }
    }
 
    if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
