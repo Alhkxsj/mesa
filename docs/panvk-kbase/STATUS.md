@@ -11,14 +11,14 @@
 | 当前 Pin（`-O3` 性能版 + KRAID） | `8b37cd7a640ef2a1bb18613a88b0e0bb9a61342a7163f620df82275235882dd5`（38,823,960 bytes） |
 | 同期调试版（`-O0` + KRAID） | `377f059b6c3779ec05ea5b10372032dcde817204b16cc070fb7c11a8c021c339`（182,137,256 bytes） |
 | 同期仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 bytes，仅依赖 `libc.so.6`） |
-| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`57e5182c…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`df4cada0…`，含 UMA 零停顿 BO Shadowing + 非一致按区刷盘 + `TRANSFER_WRITE→HOST_READ` 屏障门控 + 按需惰性重排）、`dri/libdril_dri.so`（`44efc5a9…`） |
+| 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`57e5182c…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`e60d2430…`，含板块 A UMA 零停顿 BO Shadowing + 非一致按区刷盘 + 屏障门控，及板块 B EDS3/`full_ds3`/`optimal_keys`/GPL 解锁 + FBO 双屏障合并）、`dri/libdril_dri.so`（`44efc5a9…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
 | 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → `b580eb1e…` → `b9f11a64…` → `d84341ad…` → **`8b37cd7a…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-8` + Zink `df4cada0…`）
+### 当前安装包（`20261206-8` + Zink `e60d2430…`）
 
-本版相对上一版（`d84341ad…` / `20261206-7`）的核心增量（云端 arm64 KRAID CI Run **`47641048197`**，`b820982` + `4c2d2e7` + `8275eb2`，吸收并改进自 `dimensity-9300` 分支；同期更新系统 Zink `df4cada0…`）：
+本版相对上一版（`d84341ad…` / `20261206-7`）的核心增量（云端 arm64 KRAID CI Run **`47641048197`**，`b820982` + `4c2d2e7` + `8275eb2`，吸收并改进自 `dimensity-9300` 分支；同期更新系统 Zink `e60d2430…`）：
 
 1. **修复 MTK SLC Tiler Heap 永远未命中 Bug 并建立唯一真相来源（`b820982`）**：
    - 此前 `kbase_graphics_heap_create()` 用 `(gpu_id >> 16)`（`0xd800`）与 `PAN_PROD_ID(13, 8, 0)`（`0x0d0800`）比较导致条件永远为假、SLC group 6 从未实际启用；
@@ -39,6 +39,11 @@
    - 融合 Panfrost 无等待 BO Shadowing 与 Freedreno 未覆写前后缀拷贝，在 `zink_resource.c` 新增 `shadow_readonly_busy_buffer()` 与 `HOST_CACHED` 门控的 `zink_try_cpu_copy_buffer()`（规避 ARM64 读 WC 非缓存内存惩罚），彻底消除无 `DISCARD` 动态 `glMapBuffer(WRITE)` 在 GPU 只读忙碌时的 CPU-GPU 同步停顿，且不拆 TBDR RenderPass；
    - 修复 `zink_transfer_flush_region()` 非一致 buffer 整块过刷为按区间 `src_offset..size` 刷盘；在 `zink_batch.c` / `zink_blit.c` / `zink_clear.c` / `zink_context.c` / `zink_query.c` 门控每 batch 末尾 `TRANSFER_WRITE→HOST_READ` 全局屏障（仅本 batch 写入过 `host_visible` 资源时发射）；
    - 真机 33 场景 `glmark2`（`1280x720`，`DISPLAY=:1`）：总分 **`10,641 → 12,314`（+15.7%）**，`buffer:map` **`625 → 1,953 FPS`（3.12×）**，`buffer:interleave=true` **`863 → 1,423 FPS`（+64.9%）**，`ideas` **`949 → 1,503~1,876 FPS`（+58% ~ +98%）**，`shading:phong` **`6,215 → 12,903 FPS`（+107.6%）**。
+7. **Zink-on-PanVK 板块 B：解耦静态 Provoking Vertex 解锁完整 EDS3 / `full_ds3` / `optimal_keys` / GPL Fast-Linking + TBDR FBO 屏障合并（`libgallium` `e60d2430…`）**：
+   - 此前 PanVK 因 Valhall 硬件 provoking vertex 编码于 FBD（`extendedDynamicState3ProvokingVertexMode = false`）被 `zink_screen.c` 一刀切禁用整套 `EXT_extended_dynamic_state3`、`have_full_ds3` 与 `EXT_graphics_pipeline_library`，且因无硬件 `stippledBresenhamLines` 未列入 `init_optimal_keys()` 白名单导致 32-bit `optimal_keys` 被禁；
+   - 精细解耦 `extendedDynamicState3ProvokingVertexMode`：在 `!extendedDynamicState3ProvokingVertexMode` 时自动将 `pv_last`（1 bit）纳入静态管线哈希/比较（`STAGE_MASK_STATIC_PV`）与 GPL pre-rasterization library 缓存（`zink_gfx_library_key.pv_last`，预编译对齐 OpenGL 默认 `GL_LAST_VERTEX_CONVENTION`），不发射不支持的 `vkCmdSetProvokingVertexModeEXT`，合法解锁 PanVK 完整 EDS3 + `have_full_ds3` + 32-bit `optimal_keys` + GPL Fast-Linking（`ZINK_DEBUG=optimal_keys` 0 警告，VVL 0 管线/动态状态/GPL/屏障错误）；
+   - 合并 `prep_fb_attachment()` 与 `zink_flush_clears()` 中每附件 `READ` + `WRITE` 双 `image_barrier` 循环为单次复合 `VkAccessFlags` 屏障，消除每 Pass 翻倍的冗余 `vkCmdPipelineBarrier2`；
+   - 真机 33 场景 `glmark2`（`1280x720`，`DISPLAY=:1`）：总分进一步提升 **`12,314 → 12,694`（+3.1%，较基线 10,641 累计 +19.3%）**，`build:use-vbo=true` 首破 2 万达 **`20,002 FPS`**，`shading:phong` **`12,903 → 15,120 FPS`（+17.2%，较基线 +143%）**，`bump:normals` **`23,081 FPS`**，`desktop:blur` **`1,963 FPS`**，`terrain` **`332 FPS`**，`refract` **`1,068 FPS`**。
 
 ### 上一版（`d84341ad…` / `20261206-7` + Zink `88d41428…`）
 

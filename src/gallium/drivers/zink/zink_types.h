@@ -1098,10 +1098,12 @@ struct zink_program {
 
 #define STAGE_MASK_OPTIMAL (1<<16)
 #define STAGE_MASK_OPTIMAL_SHADOW (1<<17)
+#define STAGE_MASK_STATIC_PV (1<<18)
 typedef bool (*equals_gfx_pipeline_state_func)(const void *a, const void *b);
 
 struct zink_gfx_library_key {
    uint32_t optimal_key; //equals_pipeline_lib_optimal
+   bool pv_last;
    VkShaderModule modules[MESA_SHADER_MESH_STAGES];
    VkPipeline pipeline;
 };
