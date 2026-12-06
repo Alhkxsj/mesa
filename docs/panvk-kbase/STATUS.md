@@ -6,17 +6,37 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-7`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 5th-Gen 硬件 DVS + FS 懒编译变体 + TBDR `DONT_CARE/NONE` 减负 + ASTC/ETC2 `U_INTERLEAVED` 降显存 + 合成显示 X11 `IMMEDIATE` 修复 + 52 档连续能量模型 / CSF 硬件忙碌度 / IPA PID 温控 `panvk-kbase-powerd`） |
+| 系统安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-8`（`arm64`，`Maintainer: Alhkxsj`，`Status: hold ok installed`，内置 **KRAID** + **纯 GPU 光追** + v13 HSR Prepass + 5th-Gen 硬件 DVS + 真激活 MTK SLC Tiler Heap + Valhall NIR 分支/Phi 下沉优化 + FS 懒编译变体 + TBDR `DONT_CARE/NONE` 减负 + ASTC/ETC2 `U_INTERLEAVED` 降显存 + 合成显示 X11 `IMMEDIATE` 修复 + 52 档连续能量模型 / CSF 硬件忙碌度 / IPA PID 温控 `panvk-kbase-powerd`） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase`（本包 `1001`，上游 `mesa-vulkan-drivers` `-1`） |
-| 当前 Pin（`-O3` 性能版 + KRAID） | `d84341adbbc1a38030460b1d86f44f2b112da63acec6031465bfcfbad8cf3898`（38,823,672 bytes） |
-| 同期调试版（`-O0` + KRAID） | `059f4a458bd7c3ece6f6d8dd0438b99278dea718c292789f7bb028ee95705e3c`（182,092,520 bytes） |
+| 当前 Pin（`-O3` 性能版 + KRAID） | `8b37cd7a640ef2a1bb18613a88b0e0bb9a61342a7163f620df82275235882dd5`（38,823,960 bytes） |
+| 同期调试版（`-O0` + KRAID） | `377f059b6c3779ec05ea5b10372032dcde817204b16cc070fb7c11a8c021c339`（182,137,256 bytes） |
 | 同期仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 bytes，仅依赖 `libc.so.6`） |
 | 同期 GLVND Zink/EGL/GLX（`-O3`） | `libEGL_mesa.so.0.0.0`（`86a328f2…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`libgallium-26.3.0-devel.so`（`88d41428…`，含 Zink 按需惰性重排）、`dri/libdril_dri.so`（`63127a91…`） |
 | 首代冻结件（永不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
-| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → `b580eb1e…` → `b9f11a64…` → **`d84341ad…`（现行）** |
+| 替换链 | `f111a22a…` → `43fc363c…` → `53fb2930…` → `cb34e2ea…` → `4f983d2f…` → `adf672c6…` → `8c092512…` → `142f870f…` → `ec4c1374…` → `a57e466d…` → `b18bf026…` → `33086689…` → `d4b74ed5…` → `1a419da1…` → `9743cf13…` → `03504011…` → `85599ddf…` → `01860bed…` → `cbc0a43f…` → `5edcfb54…` → `c495ab3b…` → `f526c982…` → `4d6dc93f…` → `34583484…` → `cea4de42…` → `f7cbe2c2…` → `3821ded1…` → `6f8c0f0f…` → `a3b5426c…` → `76878b2b…` → `09e70191…` → `2c734df4…` → `a5462f88…` → `ec73ab46…` → `11bc88b3…` → `4faa0cb2…` → `b580eb1e…` → `b9f11a64…` → `d84341ad…` → **`8b37cd7a…`（现行）** |
 | 系统运行库 / ICD | `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so` · `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` · `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
 
-### 当前安装包（`20261206-7` + Zink `88d41428…`）
+### 当前安装包（`20261206-8` + Zink `88d41428…`）
+
+本版相对上一版（`d84341ad…` / `20261206-7`）的核心增量（云端 arm64 KRAID CI Run **`47641048197`**，`b820982` + `4c2d2e7` + `8275eb2`，吸收并改进自 `dimensity-9300` 分支）：
+
+1. **修复 MTK SLC Tiler Heap 永远未命中 Bug 并建立唯一真相来源（`b820982`）**：
+   - 此前 `kbase_graphics_heap_create()` 用 `(gpu_id >> 16)`（`0xd800`）与 `PAN_PROD_ID(13, 8, 0)`（`0x0d0800`）比较导致条件永远为假、SLC group 6 从未实际启用；
+   - 新增 `kbase_kmod_dev_gpu_mem_group()` 统一复用设备初始化期求出的 `dev->gpu_mem_group`（含 `pan_prod_id()` + `/sys/devices/platform/mgm` + `PANVK_KBASE_MEM_GROUP` 回退覆盖），省去建队列时的重复 `access()` 系统调用，且遇真实 `ENOMEM` 不误回退；
+   - 同机 A/B 实测（12 场景 headless `vkmark`）：SLC group 6 相对 `PANVK_KBASE_MEM_GROUP=0` 总分提升 **`16,992 → 17,628`（+3.7%）**，`texture aniso=16` **+31%**，`shading` 各场景 **+7% ~ +14%**。
+2. **共享 AArch64 `CNTVCT_EL0` + 自适应 ISB 自旋退避（`b820982`）**：
+   - 在 `kbase_csf.h` 抽离共享的 `kbase_arch_cntvct()` / `kbase_arch_cntfrq()` / `kbase_spin_backoff()`（前 16 次 `1x ISB` 保持极低尾延迟，16..63 次 `4x ISB`，64+ 次 `8x ISB` 降低功耗与总线 snoop），统一服务 `kbase_csf_wait()` 与 `panvk_kbase_timeline.c`；首轮自旋直接复用 `start_ns` 省去多余 `monotonic_ns()` vDSO 调用，并将 `ctx_is_lost()` 节流至每 16 次迭代检查一次。
+3. **FAU Push UBOs 128-bit 突发读 + 非 robust 精简 + 窄脏标 & CSF 512-word 精确批预算（`b820982`）**：
+   - `emit_fau_push_ubos()` 将相邻 16B buffer 描述符加载（`desc_type` / `buf_size` / `ubo_ptr` -> `r2..r5`）合并为单条 128-bit `cs_load_to`；关闭 `robustBufferAccess` 时跳过逐 16B partial-OOB `cs_else` 分支生成（并在内层 `cs_if` 边界正确调用 `cs_flush_pending_if`）；按 `push_ubo_set_mask` 精准触发 `VS/FS_PUSH_UNIFORMS` 重写；
+   - `kbase_compute_submit_immediate()` 按 512-word ring entry 精确扣减首批 GPU waits 与尾批融合 `completion_waits + timeline_signals` 字数预算，并按实际 `planned_batches` 分配 `entries`（多 cmdbuf 合并为单 batch 时直接走栈内存零 `calloc`）。
+4. **Valhall NIR 编译器优化（KRAID + Bifrost 双后端共同受益，`4c2d2e7` + `8275eb2`）**：
+   - 在 `bifrost_nir.c` 与 `panvk_vX_shader.c` 将 `arch >= 9` 的 `nir_opt_peephole_select` 调整为 `limit = 8, expensive_alu_ok = false`（对齐 RADV/Honeykrisp），避免展平含 SFU/长 ALU/条件 SSBO 的分支；
+   - 新增 `pan_nir_opt_sink_alu_of_phi()`（`arch >= 9`），在单遍逆序遍历中将合并块里与单位元分支组合的标量整数 ALU（`ior`/`ixor`/`iadd`/`umax` 单位元 `0`，`iand`/`umin` 单位元 `~0`）下沉到非单位元分支，配套 6 项 `SinkAluOfPhiTest` 单测（含 debug `nir_validate_shader` 全绿）。
+5. **装机全链路验收与实测数据**：
+   - `run-acceptance.sh --fast`（46s 全绿）：`FINAL_RELEASE_ACCEPTANCE_V2_PASSED` — 195 扩展 + 4 档回退、`DVFS_DDR_PROBE PASS`（含双 `SIGKILL` 恢复）、1280×720 光追 Bifrost **`194.07 FPS / 430.62 MRays/s`**（较 `-7` +8.1%）& KRAID **`181.03 ~ 188.46 FPS / 401.68 ~ 418.17 MRays/s`**（较 `-7` +5.4% ~ +9.7%，0 像素差异、VVL 0 错）、Fast CTS **411 / 411**、headless `vkmark` **`23,699`**（历史新高）、`DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20`、15s X11 窗采 479 帧 / 450 捕获 0 丢帧；
+   - 定向 KRAID CTS：`ubo.random.scalar_types.*` **25/25**、`robustness2.bind.*uniform_buffer.*` **748/748**、`timeline_semaphore.one_to_n.*` **12/12**（全部 0 Fail）；宿主单测 **87/87 `pan-kmod-host` + 76/76 `bifrost_tests` + `valhall_tests` PASS**。
+
+### 上一版（`d84341ad…` / `20261206-7` + Zink `88d41428…`）
 
 本版相对上一版（`b9f11a64…` / `20261206-6`）的核心增量（云端 arm64 KRAID CI Run **`47631686974`**，`676e204` + `88e9010`）：
 
