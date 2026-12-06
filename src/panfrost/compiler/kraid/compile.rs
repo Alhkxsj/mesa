@@ -49,7 +49,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_unpack_snorm_4x8: true,
         has_pack_32_4x8: true,
 
-        lower_doubles_options: nir_lower_dmod,
+        lower_doubles_options: !0u32,
         lower_int64_options: !(nir_lower_iadd64
             | nir_lower_icmp64
             | nir_lower_ineg64
@@ -68,8 +68,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
             | nir_float_muladd_support_fuse,
         float_mul_add32: nir_float_muladd_support_has_ffma
             | nir_float_muladd_support_fuse,
-        float_mul_add64: nir_float_muladd_support_has_ffma
-            | nir_float_muladd_support_fuse,
+        float_mul_add64: 0,
 
         lower_uniforms_to_ubo: true,
 

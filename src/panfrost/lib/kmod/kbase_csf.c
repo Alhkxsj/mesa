@@ -687,7 +687,7 @@ queue_create_common(struct kbase_csf_context *ctx,
                     uint32_t ring_size, uint8_t priority)
 {
    if (!ctx || ring_size < CSF_PAGE_SIZE || ring_size > CSF_MAX_RING_SIZE ||
-       !power_of_two(ring_size) || priority > 3 ||
+       !power_of_two(ring_size) || priority > (group ? 15 : 3) ||
        (group && csi_index >= group->stream_count) || (!group && csi_index)) {
       errno = EINVAL;
       return NULL;
@@ -1639,8 +1639,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    int wait_spin_us = atomic_load_explicit(&wait_spin_us_state, memory_order_relaxed);
    if (wait_spin_us < 0) {
       const char *env = getenv("PANVK_KBASE_WAIT_SPIN_US");
-      long v = (env && *env) ? strtol(env, NULL, 0) : 250;
-      wait_spin_us = (v >= 0 && v <= 5000) ? (int)v : 250;
+      long def_spin = (pan_arch(ctx->dev->props.gpu_id) == 12) ? 600 : 250;
+      long v = (env && *env) ? strtol(env, NULL, 0) : def_spin;
+      wait_spin_us = (v >= 0 && v <= 5000) ? (int)v : (int)def_spin;
       atomic_store_explicit(&wait_spin_us_state, wait_spin_us, memory_order_relaxed);
    }
    uint64_t spin_until = start_ns;

@@ -2366,7 +2366,7 @@ csf_kbase_init_context(struct panfrost_context *ctx)
 
    ctx->csf.kbase_group =
       kbase_csf_group_create(dev->kmod.kbase_csf, 1, prio, true, dvs_buf);
-   if (!ctx->csf.kbase_group && dvs_buf && errno == ENOTSUP) {
+   if (!ctx->csf.kbase_group && dvs_buf && (errno == ENOTSUP || errno == EINVAL)) {
       panfrost_bo_unreference(ctx->csf.kbase_dvs_bo);
       ctx->csf.kbase_dvs_bo = NULL;
       dvs_buf = 0;
@@ -2381,8 +2381,14 @@ csf_kbase_init_context(struct panfrost_context *ctx)
       goto err_kbase_group;
    ctx->csf.kbase_dvs_enabled = (dvs_buf != 0);
 
+   /* CS_QUEUE_REGISTER uses a 0..15 queue priority scale (distinct from
+    * CS_QUEUE_GROUP_CREATE's 0..3 CSG priority: 0=HIGH, 1=MEDIUM, 2=LOW,
+    * 3=REALTIME). Match MT6989 OEM queue priority=8 for normal queues
+    * instead of 1/15 starvation. */
+   const uint8_t q_prio =
+      (prio == 2) ? 4 : (prio == 1 ? 8 : (prio == 0 ? 12 : 15));
    ctx->csf.kbase_queue = kbase_csf_queue_create_in_group(
-      dev->kmod.kbase_csf, ctx->csf.kbase_group, 0, 64 * 1024, prio);
+      dev->kmod.kbase_csf, ctx->csf.kbase_group, 0, 64 * 1024, q_prio);
    if (!ctx->csf.kbase_queue)
       goto err_kbase_queue;
 

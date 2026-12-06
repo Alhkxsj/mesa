@@ -21,6 +21,7 @@ bool kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev);
 uint8_t kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev);
 void kbase_kmod_dev_set_bo_cache_max_bytes(struct pan_kmod_dev *dev,
                                            uint64_t max_bytes);
+bool kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev);
 struct pan_kmod_dev *kbase_kmod_dev_reopen(
    const struct pan_kmod_dev *physical, uint32_t flags,
    const struct pan_kmod_allocator *allocator);
