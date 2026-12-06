@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.md) | [架构与参数](ARCHITECTURE.md) | [开发与CI](DEVELOPMENT.md) | [状态与数据](STATUS.md) | [更新日志](CHANGELOG.md) | [路线图](ROADMAP.md) | [许可证](LICENSING.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
 
 # PanVK `mali_kbase` CSF 后端
 
@@ -57,7 +57,7 @@ Vulkan 应用 / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / 引擎
 | 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12（天玑 9400+，MT6991） | `mali_kbase` r49p1（UAPI 1.30） | 完整实机 CTS、VVL、光追、Zink、DVFS、WSI |
 | 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`（通用改动已并入 `main`） | Mali-G720 MC12（天玑 9300+，MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 运行时兼容 G720 与 r44；`panfrost-9300` 另提供原生 Gallium Panfrost OpenGL 4.6 |
 
-分支与标签差异见 [BRANCHES.md](BRANCHES.md)。
+分支与标签差异见 [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md)。
 
 ## 构建与安装（Debian 13 arm64）
 
@@ -75,7 +75,7 @@ Vulkan 应用 / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / 引擎
 ./build.sh --profile both --deb
 ```
 
-如需本地启用 KRAID（`-Dpanfrost-rust=true`）或单独构建 Zink，见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+如需本地启用 KRAID（`-Dpanfrost-rust=true`）或单独构建 Zink，见 [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md)。
 
 安装 `.deb` 并锁定包版本，防止 APT 用 Debian 上游 `mesa-vulkan-drivers` 覆盖：
 
@@ -112,11 +112,11 @@ cd panvk-kbase-validation && make && ./scripts/run-acceptance.sh --fast /tmp/acc
 
 | 文档 | 内容 |
 |---|---|
-| [BRANCHES.md](BRANCHES.md) | `main`、`dimensity-9300`、`termux` 分支与标签说明 |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 各子系统实现细节、`powerd` 调频模型、BVH4 光追、全部环境变量与硬件/内核边界 |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | 代码目录导航、本地/离线 KRAID/Zink 构建、`powerd` 运维、测试与打包 |
-| [STATUS.md](STATUS.md) | 当前装机版本（`20261206-9`）、`main` HEAD 新增内容、实测数据与特性覆盖表 |
-| [CHANGELOG.md](CHANGELOG.md) | 历史版本变更记录与 SHA-256 替换链 |
-| [ROADMAP.md](ROADMAP.md) | 待办事项与上游 Mesa 对比记录 |
+| [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md) | `main`、`panfrost-9300`、`dimensity-9300`、`termux` 分支与标签说明 |
+| [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md) | 各子系统实现细节、`powerd` 调频模型、BVH4 光追、全部环境变量与硬件/内核边界 |
+| [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md) | 代码目录导航、本地/离线 KRAID/Zink 构建、`powerd` 运维、测试与打包 |
+| [STATUS.zh-CN.md](STATUS.zh-CN.md) | 当前装机版本（`20261207-1`）、相对 `20261206-9` 的新增内容、实测数据与特性覆盖表 |
+| [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 历史版本变更记录与 SHA-256 替换链 |
+| [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 待办事项与上游 Mesa 对比记录 |
 | [LICENSING.md](LICENSING.md) | MIT 许可证说明、SPDX 文件头规范与第三方依赖 |
 | [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | 配套真机验收、光追基准、DVFS/DDR 与 VVL 测试套件 |

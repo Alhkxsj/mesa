@@ -1,0 +1,122 @@
+[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
+
+# 版本变更记录（Changelog）
+
+本页记录 `mesa-panvk-kbase` 在 Mali-G925 MC12（天玑 9400+，Debian 13 arm64）上的发布演进与 `libvulkan_panfrost_kbase.so`（`-O3`）SHA-256 替换链。当前装机状态见 [STATUS.md](STATUS.zh-CN.md)。
+
+## SHA-256 替换链（`-O3`）
+
+```text
+f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
+8c092512 -> 142f870f -> ec4c1374 -> a57e466d -> b18bf026 -> 33086689 -> d4b74ed5 ->
+1a419da1 -> 9743cf13 -> 03504011 -> 85599ddf -> 01860bed -> cbc0a43f -> 5edcfb54 ->
+c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
+6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
+11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
+25ff13ae (20261207-1)
+```
+
+---
+
+## `20261207-1`（`25ff13ae…` · CI Run `47692964589` · `6a49367` + `2b229dd` + `050ab38` + `aab9c64`）
+
+- **`050ab38`（RT v2：BVH4 + HPLOC + 64-bit Morton + BLAS Refit）**：
+  - 节点升级至 128B 4 叉 AoS BVH4（`panvk-bvh-v2`），通过 CSF 逐层无锁乒乓队列做 SAH 折叠（零额外 build scratch）；
+  - 接入 HPLOC（修复 `hploc_internal.comp` 负索引越界与 Valhall WLS 屏障）、按规模门控 64-bit Morton、实现自底向上 BLAS Refit（`panvk_bvh_update.comp`，32k 三角形 `updateScratchSize` 缩小 52.5×、Refit 提速 5.2×–5.7×）；
+  - 优化标量 SIMT 遍历（配对 128-bit AoS 流式加载、6-CAS 稳定排序、16 槽短栈、cull flags / `inv_cull_mask` 剪枝、单 `rcp_det` Woop 求交）；
+  - 修复动态 `cs_while` 间接派发使用 `PANVK_CSF_BARRIER_WAIT` 避免 timeline sync point 失步；修复 `kraid/spill.rs` `edge_temp_bytes` 预留防止寄存器溢出 panic。
+  - 实测：`dEQP-VK.ray_query.*` 882/882 PASS（KRAID 549/549 + Bifrost 333/333），`rt_scene_probe 1280x720x60`（`max` 档）212.71 FPS / 471.98 MRays/s，VVL 0 错误。
+- **`2b229dd`（KRAID 编译器优化）**：补齐 Valhall NIR 优化、全局 CFG scoreboard（`assign_sb`）、32-reg 重算与 helper discard。
+- **`6a49367`（Draw / Dispatch 热路径与 Compute WLS 复用）**：`CmdPushConstants2KHR` 字节比较早退、重复管线/描述符绑定跳过、Compute WLS 小尺寸复用。
+- **`aab9c64`（CI `.deb` 打包）**：`build.sh` 增加 `--deb-only`，补齐 `.deb` 运行时 `Depends`，CI `build-panvk-kraid.yml` 的 `o3` 任务直接产出 `.deb`。
+- 验收：`run-acceptance.sh --fast` 全绿（Fast CTS 411/411、headless `vkmark` 五次中位 23,252、光追 155.64 FPS / 345.35 MRays/s 且 Bifrost/KRAID 逐像素一致、`dvfs_ddr_probe.sh` PASS、X11 DRI3 生命周期 0 泄漏）。
+
+---
+
+## `20261206-9`（`9c48b019…` · CI Run `47659336879` · `555653f` + `1a368f6` + `a0b2f6d`）
+
+- **CSF 屏障按子队列精细化 + 纯图形 Timeline 融合（`555653f`）**：按子队列归属细化 `collect_subqueue_cache_flushes()`，恢复 `DRAW_INDIRECT_BIT` 免自等待，将纯图形批的 Timeline Signal 融合进尾批消除多余 doorbell（同步/Timeline/UBO CTS 983/983 PASS，多 Pass `glmark2` +5.9%~+6.2%）。
+- **Compute FAU Push-UBO + 16 KiB 偏移 + v12+ 64B 突发（`1a368f6`）**：向用户 Compute 着色器开放 FAU Push-UBO，支持多区间切分与 `r16..r31` 64B 突发加载（CTS 1,235/1,235 PASS；16×`vec4` Compute UBO 微基准提速 +74.2%）。
+- **kbase 12 桶 LIFO/LRU BO 缓存（`a0b2f6d`）**：4 KiB–8 MiB 分桶缓存（默认 64 MiB / 2 s TTL，锁外释放），并裁剪 `transient_bo` 刷盘范围（memory CTS 205/205 PASS；`WC 64K` Alloc+Map+Free 提速 130×–230×，`glmark2` `buffer:map` +13.8%）。
+- 验收：`run-acceptance.sh --fast` 全绿（Fast CTS 411/411、headless `vkmark` 23,324、33 场景 `glmark2` 12,468）。
+
+## `20261206-8`（`8b37cd7a…` · CI Run `47641048197` · `b820982` + `4c2d2e7` + `8275eb2` + Zink `068d491` / `97e027a`）
+
+- **修复 MTK SLC Tiler Heap 永远未命中 Bug（`b820982`）**：修复 `(gpu_id >> 16)` 误比导致 `group 6` 未生效的问题，统一为 `kbase_kmod_dev_gpu_mem_group()`（12 场景 headless `vkmark` +3.7%，`texture aniso=16` +31%）。
+- **共享 `CNTVCT_EL0` + 自适应 ISB 自旋 + FAU 128-bit 突发读 + CSF 512-word 精确批预算（`b820982`）**。
+- **Valhall NIR 优化（`4c2d2e7` + `8275eb2`）**：`nir_opt_peephole_select(limit=8, expensive_alu_ok=false)` 与 `pan_nir_opt_sink_alu_of_phi()`。
+- **Zink 板块 A + B（`libgallium` `e60d2430…`）**：UMA 无停顿 BO shadowing + 非一致按区刷盘 + 屏障门控；解耦静态 provoking vertex 解锁完整 EDS3 / `full_ds3` / `optimal_keys` / GPL fast-linking + FBO 双屏障合并（33 场景 `glmark2` 1280×720 从 `10,641 → 12,694`，累计 +19.3%）。
+
+## `20261206-7`（`d84341ad…` · CI Run `47631686974` · `676e204` + `88e9010`）
+
+- **连续 52 档能量模型 + 40 Hz CSF 硬件忙碌度遥测 + ARM IPA PID 温控仲裁器（`88e9010`）**：替代固定 7 档预设，直接解析硬件 OPP 表与 DVFSRC DDR 表，以 `f * V^2` 动态求拐点并以 40 Hz 闭环调频；74/82/92°C IPA PID 平滑温控。
+- **合成显示 X11 `IMMEDIATE` 呈现修复（`676e204`）**：经 `x11_use_composited_immediate()` 限定仅在合成/raw-fd/无 idle fence 代理上走 drop-mode + 6 缓冲池，原生 Xorg 保留规范 `ASYNC_MAY_TEAR`（`DISPLAY=:1` 7 场景 `vkmark` `immediate` 23,155、`mailbox` 23,299）。
+
+## `20261206-6`（`b9f11a64…` · CI Run `47626110221` · `43c60ec`）
+
+- 片元着色器懒编译变体（`PANVK_FS_LAZY_VARIANTS=1`，`depth.format` 管线编译耗时 -23.2%，CTS 1,302/1,302 PASS）。
+- TBDR `LOAD_OP_DONT_CARE/NONE` 与 `STORE_OP_NONE` DRAM 预载/写回消除（CTS 84/84 PASS）。
+- ASTC/ETC2 `U_INTERLEAVED` 4×4 压缩块布局与 GPU 直接拷贝（`PANVK_COMPRESSED_U_TILED=1`，Godot 4.7 TPS Demo 显存 `1,340.5 MB → 1,287.4 MB`）。
+
+## `20261206-5`（`b580eb1e…` · CI Run `47583556898` · `2671c0b`）
+
+- 第 5 代 Valhall 硬件 Deferred Vertex Shading（`PANVK_KBASE_DVS=1` 默认开启）与 Tiler Heap SLC 绑定；
+- 跳过无效 IR FBD、`IDVS VARY_SIZE` 脏位触发、FAU Push-UBO 屏障窄标脏、Compute FAU 复用、设备 mempool Slab 扩容（`exec 256 KiB`、`rw/rw_nc 128 KiB`）；
+- Godot 4.7 TPS Demo（1080p，`balanced` 档）提升至 `27.81 FPS / CPU 3.40 ms`。
+
+## `20261206-4`（`4faa0cb2…` · CI Run `47579658664` · `55e0044` + `8a7d71e` + `94df08a`）
+
+- 修复 KRAID HSR 元数据、FAU 偏移符号溢出、非一致 BO WFE 退化与 `powerd` 并发/鉴权加固（`55e0044`）；
+- 清理 X11 `IMMEDIATE` 无条件丢帧（`8a7d71e`，后在 `676e204` 按代理作用域重构）；
+- kbase CSF 多 CmdBuf 提交批处理与提交尾清收敛（`94df08a`，`PANVK_KBASE_SUBMIT_BATCH=1`，定向 CTS 214/214 PASS）。
+
+## `20261206-3`（`11bc88b3…` · CI Run `47575853788` · `4517e46`）
+
+- 引入独立单点功耗仲裁器 `panvk-kbase-powerd`（`@panvk-kbase-powerd` + 管道守护 `panvk-powerd-g`），取代多进程直写 sysfs + 双 `flock`，彻底解决客户端或仲裁器遭遇 `SIGKILL` 后锁频不恢复的问题。
+
+## `20261206-2`（`ec73ab46…` · CI Run `47564667242` · `bf5fde4` + `ca927cd` + `d06b562`）
+
+- Mali-G925（v13+）硬件 HSR Prepass 默认开启、AFBC YTR 支持 sRGB、修复 `tile_z_budget` 差一；
+- 引入 `PANVK_KBASE_MTK_PROFILE=auto|balanced|max|off`、AArch64 `WFE` 等待；
+- CRC 事务消除扩容至 `MUTABLE_FORMAT` 与 `<= 8 Bpp`（HDR / 2× MSAA），修复 `fold_resolve_into_store_target()` border 拷贝。
+
+## `20261206-1`（`a5462f88…` · CI Run `47558577675` · `3bd8ca4` + `e2ffc16` + `5b0160f`）
+
+- Bifrost `bi_find_loop_blocks()` 改为 O(V+E) 反向 BFS，`spill_count == 0` 跳过 `compute_spill_cost()`（Godot 4.7 TPS Demo 冷编译耗时从 `>240s` 降至 `66.5s`，KRAID 约 `11s`）；
+- MTK DVFS 写失败告警与抗 `urcc-service` 冲刷保活。
+
+## `20261205-5`（`2c734df4…` · CI Run `47525409789` · `5d79d9b`）
+
+- **Batch 3（纯 GPU 光追首版，`Device Extensions` 增至 `195`）**：启用 `VK_KHR_deferred_host_operations`、`VK_KHR_acceleration_structure`、`VK_KHR_ray_query`、`VK_KHR_ray_tracing_position_fetch`（GPU LBVH + `panvk_bvh_encode/copy.comp` + NIR ray query 32 槽短栈）；修复上游 `morton_sort.comp` `shared_kvs[512]` 越界读导致的 Mali WLS 缺页；KRAID RT CTS 730/730 PASS。
+
+## `20261205-4`（`09e70191…` · CI Run `47507994482` · `63ac84a`）
+
+- **Batch 2（`Device Extensions` 增至 `191`）**：原生硬件 ASTC 3D（30 种格式）、原生硬件 VRS（`VK_KHR_fragment_shading_rate`，7 档速率，Bifrost + KRAID `R58[11:8]`）、`robustImageAccess2`、`cooperativeMatrixRobustBufferAccess`、4 流 `geometryStreams` 与 `extendedDynamicState3RasterizationStream`。
+
+## `20261205-3`（`76878b2b…` · CI Run `47487215449`）
+
+- **Batch 1（`Device Extensions` 增至 `189`）**：`multiviewGeometryShader`、`multiviewTessellationShader`、`primitiveTopologyPatchListRestart`、`extendedDynamicState3DepthClipNegativeOneToOne`、`shaderDeviceClock`、`VK_EXT_present_timing`、`VK_EXT_hdr_metadata`。
+
+## `20261205-2`（`a3b5426c…` · CI Run `47478430288`）
+
+- 正式内置 **KRAID** Rust Valhall 编译器并打通 arm64 GitHub Actions CI；
+- 合入 `dimensity-9300` 3 笔优化（`cntvct_el0 + 4×ISB`、X11 acquire 就绪帧优先、`va_lower_split_64bit` 块内去重）；
+- Zink 落地 `zink_can_reorder()` 消除非 renderpass 多余 `reordered_cmdbuf` 全局排空（X11 `glmark2` 5 场景中位 `9,875 → 13,864`，Geekbench 6 Compute 达到 `15,783`）。
+
+## `20261205-1`（`6f8c0f0f…`）
+
+- 修复 `kbase_csf_wait()` 在 `IO_COHERENT` 队列内层自旋误做 `dc civac` 导致的温控掉频；
+- 无 `printf` 着色器跳过 `vk_check_printf_status()`；
+- 首版 Valhall CSF FAU Push-UBO（VS/FS，384B）；合入 `dimensity-9300` 基础平台适配（G720 ID、r44 UAPI `>= 1.18`、MTK DVFS）。
+
+## `20261203-1` – `20261203-5`（`4d6dc93f…` → `3821ded1…`）
+
+- **`20261203-5`（`ccb8bdf`，`debian-13-26.3.0-devel` 基线）**：Valhall 压力感知消息延迟隐藏、CSF CPU 绘制热路径旋钮集（`panvk_perf_knobs.h`）、设备级 Command Buffer Slab 缓存、`nir_opt_large_constants(256B)` 提前下沉。
+- **`20261203-4`**：纯 GPU Compute 双平面 BC1–BC7 解码，启用 `textureCompressionBC` 与 Zink S3TC/RGTC/BPTC（BC CTS 898/898 PASS）。
+- **`20261203-3`**：回迁 Mesa 上游 2026-10-14 → 2026-12-02 共 58 笔提交（`pan_compute_max_threads_per_core`、CSE 前置向量化、`fpow` 展开、`VK_EXT_descriptor_buffer`、宽 FP16 Cooperative Matrix、硬件 YUV422、Tiler OOM FBD 保护、Zink `GL_KHR_shader_subgroup`）。
+- **`20261203-2`**：修复 `num_registers_per_core` 截断、激活 MTK SLC `group 6` 与内部 ACE-Lite、消除 X11 Zink `kopper` 每帧同步 `xcb_get_geometry` 往返。
+- **`20261203-1`**：修复 DRM-less Wayland/X11 EGL `kopper` 零拷贝、Wayland KCPU `sync_file` 直通、消除 `kopper` 双重限流与 `zfq0` futex 往返。
+
+## `20261201-4` – `20261202-13`（`ec4c1374…` → `f526c982…`）
+
+- 依次落地 `VK_EXT_transform_feedback`、`shaderClipDistance`、`fillModeNonSolid`、`shaderCullDistance`、`multiViewport`、`shaderStorageImageMultisample`、`shaderResourceMinLod`、`depthBounds`、`geometryShader` 与 `tessellationShader`，使 Zink 从 OpenGL 2.1 逐步推进至完整的桌面 OpenGL 4.6 与 OpenGL ES 3.2；同期完成 X11 `MAILBOX` 延迟 fence 等待、空子队列缓存刷洗消除与呈现线程无锁 `DMA_BUF_IOCTL_SYNC`。

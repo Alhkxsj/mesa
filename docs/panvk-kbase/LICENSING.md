@@ -1,4 +1,4 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [Branches (中文)](BRANCHES.md) | [Architecture (中文)](ARCHITECTURE.md) | [Development (中文)](DEVELOPMENT.md) | [Status (中文)](STATUS.md) | [Changelog (中文)](CHANGELOG.md) | [Roadmap (中文)](ROADMAP.md) | [Licensing](LICENSING.md)
+[English](LICENSING.md) | [简体中文](README.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
 
 # Licensing
 

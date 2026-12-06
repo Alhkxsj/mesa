@@ -21,12 +21,12 @@ Documentation
 - `Overview (English) <README.md>`__ /
   `Docs Index <docs/panvk-kbase/README.md>`__ /
   `中文说明 <docs/panvk-kbase/README.zh-CN.md>`__
-- `Branches (中文) <docs/panvk-kbase/BRANCHES.md>`__
-- `Architecture & Env Vars (中文) <docs/panvk-kbase/ARCHITECTURE.md>`__
-- `Development, CI & Packaging (中文) <docs/panvk-kbase/DEVELOPMENT.md>`__
-- `Status & Benchmarks (中文) <docs/panvk-kbase/STATUS.md>`__
-- `Changelog (中文) <docs/panvk-kbase/CHANGELOG.md>`__
-- `Roadmap & Upstream Diff (中文) <docs/panvk-kbase/ROADMAP.md>`__
+- `Branches <docs/panvk-kbase/BRANCHES.md>`__
+- `Architecture & Env Vars <docs/panvk-kbase/ARCHITECTURE.md>`__
+- `Development, CI & Packaging <docs/panvk-kbase/DEVELOPMENT.md>`__
+- `Status & Benchmarks <docs/panvk-kbase/STATUS.md>`__
+- `Changelog <docs/panvk-kbase/CHANGELOG.md>`__
+- `Roadmap & Upstream Diff <docs/panvk-kbase/ROADMAP.md>`__
 - `Licensing <docs/panvk-kbase/LICENSING.md>`__
 - Companion validation suite:
   `Alhkxsj/panvk-kbase-validation <https://github.com/Alhkxsj/panvk-kbase-validation>`__

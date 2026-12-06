@@ -1,96 +1,86 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.md) | [架构与参数](ARCHITECTURE.md) | [开发与CI](DEVELOPMENT.md) | [状态与数据](STATUS.md) | [更新日志](CHANGELOG.md) | [路线图](ROADMAP.md) | [许可证](LICENSING.md)
+[English](STATUS.md) | [简体中文](STATUS.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
 
-# 当前状态、实测数据与特性覆盖
+# Current Status, Verified Numbers & Feature Coverage
 
-历史版本的详细改动日志与完整 SHA-256 替换链已移至 [CHANGELOG.md](CHANGELOG.md)。本页只保留当前装机版本、`main` HEAD 增量、关键实测指标与 Vulkan 1.4 能力矩阵。
+Historical release notes and the full SHA-256 replacement chain are in [CHANGELOG.md](CHANGELOG.md). This page tracks the currently installed release, `main` HEAD changes, key benchmark numbers, and Vulkan 1.4 coverage.
 
 ---
 
-## 1. 当前版本状态
+## 1. Current Release State
 
-### 1.1 系统已安装版本（`20261206-9`）
+### 1.1 Installed System Package (`20261207-1`)
 
-| 项目 | 当前值 |
+| Item | Value |
 |---|---|
-| Debian 安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261206-9`（`arm64`，`hold ok installed`，CI Run `47659336879`） |
-| APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
-| 性能版驱动（`-O3` + KRAID） | `9c48b019128870f1a235c24acc2a673b6b80c19984f17695baed45845ceab9f3`（38,890,144 B） |
-| 调试版驱动（`-O0` + KRAID） | `33b37d9269f8a7ccb4fd77e7b483aa9b7207c64cc17f4b78c1ccb13b56e01434`（182,233,352 B） |
-| 功耗仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 B，仅依赖 `libc.so.6`） |
-| 同期 Zink / EGL / GLX（`-O3`） | `libgallium-26.3.0-devel.so`（`e60d2430…`，含板块 A UMA BO shadowing 与板块 B EDS3/GPL/optimal_keys）、`libEGL_mesa.so.0.0.0`（`57e5182c…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`dri/libdril_dri.so`（`44efc5a9…`） |
-| 首代冻结件（不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
+| Debian package | `mesa-panvk-kbase 26.3.0~devel+kbase20261207-1` (`arm64`, `hold ok installed`, CI Run `47692964589`) |
+| APT pin | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
+| Release driver (`-O3` + KRAID) | `25ff13ae7ecddcbe7f2b5fa5e0d2b4cb87fb130c4f5d1c9d2a530dfeab5bc173` (39,096,968 B) |
+| Debug driver (`-O0` + KRAID) | `58b92fc896d4be8b74acae151032c1c19c30116c7cf8c530a4a34a4911ace071` (182,895,968 B) |
+| Power arbiter (`panvk-kbase-powerd`) | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f` (89,368 B, `libc.so.6` only) |
+| Matching Zink / EGL / GLX (`-O3`) | `libgallium-26.3.0-devel.so` (`e60d2430…`, Sector A + B), `libEGL_mesa.so.0.0.0` (`57e5182c…`), `libGLX_mesa.so.0.0.0` (`3427bc13…`), `dri/libdril_dri.so` (`44efc5a9…`) |
+| Frozen baseline (never overwritten) | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895` (`$WORKSPACE/mesa-port-backups/release/frozen/`) |
 
-### 1.2 `main` HEAD（`050ab38`，已在本地 KRAID 构建实测，待打包 `20261206-10`）
+### 1.2 Changes Since `20261206-9` (Shipped in `20261207-1`)
 
-在 `20261206-9` 之后，`main` 新增了 3 组已通过真机与 CTS 验收的提交：
-
-1. **Draw / Dispatch 热路径与 Compute WLS 复用（`6a49367`）**：`CmdPushConstants2KHR` 字节比较早退、重复管线/描述符绑定跳过、Compute WLS 小尺寸复用。
-2. **KRAID Valhall 编译器优化（`2b229dd`）**：补齐 Valhall NIR 优化、全局 CFG scoreboard（`assign_sb`）、32-reg 重算与 helper discard。
-3. **纯 GPU 光追升级至 BVH4 + HPLOC + 64-bit Morton + BLAS Refit（`050ab38`，`panvk-bvh-v2`）**：
-   - 128B 4 叉 AoS BVH4、CSF 逐层无锁 SAH 折叠（额外 build scratch 为 0）、`hploc_internal.comp` 越界与共享内存屏障修复、`>4096` 叶子/非快建 TLAS 启用 64-bit Morton；
-   - 无锁自底向上 BLAS Refit（`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`，`has_update = true`）；
-   - 配对 128-bit AoS 流式遍历 + 6-CAS 稳定排序 + 16 槽短栈 + cull flags / `inv_cull_mask` 剪枝 + 单 `rcp_det` Woop 求交；
-   - 修复 `kraid/spill.rs` 中溢出 `PhiDst` 边拷贝缺少 `edge_temp_bytes` 余量导致的寄存器上限 panic。
+1. **Draw/Dispatch hot path & compute WLS reuse (`6a49367`)**: `CmdPushConstants2KHR` `memcmp` early-out, redundant pipeline/descriptor bind skips, compute WLS reuse when `size <= wls_size`.
+2. **KRAID Valhall compiler tuning (`2b229dd`)**: Valhall NIR optimizations, global CFG scoreboard (`assign_sb`), 32-reg remat, and helper discard.
+3. **Compute Ray Tracing v2 — BVH4 + HPLOC + 64-bit Morton + BLAS Refit (`050ab38`, `panvk-bvh-v2`)**:
+   - 128B 4-wide AoS BVH4, CSF level-by-level lock-free SAH collapse (zero extra build scratch), `hploc_internal.comp` OOB and WLS `barrier()` fixes, 64-bit Morton for `>4096` leaves / non-fast TLAS;
+   - Lock-free bottom-up BLAS Refit (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`, `has_update = true`);
+   - Pair-wise 128-bit AoS streaming traversal, 6-CAS stable sort, 16-entry short stack, cull-flag / `inv_cull_mask` pruning, single-`rcp_det` Woop intersection;
+   - Fixed `kraid/spill.rs` `edge_temp_bytes` headroom reservation to prevent register-limit panics on spilled `PhiDst` edges.
 
 ---
 
-## 2. 真机实测摘要（Mali-G925 MC12，天玑 9400+）
+## 2. Verified On-Device Numbers (Mali-G925 MC12, Dimensity 9400+)
 
-> 注：所有对比均标注了功耗策略（`auto` / `balanced` / `max`）；不同策略的频率天花板不同，跨策略分数不可直接混比。
+Power profile (`auto` / `balanced` / `max`) is noted for each result; do not compare numbers across different profiles directly.
 
-### 2.1 `20261206-9` 装机态验收（`run-acceptance.sh --fast`，默认 `auto` 策略）
+### 2.1 `20261207-1` Installed Acceptance (`run-acceptance.sh --fast`, default `auto`)
 
-| 检查项 | 实测结果 | 备注 |
+| Check | Result | Notes |
 |---|---|---|
-| Vulkan 能力面与回退 | Vulkan 1.4 · 195 项设备扩展，4 档回退（`1.4 → 1.0`）PASS | `conformanceVersion = 0.0.0.0` |
-| 宿主单元测试 | `pan-kmod-host` 87/87、`bifrost_tests`、`valhall_tests`、`cs_builder_tests`、`kraid_test --skip hw_tests` 36/36 PASS | 0 Fail |
-| 双队列时间戳 / Cached BO | 64/64 PASS（`failures=0/7`），Cached BO `mismatches=0` | `submit_us_p50 = 12.54 µs` |
-| `dvfs_ddr_probe.sh`（6 阶段） | PASS（含客户端 `SIGKILL` 撤票与仲裁器 `SIGKILL` 守护恢复） | 探针固定 `max` 验证满频与恢复 |
-| Khronos Fast CTS | **411 / 411 PASS**（`Fail=0`，每组 `pa > 0`） | 覆盖 BC1–7、Batch 1–3、KRAID |
-| Headless `vkmark`（7 场景） | **23,324**（`20261206-8` 为 23,699） | 800×600 |
-| X11 生命周期与 15s 窗采 | `DEVICE_LEAK fd_delta=0`、`SWAPCHAIN_LEAK fd_delta=0`、`RESIZE 0/20` | 483 帧 / 438 捕获，0 丢帧 |
-| Zink `glmark2`（33 场景，1280×720） | 总分 **12,468**（`build:use-vbo=true` 20,113、`shadow` 6,365、`buffer:map` 1,988、`buffer:subdata` 1,629） | `DISPLAY=:1`，`libgallium` `e60d2430…` |
-| Godot 4.7 Forward+ TPS Demo（1080p） | **27.81 FPS** / CPU `3.40 ms` / 显存 `1,287.4 MB`（`20261206-5/6` 基线，较 `20261206-2` `24.52 FPS / 4.50 ms / 1,340.5 MB`） | `balanced` 档（1,170 MHz 拐点） |
+| Vulkan capability & rollback | Vulkan 1.4 · 195 device extensions (`1.4 → 1.0` PASS) | `conformanceVersion = 0.0.0.0` |
+| Host & compiler unit tests | `pan-kmod-host` 87/87, `bifrost_tests`, `valhall_tests`, `cs_builder_tests`, `panvk symbols check` 4/4, `kraid_test --skip hw_tests` 36/36 | 0 Fail |
+| Dual-queue timestamps / Cached BO | 64/64 PASS (`failures=0/7`), Cached BO `mismatches=0` | `submit_us_p50 = 10.46 µs` |
+| `dvfs_ddr_probe.sh` (6 phases) | PASS (incl. client & arbiter `SIGKILL` recovery) | Pins `max` profile; one anti-clobber jitter on a cold first run, 3/4 subsequent runs clean |
+| Khronos Fast CTS | **411 / 411 PASS** (`Fail=0`, all `pa > 0`) | BC1–7, Batch 1–3, KRAID |
+| Headless `vkmark` (7-scene, 800×600) | **23,252** median of 5 runs (23,025 / 23,140 / 23,761 / 23,252 / 23,441; `20261206-9`: 23,324) | `auto` profile |
+| GPU ray tracing (`rt_scene_probe`, 1280×720×30) | Bifrost **155.64 FPS / 345.35 MRays/s**, KRAID **152.65 FPS / 338.71 MRays/s**, pixel parity `max_abs_diff=0`, VVL 0 errors | `auto` profile (local `max` numbers in §2.2) |
+| X11 lifecycle & 15s capture | `DEVICE_LEAK fd_delta=0`, `SWAPCHAIN_LEAK fd_delta=0`, `RESIZE 0/20` | 484 frames / 450 captured, 0 drops |
+| Zink `glmark2` (33-scene, 1280×720) | **12,468** (`build:use-vbo=true` 20,113, `shadow` 6,365, `buffer:map` 1,988, `buffer:subdata` 1,629) | `DISPLAY=:1`, `libgallium` `e60d2430…`; not re-run on `20261207-1` (Zink unchanged since `20261206-9`) |
+| Godot 4.7 Forward+ TPS Demo (1080p) | **27.81 FPS** / CPU `3.40 ms` / `1,287.4 MB` VRAM (`20261206-5/6`, vs `20261206-2` `24.52 FPS / 4.50 ms / 1,340.5 MB`) | `balanced` profile (1,170 MHz knee); not re-run on `20261207-1` |
 
-### 2.2 `main` HEAD `050ab38`（BVH4 + HPLOC + BLAS Refit，本地 `-O3` KRAID 构建）
+### 2.2 `20261207-1` Ray Tracing at `max` Profile (BVH4 + HPLOC + BLAS Refit)
 
-| 检查项 | 实测结果 | 备注 |
+| Check | Result | Notes |
 |---|---|---|
-| Khronos RT CTS（`dEQP-VK.ray_query.*`） | **882 / 882 supported PASS（0 Fail）** | KRAID **549/549** + Bifrost C **333/333**（含 `watertightness` 6/6、`misc` 52/52、`instance_triangle_culling` 48/48、`position_fetch` 20/20） |
-| `rt_scene_probe`（1280×720×60，`max` 档） | **212.71 FPS / 471.98 MRays/s**，VVL 0 错误，压缩后 BLAS `53,312 B` | 与 BVH2 及 Bifrost/KRAID 逐字节 0 差异 |
-| 32,768 三角形动态网格 BLAS Refit | `updateScratchSize`：`4.38 MiB → 85.4 KiB`（**52.5×**）；Refit：`2.50 ms → 0.44–0.48 ms`（**5.2×–5.7×**）；光线追踪：`114.78 → 119.58 MRays/s`（**+4.2%**） | `max` 档，VVL 0 错误，与 BVH2 命中结果完全一致 |
+| Khronos RT CTS (`dEQP-VK.ray_query.*`) | **882 / 882 supported PASS (0 Fail)** | KRAID **549/549** + Bifrost C **333/333** |
+| `rt_scene_probe` (1280×720×60, `max`) | **212.71 FPS / 471.98 MRays/s**, VVL 0 errors, compacted BLAS `53,312 B` | Bit-exact vs BVH2 and Bifrost/KRAID |
+| 32,768-tri deforming-mesh BLAS Refit | `updateScratchSize`: `4.38 MiB → 85.4 KiB` (**52.5×**); Refit: `2.50 ms → 0.44–0.48 ms` (**5.2×–5.7×**); Trace: `114.78 → 119.58 MRays/s` (**+4.2%**) | `max` profile, VVL 0 errors, exact hit parity |
 
-### 2.3 历史长稳基线（在 `adf672c6` / `20261202-13` 等版本完成，后续每次发布跑 `--fast` 回归）
+### 2.3 Full Soak Reference
 
-- 全量 43 组 Khronos CTS：10,378 Pass / 0 Fail；
-- A–E 像素读回回归：1,600 / 1,600 Pass；
-- 600 秒 X11 DRI3 窗采：17,965 帧 GPU 读回 / 18,074 窗口采样全匹配（0 丢帧、0 黑帧）。
-
-完整原始验收日志保存在开发机 `$WORKSPACE/mesa-port-backups/release/current/logs/acceptance/`，不随代码库提交。
+Full 43-suite CTS (`10,378 Pass / 0 Fail`), 1,600-round A–E pixel regression (`1,600/1,600`), and 600s X11 DRI3 capture (`17,965` GPU readbacks / `18,074` captures, 0 drops) were verified on baseline releases (`adf672c6` / `20261202-13`), with `--fast` regression run on every subsequent release.
 
 ---
 
-## 3. Vulkan 1.4 与 OpenGL 能力覆盖
+## 3. Vulkan 1.4 & OpenGL Coverage
 
-- **Vulkan API**：**Vulkan 1.4.0**，当前 `main` 暴露 **17** 项实例扩展与 **195** 项设备扩展（不代表官方一致性认证）。
-- **OpenGL / GLES（经 Zink）**：桌面 **OpenGL 4.6**（Core + Compatibility，GLSL 4.60）与 **OpenGL ES 3.2**（GLSL ES 3.20），含 `GL_EXT_texture_compression_s3tc`、`GL_ARB_texture_compression_rgtc`、`GL_ARB_texture_compression_bptc`、`GL_KHR_shader_subgroup`、`GL_EXT_depth_bounds_test`、完整 EDS3 + GPL fast-linking，无 Zink 基础要求缺失告警。
-- **Vulkan 1.1–1.4 提升扩展**：85 / 86（仅缺需 TEE 的 `VK_EXT_pipeline_protected_access`）。
-- **核心 Feature 默认关闭项分类**（共 16 项，`textureCompressionBC` / `textureCompressionASTC_3D` / `multiviewGeometryShader` / `multiviewTessellationShader` / `geometryStreams` / `robustImageAccess2` / `shaderDeviceClock` 等均已启用）：
-
-| 类别 | 数量 | 具体项与原因 |
-|---|---:|---|
-| 硬件本身缺失 | 5 | `shaderFloat64`、`smoothLines`、`stippledRectangularLines`、`stippledBresenhamLines`、`stippledSmoothLines` |
-| 内核（MTK kbase 1.30）不支持 | 11 | Sparse Binding & Residency（10 项核心）、`bufferDeviceAddressCaptureReplay`（1 项；`descriptorBufferCaptureReplay` 与 `EXT_map_memory_placed` 同因） |
-| chroot / 单 GPU 不适用 | 3 | `protectedMemory`、`pipelineProtectedAccess`、`bufferDeviceAddressMultiDevice` |
-| 硬件重试边界（默认关，opt-in） | 1 | `vertexPipelineStoresAndAtomics`（详见 [ARCHITECTURE.md §4](ARCHITECTURE.md)） |
-
-*(注：上表按硬件/内核原因分组统计，其中 `pipelineProtectedAccess` 为 1.4 核心特性。)*
+- **Vulkan**: **1.4.0**, **17** instance extensions, **195** device extensions on `main` (non-conformant `0.0.0.0`).
+- **OpenGL / GLES (Zink)**: **OpenGL 4.6** (Core + Compat, GLSL 4.60) and **OpenGL ES 3.2** (GLSL ES 3.20) with S3TC/RGTC/BPTC, `GL_KHR_shader_subgroup`, `GL_EXT_depth_bounds_test`, full EDS3 + GPL fast-linking, zero base-requirement warnings.
+- **Vulkan 1.1–1.4 promoted extensions**: 85 / 86 (only `VK_EXT_pipeline_protected_access` missing due to TEE).
+- **Default-off core features**:
+  - Hardware missing (5): `shaderFloat64`, `smoothLines`, `stippled*Lines` ×3.
+  - Kernel (`mali_kbase` 1.30) missing (11): Sparse Binding & Residency (10), `bufferDeviceAddressCaptureReplay` (1).
+  - Environment N/A (3): `protectedMemory`, `pipelineProtectedAccess`, `bufferDeviceAddressMultiDevice`.
+  - Hardware retry boundary, opt-in (1): `vertexPipelineStoresAndAtomics`.
 
 ---
 
-## 4. 已知缺口与待办
+## 4. Open Gaps
 
-1. **`vertexPipelineStoresAndAtomics`**：Mali-G925 在 `TILER_OOM` 时存在约 0.35% 的 256 连续顶点组重试边界，保持默认关闭，可通过 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` 开启。
-2. **Mali-G720（天玑 9300+ / r44）实测覆盖**：`main` 运行时兼容 G720 与 r44 UAPI，但 Batch 1–3、BVH4 光追与 `panvk-kbase-powerd` 尚未在 G720 真机上跑完完整记分卡。
-3. **`termux` 分支同步**：当前 `termux` 分支停留在 `20261203-5` + Bionic 兼容补丁（`6ef838e`），尚未 rebase 到 `main` HEAD。
-4. **后续事项**：见 [ROADMAP.md](ROADMAP.md)。
+1. `vertexPipelineStoresAndAtomics` remains opt-in (`PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics`) due to rare 256-vertex-group retries on Mali-G925.
+2. Mali-G720 (Dimensity 9300+ / r44) has not yet run the full Batch 1–3 / BVH4 RT / `powerd` scorecard on `main`.
+3. `termux` branch (`6ef838e`) has not yet been rebased onto `main` HEAD.
+4. See [ROADMAP.md](ROADMAP.md) for remaining items.

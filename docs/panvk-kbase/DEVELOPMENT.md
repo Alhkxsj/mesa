@@ -1,60 +1,55 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.md) | [架构与参数](ARCHITECTURE.md) | [开发与CI](DEVELOPMENT.md) | [状态与数据](STATUS.md) | [更新日志](CHANGELOG.md) | [路线图](ROADMAP.md) | [许可证](LICENSING.md)
+[English](DEVELOPMENT.md) | [简体中文](DEVELOPMENT.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
 
-# 开发、构建、测试与打包指南
+# Development, Builds, Testing & Packaging
 
-本文面向在本地或 CI 中编译、调试、测试与打包本 fork 的开发者。
+Practical guide for building, debugging, testing, and packaging this fork locally or in CI.
 
 ---
 
-## 1. 代码目录导航
+## 1. Codebase Map
 
-修改集中在以下目录：
-
-| 路径 | 职责 |
+| Path | Responsibility |
 |---|---|
-| `src/panfrost/lib/kmod/kbase_{kmod,csf}.{c,h}` | `mali_kbase` `/dev/mali0` ioctl 封装、12 桶 BO 缓存、SLC `group 6`、CSF 队列/等待 |
-| `src/panfrost/vulkan/panvk_kbase_*.{c,h}` | kbase 物理设备属性、特性门控、timeline 同步、`dvfs` 客户端与 `powerd` 协议 |
-| `src/panfrost/vulkan/panvk_kbase_powerd.c` | 独立单点功耗/温控仲裁器（52 档能量模型、40 Hz 遥测、IPA PID、guardian） |
-| `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc` | kbase CSF 提交批处理、Tiler Heap、timeline signal 融合 |
-| `src/panfrost/vulkan/csf/panvk_vX_cmd_{draw,dispatch,buffer}.c` | 绘制/计算 CSF 指令流、DVS、FAU Push-UBO、动态间接派发屏障 |
-| `src/panfrost/vulkan/bvh/` & `panvk_nir_ray_tracing.{h,c}` | BVH4 节点定义、CSF 折叠/Refit/拷贝计算着色器、NIR ray query 遍历 |
-| `src/panfrost/vulkan/panvk_bc_decode.comp` & `panvk_vX_meta_bc_decode.c` | 双平面 GPU Compute BC1–BC7 解码 |
-| `src/panfrost/vulkan/panvk_perf_knobs.h` & `panvk_instance.c` | 13 项运行时性能旋钮与 `PANVK_DEBUG` 解析 |
-| `src/panfrost/compiler/kraid/` | KRAID Rust Valhall 编译器（含 `nir.rs`、`spill.rs`、scoreboard） |
-| `src/vulkan/wsi/wsi_common_x11.c` & `src/panfrost/vulkan/panvk_wsi.c` | X11 DRI3 `raw`/`std`、scoped `IMMEDIATE`、Wayland KCPU `sync_file` |
-| `src/gallium/drivers/zink/` & `src/egl/drivers/dri2/` | Zink 板块 A/B 优化、DRM-less `kopper` 零拷贝 |
-| `build.sh` & `.github/workflows/build-panvk-kraid.yml` | 本地构建/打包脚本与 arm64 KRAID CI |
+| `src/panfrost/lib/kmod/kbase_{kmod,csf}.{c,h}` | `/dev/mali0` ioctl backend, 12-bucket BO cache, SLC `group 6`, CSF queues & waits |
+| `src/panfrost/vulkan/panvk_kbase_*.{c,h}` | kbase physical device props, feature gating, timeline sync, `dvfs` client & `powerd` protocol |
+| `src/panfrost/vulkan/panvk_kbase_powerd.c` | Single power/thermal arbiter (52-OPP Energy Model, 40 Hz telemetry, IPA PID, guardian) |
+| `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc` | CSF submit batching, tiler heap, timeline signal fusion |
+| `src/panfrost/vulkan/csf/panvk_vX_cmd_{draw,dispatch,buffer}.c` | Draw/dispatch CSF streams, DVS, FAU Push-UBO, dynamic indirect dispatch barriers |
+| `src/panfrost/vulkan/bvh/` & `panvk_nir_ray_tracing.{h,c}` | BVH4 node layout, CSF collapse/refit/copy compute shaders, NIR ray query traversal |
+| `src/panfrost/vulkan/panvk_bc_decode.comp` & `panvk_vX_meta_bc_decode.c` | Dual-plane GPU compute BC1–BC7 decode |
+| `src/panfrost/vulkan/panvk_perf_knobs.h` & `panvk_instance.c` | 13 runtime perf knobs and `PANVK_DEBUG` parsing |
+| `src/panfrost/compiler/kraid/` | KRAID Rust Valhall compiler (`nir.rs`, `spill.rs`, scoreboard) |
+| `src/vulkan/wsi/wsi_common_x11.c` & `src/panfrost/vulkan/panvk_wsi.c` | X11 DRI3 `raw`/`std`, scoped `IMMEDIATE`, Wayland KCPU `sync_file` |
+| `src/gallium/drivers/zink/` & `src/egl/drivers/dri2/` | Zink Sector A/B optimizations, DRM-less `kopper` zero-copy |
+| `build.sh` & `.github/workflows/build-panvk-kraid.yml` | Local build/packaging script and arm64 KRAID CI |
 
 ---
 
-## 2. 依赖检查与常规本地构建（Bifrost C）
-
-在 Debian 13 arm64 环境下先检查依赖：
+## 2. Local Builds (Debian 13 arm64, Bifrost C)
 
 ```bash
 ./build.sh --check-deps
-```
 
-常规构建命令（若存在兄弟目录 `../mesa-port-builds`，`build.sh` 会优先复用它；否则输出到 `./build/`）：
-
-```bash
-# Release (-O3) 构建（libvulkan_panfrost_kbase.so + panvk-kbase-powerd）
+# Release (-O3) driver + panvk-kbase-powerd (reuses ../mesa-port-builds if present, else ./build)
 ./build.sh
 
-# Debug (-O0，全断言) + 宿主单元测试
+# Debug (-O0, assertions on) + host unit tests
 ./build.sh --profile debug --test
 
-# 同时构建 -O3/-O0 并生成本地 .deb
+# Both profiles + local .deb
 ./build.sh --profile both --deb
+
+# Package an existing build directory into .deb without rebuilding
+./build.sh --build-dir build/kraid-release --deb-only build/packages
 ```
 
 ---
 
-## 3. 本地启用 KRAID Rust 编译器（含离线构建）
+## 3. Local KRAID Rust Build (Offline-Capable)
 
-本地构建 KRAID 需要 `rustc`、`cargo`、`bindgen`、`glslang-tools`、`spirv-tools`（准确包列表见 [`.github/workflows/build-panvk-kraid.yml`](../../.github/workflows/build-panvk-kraid.yml)）。
+Requires `rustc`, `cargo`, `bindgen`, `glslang-tools`, and `spirv-tools` (exact Debian Trixie package list is in [`.github/workflows/build-panvk-kraid.yml`](../../.github/workflows/build-panvk-kraid.yml)).
 
-如果 `subprojects/` 中已缓存好 Rust crate 源码包，可以直接离线配置：
+With Rust subprojects already cached under `subprojects/`:
 
 ```bash
 meson setup build/kraid-release \
@@ -76,13 +71,13 @@ ninja -C build/kraid-release \
   src/panfrost/compiler/kraid/kraid_test
 ```
 
-云端构建可通过 GitHub Actions 手动触发 `build-panvk-kraid.yml`（同时产出 `-O3` 与 `-O0` 双档带 KRAID 的 `.so`、`.deb` 与 `panvk-kbase-powerd`，并运行全部宿主与编译器单测）。
+Cloud arm64 KRAID builds can be dispatched via `.github/workflows/build-panvk-kraid.yml` (`o3` outputs `mesa-panvk-kbase_*_arm64.deb`, `libvulkan_panfrost-kraid-o3.so`, and `panvk-kbase-powerd`; `o0` outputs debug `.so` and `panvk-kbase-powerd`).
 
 ---
 
-## 4. 构建与部署 Zink / EGL / GLX
+## 4. Building Zink / EGL / GLX
 
-`build.sh` 默认只编 Vulkan ICD 以缩短迭代时间。修改了 `src/gallium/drivers/zink/`、`src/gallium/frontends/dri/kopper.c` 或 `src/egl/drivers/dri2/` 时，需要单独编 Gallium Zink 目标：
+`build.sh` builds only the Vulkan ICD by default. When modifying `src/gallium/drivers/zink/`, `kopper.c`, or `src/egl/drivers/dri2/`:
 
 ```bash
 meson setup build/zink-release \
@@ -100,32 +95,27 @@ ninja -C build/zink-release \
   src/glx/libGLX_mesa.so.0.0.0
 ```
 
-本地无侵入验证时可通过 `LD_LIBRARY_PATH` + `LIBGL_DRIVERS_PATH` 指向 `build/zink-release` 下的对应目录，确认无回归后再部署到系统 `/usr/lib/aarch64-linux-gnu/`。
+Test uninstalled binaries via `LD_LIBRARY_PATH` and `LIBGL_DRIVERS_PATH` before installing into `/usr/lib/aarch64-linux-gnu/`.
 
 ---
 
-## 5. 单元测试与真机验证
+## 5. Unit Tests & On-Device Verification
 
-### 5.1 宿主与编译器单测（无需 GPU）
+### Host & Compiler Tests (No GPU Needed)
 
 ```bash
-# pan_kmod kbase 宿主单测 (87 项)
 ./build/debug/src/panfrost/lib/kmod/test-pan-kmod-host
-
-# 编译器与命令流单测
 meson test -C build/kraid-release cs_builder_tests bifrost_tests valhall_tests
-
-# KRAID Rust 单测（跳过需要 /dev/dri/panthor 的 hw_tests）
 ./build/kraid-release/src/panfrost/compiler/kraid/kraid_test --skip hw_tests
 
-# 符号与 BVH 兼容 UUID 检查
+# Symbol and BVH compat UUID check
 nm -D build/kraid-release/src/panfrost/vulkan/libvulkan_panfrost.so | grep -q vk_icdGetInstanceProcAddr
 strings build/kraid-release/src/panfrost/vulkan/libvulkan_panfrost.so | grep -q panvk-bvh-v2
 ```
 
-### 5.2 驱动未安装时的本地冒烟（通过 `VK_DRIVER_FILES`）
+### Testing an Uninstalled ICD (`VK_DRIVER_FILES`)
 
-无头测试务必清除 `DISPLAY` 与 `WAYLAND_DISPLAY`，避免 WSI 抢占显示服务：
+Always unset `DISPLAY` and `WAYLAND_DISPLAY` for headless runs:
 
 ```bash
 cat > /tmp/panvk-dev-icd.json <<'EOF'
@@ -145,43 +135,37 @@ env -u DISPLAY -u WAYLAND_DISPLAY \
   vulkaninfo --summary
 ```
 
-### 5.3 真机验收套件
+### On-Device Acceptance Suite
 
-端到端验收、1280×720 光追像素/性能比对、`panvk-kbase-powerd` 6 阶段探针、严格 VVL 和 Khronos CTS 统一维护在 [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation)：
+Use [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation):
 
 ```bash
 git clone https://github.com/Alhkxsj/panvk-kbase-validation.git
 cd panvk-kbase-validation && make
-
-# 快速验收（约 1 分钟）
 ./scripts/run-acceptance.sh --fast /tmp/panvk-accept-fast
-
-# 完整长稳验收（含 1,600 轮 A-E、全量 CTS 与 600s X11 窗采）
 ./scripts/run-acceptance.sh /tmp/panvk-accept-full
 ```
 
 ---
 
-## 6. `panvk-kbase-powerd` 运维与排障
+## 6. `panvk-kbase-powerd` Operations
 
-正常情况下驱动会自动在后台拉起 `panvk-kbase-powerd`，不需要手动启动。需要现场观察调频行为或排查权限问题时可以前台运行：
+The driver spawns `panvk-kbase-powerd` automatically. To inspect scaling behavior in the foreground:
 
 ```bash
-# 先停掉现有实例，再以前台详细日志模式运行
 pkill -x panvk-kbase-powerd || true
 /usr/lib/aarch64-linux-gnu/panvk-kbase-powerd --foreground --verbose
 ```
 
-常见检查点：
-- **sysfs 写权限**：仲裁器需要可写 `/sys/kernel/ged/hal/custom_boost_gpu_freq`、`/sys/kernel/ged/hal/dcs_mode` 与 `/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace/set_freq`；缺少写权限时会打日志告警并退回系统默认调频，不会影响驱动正常运行。
-- **验证 `SIGKILL` 恢复**：运行 `panvk-kbase-validation/scripts/dvfs_ddr_probe.sh`，确认客户端强杀与仲裁器强杀后 GPU OPP 与 DDR `set_freq` 均回到基线。
-- **隔离排查性能回归**：固定 `PANVK_KBASE_MTK_PROFILE=max` 做 A/B 对比，排除动态频率波动干扰；再切回默认 `auto` 验证实际体验。
+- **Sysfs permissions**: Needs write access to `/sys/kernel/ged/hal/custom_boost_gpu_freq`, `/sys/kernel/ged/hal/dcs_mode`, and `/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace/set_freq`. Without write permissions it logs a warning and falls back to kernel DVFS without breaking Vulkan.
+- **Fixed-clock A/B benchmarking**: Pin `PANVK_KBASE_MTK_PROFILE=max` to remove governor variance, then re-test under default `auto`.
+- **`SIGKILL` recovery check**: Run `panvk-kbase-validation/scripts/dvfs_ddr_probe.sh`.
 
 ---
 
-## 7. 提交前检查清单
+## 7. Pre-Commit Checklist
 
-1. **真机实测**：改动涉及 GPU 执行、内存、同步、编译器或 WSI 时，必须在 `/dev/mali0` 上通过 `-O0`（断言全开）与 `-O3` 双档验证，并在相关路径通过 `VK_LAYER_KHRONOS_validation`（0 errors）。
-2. **串行执行 GPU 基准**：避免多个 GPU 进程并发跑分或争抢显示服务导致数据失真。
-3. **测试完清理临时文件**：不要把 `/tmp` 下的临时 ICD、着色器或导出图像留到下次测试中。
-4. **打包与回滚**：本地 `.deb` 安装后保持 `apt-mark hold mesa-panvk-kbase`；维护者侧保留的首代冻结二进制（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`）永不覆盖，以便随时对照回滚。
+1. Verify GPU/memory/sync/compiler/WSI changes on `/dev/mali0` with both `-O0` (assertions on) and `-O3`, plus `VK_LAYER_KHRONOS_validation` (0 errors).
+2. Run GPU benchmarks serially (no concurrent GPU jobs).
+3. Clean temporary files from `/tmp` after testing.
+4. Keep `apt-mark hold mesa-panvk-kbase` active and never overwrite the frozen baseline binary (`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`).

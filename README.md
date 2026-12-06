@@ -1,6 +1,6 @@
 # Mesa — PanVK `mali_kbase` CSF Fork
 
-[中文说明](docs/panvk-kbase/README.zh-CN.md) | [Docs Index](docs/panvk-kbase/README.md) | [Branches (中文)](docs/panvk-kbase/BRANCHES.md) | [Architecture (中文)](docs/panvk-kbase/ARCHITECTURE.md) | [Development (中文)](docs/panvk-kbase/DEVELOPMENT.md) | [Status (中文)](docs/panvk-kbase/STATUS.md) | [Changelog (中文)](docs/panvk-kbase/CHANGELOG.md) | [Roadmap (中文)](docs/panvk-kbase/ROADMAP.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
+[中文说明](docs/panvk-kbase/README.zh-CN.md) | [Docs Index](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
 
 This is a Mesa `26.3.0-devel` fork that adds a standalone `mali_kbase` CSF backend (`/dev/mali0`) to PanVK, so Linux arm64 userspace (such as a Debian chroot or container on Android) can run Vulkan 1.4 and OpenGL 4.6 / GLES 3.2 (via Zink) directly on Arm's vendor kernel driver without needing DRM/`panthor`.
 
@@ -33,7 +33,7 @@ Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991,
 
 ## Branches
 
-See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) (中文) for details:
+See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
 
 - **`main`** — Primary Debian/glibc arm64 branch (PanVK Vulkan 1.4 + Zink OpenGL 4.6, KRAID CI, `panvk-kbase-powerd`).
 - **`panfrost-9300`** — Native Gallium Panfrost OpenGL 4.6 over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
@@ -79,11 +79,11 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 | File | Language | Contents |
 |---|---|---|
 | [docs/panvk-kbase/README.zh-CN.md](docs/panvk-kbase/README.zh-CN.md) | 中文 | Chinese overview and quick start |
-| [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) | 中文 | Branch/tag layout and selection |
-| [docs/panvk-kbase/ARCHITECTURE.md](docs/panvk-kbase/ARCHITECTURE.md) | 中文 | Backend internals, `powerd`, BVH4 RT, env var reference, HW/kernel limits |
-| [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) | 中文 | Codebase map, local/KRAID/Zink builds, `powerd` ops, CI, testing |
-| [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | 中文 | Current release, verified numbers, Vulkan capability matrix |
-| [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | 中文 | Release history and SHA-256 replacement chain |
-| [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | 中文 | Work items and upstream Mesa diff notes |
+| [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) | EN / [中文](docs/panvk-kbase/BRANCHES.zh-CN.md) | Branch/tag layout and selection |
+| [docs/panvk-kbase/ARCHITECTURE.md](docs/panvk-kbase/ARCHITECTURE.md) | EN / [中文](docs/panvk-kbase/ARCHITECTURE.zh-CN.md) | Backend internals, `powerd`, BVH4 RT, env var reference, HW/kernel limits |
+| [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) | EN / [中文](docs/panvk-kbase/DEVELOPMENT.zh-CN.md) | Codebase map, local/KRAID/Zink builds, `powerd` ops, CI, testing |
+| [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | EN / [中文](docs/panvk-kbase/STATUS.zh-CN.md) | Current release, verified numbers, Vulkan capability matrix |
+| [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | EN / [中文](docs/panvk-kbase/CHANGELOG.zh-CN.md) | Release history and SHA-256 replacement chain |
+| [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | EN / [中文](docs/panvk-kbase/ROADMAP.zh-CN.md) | Work items and upstream Mesa diff notes |
 | [docs/panvk-kbase/LICENSING.md](docs/panvk-kbase/LICENSING.md) | EN / 中文 | MIT license policy, SPDX headers, third-party dependencies |
 | [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | Standalone on-device acceptance, RT probe, DVFS/DDR, and VVL suite |
