@@ -291,10 +291,12 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       /* XXX: On Bifrost (G52), this cause a failure on
        * "dEQP-VK.graphicsfuzz.spv-composite-phi" and is related to an unknown
        * scheduling issue */
-      if (arch >= 9)
+      if (arch >= 9) {
          NIR_PASS(
             progress, nir, nir_opt_if,
             nir_opt_if_optimize_phi_true_false | nir_opt_if_avoid_64bit_phis);
+         NIR_PASS(progress, nir, pan_nir_opt_sink_alu_of_phi);
+      }
 
       NIR_PASS(progress, nir, nir_opt_phi_to_bool);
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
