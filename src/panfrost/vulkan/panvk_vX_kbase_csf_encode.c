@@ -66,13 +66,16 @@ kbase_sync64_wait(struct cs_builder *b, struct cs_index addr64,
 }
 
 static void
-kbase_flush_caches(struct cs_builder *b, const struct panvk_kbase_csf_encode_info *info,
+kbase_clean_caches(struct cs_builder *b,
+                   const struct panvk_kbase_csf_encode_info *info,
                    struct cs_index flush_id)
 {
-   cs_move32_to(b, flush_id, info->flush_id);
-   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+   /* Clean dirty L2 and LSC lines to memory without invalidating L2/LSC or
+    * Texture L1 (OTHER=NONE), keeping caches warm across submits while ensuring
+    * coherent visibility for CPU readback, WSI scanout, and timeline signals. */
+   cs_move32_to(b, flush_id, 0);
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+                   MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
                    cs_defer(0, info->flush_slot));
    cs_wait_slot(b, info->flush_slot);
 }
@@ -117,9 +120,9 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
        !info->context_address ||
        (info->context_address & 0xf) ||
        (info->heap_address && (info->heap_address & 0xf)) ||
-       (info->stream_count ? !info->streams :
-           (!info->stream_address || (info->stream_address & 7) ||
-            !info->stream_size || (info->stream_size & 7))) ||
+       (info->stream_count ? !info->streams
+                           : (!info->stream_address || (info->stream_address & 7) ||
+                              !info->stream_size || (info->stream_size & 7))) ||
        !info->seqno_address || (info->seqno_address & 0xf) ||
        (info->timeline_wait_count && !info->timeline_waits) ||
        (info->completion_wait_count && !info->completion_waits) ||
@@ -131,6 +134,7 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
           !info->streams[i].size || (info->streams[i].size & 7))
          return false;
    }
+
    for (uint32_t i = 0; i < info->completion_wait_count; i++) {
       if (!info->completion_waits[i].address ||
           (info->completion_waits[i].address & 0xf))
@@ -227,14 +231,11 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
    }
 
-   const uint32_t all_slots = (1u << info->scoreboard_count) - 1;
    if (info->stream_count) {
       for (uint32_t i = 0; i < info->stream_count; i++) {
          kbase_move64_to(&b, addr64, info->streams[i].address);
          cs_move32_to(&b, val32, info->streams[i].size);
          cs_call(&b, addr64, val32);
-         if (i + 1 < info->stream_count)
-            cs_wait_slots(&b, all_slots);
       }
    } else {
       kbase_move64_to(&b, addr64, info->stream_address);
@@ -244,7 +245,7 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
 
    /* Drain PanVK's Endpoint/Index scoreboard before signalling the payload.
     * The vendor 0xfffc mask batches endpoint dependencies within a group. */
-   cs_wait_slots(&b, all_slots);
+   cs_wait_slots(&b, (1u << info->scoreboard_count) - 1);
 
    for (uint32_t i = 0; i < info->completion_wait_count; i++) {
       const struct panvk_kbase_timeline_wait *wait =
@@ -252,8 +253,10 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
    }
 
+   if (info->post_clean || info->timeline_signal_count)
+      kbase_clean_caches(&b, info, val32);
+
    if (info->timeline_signal_count) {
-      kbase_flush_caches(&b, info, val32);
       for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
          const struct panvk_kbase_timeline_signal *signal =
             &info->timeline_signals[i];

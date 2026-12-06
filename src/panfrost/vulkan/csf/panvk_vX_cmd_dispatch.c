@@ -234,9 +234,9 @@ panvk_per_arch(cmd_dispatch_shader)(
 
       cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_TSD), tsd);
 
-      /* Global attribute offset */
-      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, GLOBAL_ATTRIBUTE_OFFSET),
-                   0);
+      /* Global attribute offset, WG_SIZE, and JOB_OFFSET_* are shared with
+       * precomp dispatches (panvk_vX_cmd_precomp.c) which do not dirty CS. */
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, GLOBAL_ATTRIBUTE_OFFSET), 0);
 
       struct mali_compute_size_workgroup_packed wg_size;
       pan_pack(&wg_size, COMPUTE_SIZE_WORKGROUP, cfg) {
@@ -245,8 +245,7 @@ panvk_per_arch(cmd_dispatch_shader)(
          cfg.workgroup_size_z = cs->cs.local_size.z;
          cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
       }
-      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE),
-                   wg_size.opaque[0]);
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE), wg_size.opaque[0]);
 
       /* global_id and wg_id in NIR are expected to have base_workgroup_id added.
        * Because job offset doesn't apply to wg_id on Mali, we set this to 0.
@@ -464,12 +463,26 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (result != VK_SUCCESS)
       return;
 
-   struct pan_ptr push_uniforms;
-   result = panvk_per_arch(cmd_prepare_compute_push_uniforms)(
-      cmdbuf, cs, &push_uniforms);
-   if (result != VK_SUCCESS)
-      return;
-   cmdbuf->state.compute.push_uniforms = push_uniforms.gpu;
+   const bool indirect_patches_nwg =
+      info->indirect.buffer_dev_addr != 0 &&
+      (shader_uses_sysval(cs, compute, num_work_groups.x) ||
+       shader_uses_sysval(cs, compute, num_work_groups.y) ||
+       shader_uses_sysval(cs, compute, num_work_groups.z));
+   uint64_t push_uniforms_gpu = cmdbuf->state.compute.push_uniforms;
+   if (compute_state_dirty(cmdbuf, PUSH_UNIFORMS) ||
+       !push_uniforms_gpu || indirect_patches_nwg) {
+      struct pan_ptr push_uniforms;
+      result = panvk_per_arch(cmd_prepare_compute_push_uniforms)(
+         cmdbuf, cs, &push_uniforms);
+      if (result != VK_SUCCESS)
+         return;
+      push_uniforms_gpu = push_uniforms.gpu;
+      /* Indirect dispatch patches num_work_groups directly in GPU memory, so
+       * never cache that FAU buffer for reuse by a later direct dispatch. */
+      cmdbuf->state.compute.push_uniforms =
+         indirect_patches_nwg ? 0 : push_uniforms.gpu;
+      compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+   }
 
    if (compute_state_dirty(cmdbuf, CS) ||
        compute_state_dirty(cmdbuf, DESC_STATE)) {
@@ -493,8 +506,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    }
 
    panvk_per_arch(cmd_dispatch_shader)(cmdbuf, cs, cs_desc_state,
-                                       cmdbuf->state.compute.push_uniforms,
-                                       tsd, info);
+                                       push_uniforms_gpu, tsd, info);
    update_pipeline_stats_dispatch(cmdbuf, cs, info);
 }
 

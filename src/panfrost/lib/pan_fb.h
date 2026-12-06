@@ -453,6 +453,7 @@ void GENX(pan_align_fb_tiling_area)(struct pan_fb_layout *fb,
                                     const struct pan_fb_store *store);
 
 void GENX(pan_fb_fold_resolve_into_store)(const struct pan_fb_layout *fb,
+                                          uint8_t fb_sample_count,
                                           struct pan_fb_resolve *resolve,
                                           struct pan_fb_store *store);
 #endif
@@ -679,7 +680,7 @@ pan_fb_can_pipeline_zs(const struct pan_fb_layout *fb)
    const uint32_t z_B_per_tile = z_B_per_px * fb->tile_size_px;
 
    /* The budget is already half the available Z space */
-   return z_B_per_tile < fb->tile_z_budget_B;
+   return z_B_per_tile <= fb->tile_z_budget_B;
 }
 #endif
 #endif /* PAN_ARCH */

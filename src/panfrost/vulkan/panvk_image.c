@@ -415,7 +415,8 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
 
 static bool
 panvk_should_checksum(struct panvk_image *image,
-                      const VkImageCreateInfo *pCreateInfo)
+                      const VkImageCreateInfo *pCreateInfo,
+                      unsigned arch)
 {
    if (PANVK_DEBUG(NO_CRC))
       return false;
@@ -439,8 +440,7 @@ panvk_should_checksum(struct panvk_image *image,
    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
        pCreateInfo->arrayLayers != 1 ||
        !(pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-       pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
+       (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        pCreateInfo->usage &
           (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
@@ -453,9 +453,16 @@ panvk_should_checksum(struct panvk_image *image,
 
    enum pipe_format pfmt =
       select_plane_pfmt(image, image->vk.drm_format_mod, 0);
+   if (util_format_is_compressed(pfmt) ||
+       (pCreateInfo->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+      return false;
+
    unsigned bytes_per_pixel =
       MAX2(image->vk.samples, 1) * util_format_get_blocksize(pfmt);
-   return bytes_per_pixel <= 4;
+   /* Valhall v11+ (e.g. Mali-G925 with 32 KiB color tile budget) maintains
+    * >= 16x16 tiles up to 8 Bpp (HDR RGBA16F / 2x MSAA RGBA8). */
+   unsigned max_bpp = arch >= 11 ? 8u : 4u;
+   return bytes_per_pixel <= max_bpp;
 }
 
 static VkResult
@@ -485,7 +492,7 @@ panvk_image_init_layouts(struct panvk_image *image,
    const struct pan_mod_handler *mod_handler =
       pan_mod_get_handler(arch, image->vk.drm_format_mod);
    const bool should_checksum =
-      arch >= 10 && panvk_should_checksum(image, pCreateInfo);
+      arch >= 10 && panvk_should_checksum(image, pCreateInfo, arch);
    image->crc_safe_external = should_checksum && wsi_info != NULL;
 
    /* initialize pan_image props and mod_handler */

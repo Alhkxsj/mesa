@@ -330,8 +330,10 @@ build_profile() {
         echo "[ninja] Building all targets (jobs=${JOBS}) in ${bdir}"
         ninja -C "$bdir" -j "$JOBS"
     else
-        echo "[ninja] Building libvulkan_panfrost.so (jobs=${JOBS}) in ${bdir}"
-        ninja -C "$bdir" -j "$JOBS" src/panfrost/vulkan/libvulkan_panfrost.so
+        echo "[ninja] Building libvulkan_panfrost.so + panvk-kbase-powerd (jobs=${JOBS}) in ${bdir}"
+        ninja -C "$bdir" -j "$JOBS" \
+            src/panfrost/vulkan/libvulkan_panfrost.so \
+            src/panfrost/vulkan/panvk-kbase-powerd
     fi
 
     local so_path="$bdir/src/panfrost/vulkan/libvulkan_panfrost.so"
@@ -395,6 +397,10 @@ package_deb() {
         "$stage/usr/share/doc/mesa-panvk-kbase"
 
     install -m 0755 "$so_path" "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so"
+    local powerd_path="$bdir/src/panfrost/vulkan/panvk-kbase-powerd"
+    if [ -x "$powerd_path" ]; then
+        install -m 0755 "$powerd_path" "$stage/usr/lib/${MULTIARCH}/panvk-kbase-powerd"
+    fi
 
     cat > "$stage/usr/share/vulkan/icd.d/panfrost_kbase_icd.${icd_arch}.json" <<EOF
 {

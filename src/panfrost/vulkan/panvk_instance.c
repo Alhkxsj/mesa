@@ -57,6 +57,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"cached_before_coherent", PANVK_DEBUG_CACHED_BEFORE_COHERENT},
    {"no_extended_va_range", PANVK_DEBUG_NO_EXTENDED_VA_RANGE},
    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+   {"no_hsr_prepass", PANVK_DEBUG_NO_HSR_PREPASS},
    {"no_crc", PANVK_DEBUG_NO_CRC},
    {"alias_writeback", PANVK_DEBUG_ALIAS_WRITEBACK},
    {"first_frame", PANVK_DEBUG_FIRST_FRAME},
@@ -82,6 +83,8 @@ static const struct {
    {"PANVK_CMD_SLAB_CACHE", PANVK_PERF_CMD_SLAB_CACHE},
    {"PANVK_PRINTF_FAST_SKIP", PANVK_PERF_PRINTF_FAST_SKIP},
    {"PANVK_CSF_FAU_PUSH_UBO", PANVK_PERF_CSF_FAU_PUSH_UBO},
+   {"PANVK_KBASE_SUBMIT_BATCH", PANVK_PERF_KBASE_SUBMIT_BATCH},
+   {"PANVK_KBASE_DVS", PANVK_PERF_KBASE_DVS},
 };
 
 void

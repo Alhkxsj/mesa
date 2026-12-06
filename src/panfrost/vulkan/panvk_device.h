@@ -87,6 +87,8 @@ struct panvk_device {
       bool tiler_heap_ops_no_vt_end;
       bool heap_vt_start_lead;
       bool heap_vt_end_sync;
+      bool dvs_enabled;
+      bool dvs_disabled;
       uint8_t heap_vt_start_prepaid;
 
       /* Timeline payload BOs are recycled rather than unmapped.  A submitted
@@ -251,6 +253,16 @@ panvk_device_kbase_heap_ops(const struct panvk_device *dev)
 {
 #ifdef HAVE_PAN_KMOD_KBASE
    return dev->kbase.tiler_heap_ops;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_dvs_enabled(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.dvs_enabled;
 #else
    return false;
 #endif

@@ -289,6 +289,15 @@ libvulkan_panfrost = shared_library(
   install : true,
 )
 
+if panfrost_kmds.contains('kbase')
+  panvk_kbase_powerd = executable(
+    'panvk-kbase-powerd',
+    files('panvk_kbase_powerd.c'),
+    install : true,
+    install_dir : get_option('libdir'),
+  )
+endif
+
 # TODO: Re-enable the symbol check with Kraid
 if with_symbols_check
   test(
@@ -494,7 +503,7 @@ if with_tests and panfrost_kmds.contains('kbase')
     include_directories: [inc_include, inc_src, inc_panfrost,
                           include_directories('csf', 'fifthgen')],
     dependencies: [idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
-                   idep_pan_packers, idep_nir_headers, dep_libdrm, dep_thread],
+                   idep_pan_packers, idep_nir_headers, dep_dl, dep_libdrm, dep_thread],
     link_with: [libpanfrost_lib, libpanfrost_shared],
     c_args: [no_override_init_args, panvk_flags, '-UNDEBUG', '-DPAN_ARCH=13',
              '-DPANVK_KBASE_TIMELINE_TEST_USE_REAL_KMOD_FLUSH',

@@ -204,7 +204,7 @@ fold_resolve_into_store_target(enum pipe_format format,
 
    fold_sample_0_image_load(&resolve->in_bounds, resolve->iview,
                             fb_sample_count);
-   fold_sample_0_image_load(&resolve->in_bounds, resolve->iview,
+   fold_sample_0_image_load(&resolve->border, resolve->iview,
                             fb_sample_count);
 
    if (!resolve_msaa_can_fold(resolve->in_bounds, self_op, format) ||
@@ -253,18 +253,19 @@ fold_resolve_into_store_target(enum pipe_format format,
 
 void
 GENX(pan_fb_fold_resolve_into_store)(const struct pan_fb_layout *fb,
+                                     uint8_t fb_sample_count,
                                      struct pan_fb_resolve *resolve,
                                      struct pan_fb_store *store)
 {
-   if (fb->sample_count == 1)
+   if (fb_sample_count <= 1)
       return;
 
-   fold_resolve_into_store_target(fb->z_format, fb->sample_count,
+   fold_resolve_into_store_target(fb->z_format, fb_sample_count,
                                   PAN_FB_RESOLVE_Z, &resolve->z, &store->zs);
-   fold_resolve_into_store_target(fb->s_format, fb->sample_count,
+   fold_resolve_into_store_target(fb->s_format, fb_sample_count,
                                   PAN_FB_RESOLVE_S, &resolve->s, &store->s);
    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
-      fold_resolve_into_store_target(fb->rt_formats[rt], fb->sample_count,
+      fold_resolve_into_store_target(fb->rt_formats[rt], fb_sample_count,
                                      PAN_FB_RESOLVE_RT(rt),
                                      &resolve->rts[rt], &store->rts[rt]);
    }
@@ -316,7 +317,7 @@ GENX(pan_fill_fb_info)(const struct pan_fb_desc_info *info,
       .sample_positions = info->sample_pos_array_pointer,
       .sprite_coord_origin = info->sprite_coord_origin_max_y,
       .first_provoking_vertex = info->provoking_vertex_first,
-      .allow_hsr_prepass = info->provoking_vertex_first,
+      .allow_hsr_prepass = info->allow_hsr_prepass,
    };
 
    /* There are cases where we only want to fill out a partial fb_info */
@@ -742,19 +743,28 @@ pan_fb_store_target_should_crc(const struct pan_fb_layout *fb,
 static int
 pan_fb_select_crc_rt(const struct pan_fb_desc_info *info, unsigned tile_size)
 {
-   /* Hardware generates CRCs for only one color render target. Select the first
-    * eligible target; CRC state for other stored targets must be invalidated.
+   /* Hardware generates CRCs for only one color render target. Pick the
+    * eligible target with the highest bytes-per-pixel to maximize DRAM
+    * writeback savings; CRC state for other stored targets must be invalidated.
     */
-   const int no_crc_rt = -1;
+   int best_rt = -1;
+   unsigned best_bpp = 0;
    if (!info->store || tile_size < 16 * 16)
-      return no_crc_rt;
+      return -1;
 
-   for (unsigned i = 0; i < info->fb->rt_count; i++)
-      if (pan_fb_store_target_should_crc(info->fb, &info->store->rts[i],
-                                         tile_size))
-         return i;
+   for (unsigned i = 0; i < info->fb->rt_count; i++) {
+      if (!pan_fb_store_target_should_crc(info->fb, &info->store->rts[i],
+                                          tile_size))
+         continue;
 
-   return no_crc_rt;
+      unsigned bpp = util_format_get_blocksize(info->fb->rt_formats[i]);
+      if (best_rt == -1 || bpp > best_bpp) {
+         best_rt = (int)i;
+         best_bpp = bpp;
+      }
+   }
+
+   return best_rt;
 }
 
 bool

@@ -24,9 +24,12 @@
 
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "panvk_device.h"
+#include "panvk_entrypoints.h"
+#include "panvk_kbase_dvfs.h"
 #include "panvk_kbase_sync.h"
 #include "kmod/kbase_csf.h"
 #include "util/simple_mtx.h"
+#include "vk_queue.h"
 #endif
 
 #ifdef HAVE_PAN_KMOD_KBASE
@@ -323,3 +326,19 @@ panvk_wsi_finish(struct panvk_physical_device *physical_device)
    physical_device->vk.wsi_device = NULL;
    wsi_device_finish(&physical_device->wsi_device, &instance->vk.alloc);
 }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct panvk_device *dev = to_panvk_device(queue->base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+
+   if (phys_dev->kbase_dvfs)
+      panvk_kbase_dvfs_notify_present(phys_dev->kbase_dvfs);
+
+   return wsi_common_queue_present(&phys_dev->wsi_device, queue, pPresentInfo);
+}
+#endif

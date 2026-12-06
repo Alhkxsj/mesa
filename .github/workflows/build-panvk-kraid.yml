@@ -62,7 +62,8 @@ jobs:
       - name: Compile PanVK + KRAID (${{ matrix.profile }})
         run: |
           ninja -C build-${{ matrix.profile }} -j$(nproc) \
-            src/panfrost/vulkan/libvulkan_panfrost.so
+            src/panfrost/vulkan/libvulkan_panfrost.so \
+            src/panfrost/vulkan/panvk-kbase-powerd
 
       - name: Run arm64 unit tests (${{ matrix.profile }})
         run: |
@@ -74,8 +75,11 @@ jobs:
           mkdir -p out
           cp build-${{ matrix.profile }}/src/panfrost/vulkan/libvulkan_panfrost.so \
              out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so
+          cp build-${{ matrix.profile }}/src/panfrost/vulkan/panvk-kbase-powerd \
+             out/panvk-kbase-powerd
           readelf -d out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so | grep NEEDED
-          sha256sum out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so | tee out/SHA256SUMS
+          readelf -d out/panvk-kbase-powerd | grep NEEDED
+          (cd out && sha256sum libvulkan_panfrost-kraid-${{ matrix.profile }}.so panvk-kbase-powerd) | tee out/SHA256SUMS
           ls -lh out/
 
       - name: Upload artifact

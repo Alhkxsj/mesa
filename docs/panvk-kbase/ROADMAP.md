@@ -1,4 +1,6 @@
-# PanVK kbase 持久化顺序路线图与上游对比清单（2026-12-05）
+[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.md) | [架构与参数](ARCHITECTURE.md) | [开发与CI](DEVELOPMENT.md) | [状态与数据](STATUS.md) | [路线图](ROADMAP.md) | [许可证](LICENSING.md)
+
+# PanVK kbase 持久化顺序路线图与上游对比清单（2026-12-06）
 
 > **交接硬规则**：本项目按严格顺序推进，**任何跨会话交接都不得遗漏本文件内未标 `[DONE]` 的事项**；每完成一项须在此更新状态与实测数据，并同步到 [STATUS.md](STATUS.md)。
 

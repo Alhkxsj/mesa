@@ -285,6 +285,14 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    flush_sync_points(cmdbuf);
 
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool is_secondary =
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   /* Secondary command buffers run inline via cs_call inside a primary; never
+    * drain L2+LSC mid-frame at secondary end. On kbase with submit batching,
+    * cs_pool/desc_pool are ACE-Lite IO_COHERENT and a single submit-end CLEAN
+    * is emitted in the ring epilogue right before seqno publication. */
+   const bool defer_clean_to_submit =
+      is_secondary || (kbase_compute && PANVK_PERF(KBASE_SUBMIT_BATCH));
    const bool skip_vt_clean =
       kbase_compute &&
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
@@ -308,10 +316,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
              b->root_chunk.size != 0 || b->cur_chunk.pos != 0)
             cs_end(b);
          else
-            finish_cs(cmdbuf, i, false);
+            finish_cs(cmdbuf, i, defer_clean_to_submit);
       } else {
          finish_cs(cmdbuf, i,
-                   i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean);
+                   defer_clean_to_submit ||
+                      (i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean));
       }
    }
 
@@ -730,9 +739,30 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_cs_deps deps)
 {
    /* Any barrier can make prior GPU/CPU writes to UBO backing memory visible
-    * to subsequent draws, so refresh CSF FAU-pushed UBOs before the next draw. */
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+    * to subsequent draws, so refresh CSF FAU-pushed UBOs before the next draw
+    * only when the bound shader actually uses FAU push-UBOs (or on secondaries
+    * whose bound shaders may be inherited). */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   } else {
+      const struct panvk_shader_variant *vs = NULL;
+      if (cmdbuf->state.gfx.gs.shader)
+         vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
+      else if (cmdbuf->state.gfx.tes.shader)
+         vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
+      else if (cmdbuf->state.gfx.vs.shader)
+         vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      if (vs && vs->fau.push_ubo_count > 0)
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+      const struct panvk_shader *fs_sh = cmdbuf->state.gfx.fs.shader;
+      if (fs_sh) {
+         const struct panvk_shader_variant *fs = panvk_shader_hw_variant(fs_sh);
+         if (fs && fs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      }
+   }
 
    /* Execute CRC invalidation after all source work and before releasing any
     * destination subqueue. One subqueue performs the state writes.

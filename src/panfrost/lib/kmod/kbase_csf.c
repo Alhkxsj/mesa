@@ -1663,11 +1663,12 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    int use_wfe = atomic_load_explicit(&wait_wfe_state, memory_order_relaxed);
    if (use_wfe < 0) {
       const char *env = getenv("PANVK_KBASE_WAIT_WFE");
-      use_wfe = (env && env[0] == '1') ? 1 : 0;
+      use_wfe = (!env || env[0] != '0') ? 1 : 0;
       atomic_store_explicit(&wait_wfe_state, use_wfe, memory_order_relaxed);
    }
 
    uint64_t poll_slice_ns = 50000ull;
+   uint64_t trylock_backoff_ns = 25000ull;
 
    for (;;) {
       if (ctx_is_lost(ctx)) {
@@ -1726,6 +1727,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             uint64_t rem_ns = budget_ns - cur_ns;
             uint64_t frq = csf_arch_cntfrq();
             uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+            uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
             uint64_t cur_ticks = csf_arch_cntvct();
             uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
             uint32_t spin_iter = 0;
@@ -1768,7 +1770,13 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                }
                if (spin_complete)
                   WAIT_RETURN(1);
-               if (use_wfe && wfe_q) {
+               if (use_wfe && !wfe_q) {
+                  /* Non-coherent BO cannot wake WFE via snoop; avoid burning
+                   * CPU in a busy-spin fallback and sleep in ppoll instead. */
+                  break;
+               }
+               if (use_wfe && wfe_q &&
+                   (deadline_ticks - cur_ticks) >= wfe_min_ticks) {
                   /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
                    * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
                    * the monitor (or the kernel arch-timer event stream wakes us). */
@@ -1893,10 +1901,13 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       uint64_t remaining = abs_timeout_ns - now;
       uint64_t slice = MIN2(remaining, poll_slice_ns);
       if (mtx_trylock(&ctx->reader_lock) != thrd_success) {
-         struct timespec delay = {.tv_sec = 0, .tv_nsec = MIN2(remaining, 25000ull)};
+         struct timespec delay = {.tv_sec = 0, .tv_nsec = MIN2(remaining, trylock_backoff_ns)};
          thrd_sleep(&delay, NULL);
+         if (trylock_backoff_ns < 500000ull)
+            trylock_backoff_ns = MIN2(trylock_backoff_ns * 2, 500000ull);
          continue;
       }
+      trylock_backoff_ns = 25000ull;
       if (ctx_is_lost(ctx)) {
          mtx_unlock(&ctx->reader_lock);
          errno = ECANCELED;
@@ -1911,8 +1922,8 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       struct timespec timeout = {.tv_sec = 0, .tv_nsec = slice};
       struct pollfd pfd = {.fd = ctx->dev->fd, .events = POLLIN};
       int polled = ppoll(&pfd, 1, &timeout, NULL);
-      if (polled == 0 && poll_slice_ns < 1000000ull)
-         poll_slice_ns = MIN2(poll_slice_ns * 2, 1000000ull);
+      if (polled == 0 && poll_slice_ns < 8000000ull)
+         poll_slice_ns = MIN2(poll_slice_ns * 2, 8000000ull);
       if (polled < 0) {
          int error = errno;
          mtx_unlock(&ctx->reader_lock);

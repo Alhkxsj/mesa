@@ -1792,22 +1792,13 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
    if (!wsi_conn)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   const bool coalesce_immediate =
-      present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-      chain->base.async_present_fence_wait &&
-      !chain->base.image_info.explicit_sync &&
-      chain->base.image_count >= 3 &&
-      image->present_id == 0 &&
-      image->timing_request.serial == 0;
-
-   if ((present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR && !coalesce_immediate) ||
+   if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
        (present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
         wsi_conn->is_xwayland) ||
        present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)
       options |= XCB_PRESENT_OPTION_ASYNC;
 
    if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-       !coalesce_immediate &&
        chain->has_async_may_tear)
       options |= XCB_PRESENT_OPTION_ASYNC_MAY_TEAR;
 
@@ -2333,9 +2324,7 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
    const bool can_replace_pending =
-      (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-       (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-        chain->base.async_present_fence_wait)) &&
+      chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
       !chain->base.image_info.explicit_sync &&
       !chain->base.present_timing.active &&
       present_id == 0 &&
@@ -2350,9 +2339,7 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
          uint32_t *last = u_vector_head(&chain->present_queue.vector);
          uint32_t prev = *last;
          if (prev < chain->base.image_count &&
-             (chain->images[prev].present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-              (chain->images[prev].present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-               chain->base.async_present_fence_wait)) &&
+             chain->images[prev].present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
              chain->images[prev].present_id == 0 &&
              chain->images[prev].timing_request.serial == 0) {
             *last = image_index;
@@ -2726,9 +2713,7 @@ x11_manage_present_queue(void *state)
          /* If next present is not FIFO, we still need to ensure we don't override that
           * present. If FIFO, we need to ensure MSC is larger than the COMPLETED frame. */
          target_msc = chain->last_present_msc + 1;
-      } else if ((present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-                  (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-                   chain->base.async_present_fence_wait)) &&
+      } else if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
                  !chain->base.image_info.explicit_sync &&
                  chain->base.image_count >= 3 &&
                  chain->images[image_index].present_id == 0 &&
@@ -3341,17 +3326,13 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          num_images = MAX2(num_images, present_mode_images);
       }
       /* When background present thread waits on image fences and runs
-       * DMA_BUF_IOCTL_SYNC before PresentPixmap (kbase / Termux:X11),
-       * allocate 6 images in IMMEDIATE/MAILBOX: 1 in-flight in the X server,
-       * 1 pending latest-frame replacement in present_queue, and up to 4 for
-       * CPU/GPU pipelining so clients like Zink (max_acquires = num_images -
-       * minImageCount + 1) do not stall waiting on the previous frame's fence
-       * on every acquire. */
+       * DMA_BUF_IOCTL_SYNC before PresentPixmap (kbase / Termux:X11), keep
+       * the standard 4-image MAILBOX pool (1 in X server, 1 pending latest
+       * replacement, 2 for CPU/GPU overlap) without bloating IMMEDIATE. */
       if ((wsi_device->x11.no_present_idle_fence ||
            wsi_device->x11.use_raw_fd_modifier) &&
-          (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
-           present_mode == VK_PRESENT_MODE_MAILBOX_KHR)) {
-         num_images = MAX2(num_images, X11_SWAPCHAIN_MAILBOX_IMAGES + 2);
+          present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+         num_images = MAX2(num_images, X11_SWAPCHAIN_MAILBOX_IMAGES);
       }
    }
 

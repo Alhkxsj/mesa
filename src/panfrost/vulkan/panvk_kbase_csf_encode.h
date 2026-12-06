@@ -11,7 +11,7 @@
 
 #include "panvk_kbase_timeline.h"
 
-struct panvk_kbase_csf_stream_call {
+struct panvk_kbase_csf_stream {
    uint64_t address;
    uint32_t size;
 };
@@ -31,13 +31,17 @@ struct panvk_kbase_csf_encode_info {
    uint64_t heap_address;
    uint64_t stream_address;
    uint32_t stream_size;
-   /* Optional chained command streams executed sequentially within one ring
-    * entry (with scoreboard drain between consecutive calls).  When
-    * stream_count > 0, streams[] overrides stream_address/stream_size. */
-   const struct panvk_kbase_csf_stream_call *streams;
+   /* Optional batch of back-to-back streams called inside a single ring entry.
+    * When stream_count > 0, streams[0..stream_count-1] overrides stream_address
+    * / stream_size. */
+   const struct panvk_kbase_csf_stream *streams;
    uint32_t stream_count;
    uint32_t flush_id;
    bool skip_pre_flush;
+   /* Emit a single L2+LSC CLEAN (OTHER=NONE, keeping L2/LSC/Texture L1 warm)
+    * after stream execution and completion waits, prior to timeline signals
+    * and seqno publication. */
+   bool post_clean;
    uint64_t seqno_address;
    /* Waits that gate this stream's work: emitted before the call into the
     * gated stream so the CS blocks on them (the captured vendor ring wait). */

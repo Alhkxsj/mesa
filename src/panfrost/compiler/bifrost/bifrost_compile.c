@@ -4666,49 +4666,48 @@ bi_compile_variant(nir_shader *nir,
    ralloc_free(ctx);
 }
 
-/* Find all predecessors of b that are dominated by b. */
+/* Find all predecessors of b that are dominated by b (natural loop body). */
 static void
 find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
-                                BITSET_WORD *out, BITSET_WORD *dominators)
+                                BITSET_WORD *out)
 {
    assert(out);
    assert(b);
-   assert(dominators);
 
    BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
 
-   /* If the CFG was one long chain, we would require |blocks|-1 iters to
-    * propagate the in_loop info all the way through.
-    */
-   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
-      bi_foreach_block(ctx, block) {
-         bi_foreach_successor(block, succ) {
-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
-                BITSET_TEST(dominators, block->index)) {
-               BITSET_SET(out, block->index);
-               break;
-            }
+   bi_block **worklist = ralloc_array(NULL, bi_block *, ctx->num_blocks);
+   uint32_t head = 0, tail = 0;
+
+   bi_foreach_predecessor(b, pred) {
+      if (*pred != b && !BITSET_TEST(out, (*pred)->index) &&
+          bi_block_dominates(b, *pred)) {
+         BITSET_SET(out, (*pred)->index);
+         worklist[tail++] = *pred;
+      }
+   }
+
+   while (head < tail) {
+      bi_block *cur = worklist[head++];
+      bi_foreach_predecessor(cur, pred) {
+         if (*pred != b && !BITSET_TEST(out, (*pred)->index) &&
+             bi_block_dominates(b, *pred)) {
+            BITSET_SET(out, (*pred)->index);
+            worklist[tail++] = *pred;
          }
       }
    }
+
+   ralloc_free(worklist);
 }
 
 void
 bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
 {
-   BITSET_WORD *dominators = BITSET_RZALLOC(NULL, ctx->num_blocks);
-   bi_foreach_block(ctx, b) {
-      if (bi_block_dominates(header, b)) {
-         BITSET_SET(dominators, b->index);
-      }
-   }
-
-   find_all_dominated_predecessors(ctx, header, out, dominators);
+   find_all_dominated_predecessors(ctx, header, out);
 
    /* The header is not a predecessor of itself, so add it separately. */
    BITSET_SET(out, header->index);
-
-   ralloc_free(dominators);
 }
 
 static void

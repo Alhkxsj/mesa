@@ -939,6 +939,7 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
 
    /* Try to optimize and remove unnecessary resolves if we can */
    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,
+                                        render->fb.nr_samples,
                                         &render->fb.resolve,
                                         &render->fb.store);
 
