@@ -11,6 +11,7 @@
 
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
+#include <float.h>
 
 typedef struct {
    nir_variable *variable;
@@ -566,10 +567,11 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
    nir_variable *inv_dir = nir_local_variable_create(
       b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "rt_inv_dir");
+   nir_def *init_dir = rq_load_var(b, index, vars->trav.direction);
    nir_store_var(
       b, inv_dir,
-      nir_fdiv(b, nir_imm_vec3(b, 1.0f, 1.0f, 1.0f),
-               rq_load_var(b, index, vars->trav.direction)),
+      nir_bcsel(b, nir_feq_imm(b, init_dir, 0.0f), nir_imm_float(b, FLT_MAX),
+                nir_fdiv(b, nir_imm_vec3(b, 1.0f, 1.0f, 1.0f), init_dir)),
       0x7);
 
    struct panvk_ray_traversal_vars trav_vars = {

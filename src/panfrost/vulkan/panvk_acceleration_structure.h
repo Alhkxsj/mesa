@@ -14,7 +14,10 @@
 struct panvk_device;
 
 #ifdef PANVK_HAS_RT
-void panvk_bvh_get_encode_spv(const uint32_t **code_out, size_t *size_out);
+void panvk_bvh_get_encode_init_spv(const uint32_t **code_out, size_t *size_out);
+void panvk_bvh_get_encode_level_spv(const uint32_t **code_out, size_t *size_out);
+void panvk_bvh_get_encode_finalize_spv(const uint32_t **code_out, size_t *size_out);
+void panvk_bvh_get_update_spv(const uint32_t **code_out, size_t *size_out);
 void panvk_bvh_get_copy_spv(const uint32_t **code_out, size_t *size_out);
 
 #ifdef PAN_ARCH

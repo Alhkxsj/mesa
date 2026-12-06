@@ -657,6 +657,22 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
 }
 
+void
+panvk_per_arch(cmd_dispatch_indirect_addr)(struct panvk_cmd_buffer *cmdbuf,
+                                           uint64_t buffer_dev_addr)
+{
+   /* Use PANVK_CSF_BARRIER_WAIT (not SYNC) so callers inside GPU-driven
+    * variable-iteration cs_while/cs_if blocks never desynchronize the CPU
+    * relative_sync_point from GPU sync64_add counts.
+    */
+   struct panvk_dispatch_info info = {
+      .indirect.buffer_dev_addr = buffer_dev_addr,
+      .barrier = PANVK_CSF_BARRIER_WAIT,
+   };
+
+   cmd_dispatch(cmdbuf, &info);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
                                     VkBuffer _buffer, VkDeviceSize offset)

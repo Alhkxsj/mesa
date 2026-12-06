@@ -3,9 +3,10 @@
  * Derived from lavapipe/nir/lvp_nir_ray_tracing.c (Copyright © 2021 Google / 2023 Valve)
  * SPDX-License-Identifier: MIT
  *
- * Pure GPU NIR BVH traversal with watertight Woop triangle intersection,
- * 128-bit vectorized global loads, and a 32-entry ring-buffer short stack
- * with parent-pointer underflow restart for arbitrarily deep trees.
+ * Pure GPU NIR BVH4 traversal with low-register streaming AoS slab testing,
+ * 5-CAS sorting network, cull-flag / mask subtree pruning, watertight Woop
+ * triangle intersection, and a 32-entry ring-buffer short stack with compact
+ * 4-way parent-pointer underflow restart.
  */
 
 #include "panvk_nir_ray_tracing.h"
@@ -60,95 +61,360 @@ panvk_rt_load_vertex_position(nir_builder *b, nir_def *primitive_addr,
       .align_mul = 4);
 }
 
-static void
-load_box_node_vecs(nir_builder *b, nir_def *node_addr, nir_def *vecs[4])
+static nir_def *
+panvk_rt_compute_safe_inv_dir(nir_builder *b, nir_def *vec3ones, nir_def *dir)
 {
-   for (unsigned i = 0; i < 4; ++i) {
-      vecs[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, i * 16),
-                                .align_mul = 16);
-   }
+   return nir_bcsel(b, nir_feq_imm(b, dir, 0.0f), nir_imm_float(b, FLT_MAX),
+                    nir_fdiv(b, vec3ones, dir));
 }
 
 struct panvk_box_hit_result {
-   nir_def *near_child;
-   nir_def *far_child;
-   nir_def *near_hit;
-   nir_def *far_hit;
+   nir_def *children[4];
 };
 
-/* Deterministic 2-child slab intersection.
- * Returns children ordered by ascending tmin (near_child, far_child), along
- * with hit flags against [ray_tmin, ray_tmax).
+static void
+sort_pair(nir_builder *b, nir_def **ta, nir_def **tb, nir_def **ca,
+          nir_def **cb)
+{
+   nir_def *swap = nir_flt(b, *tb, *ta);
+   nir_def *nta = nir_bcsel(b, swap, *tb, *ta);
+   nir_def *ntb = nir_bcsel(b, swap, *ta, *tb);
+   nir_def *nca = nir_bcsel(b, swap, *cb, *ca);
+   nir_def *ncb = nir_bcsel(b, swap, *ca, *cb);
+   *ta = nta;
+   *tb = ntb;
+   *ca = nca;
+   *cb = ncb;
+}
+
+static nir_def *
+panvk_rt_compute_box_cull_mask(nir_builder *b,
+                               const struct panvk_ray_traversal_args *args,
+                               const struct panvk_ray_flags *ray_flags)
+{
+   nir_def *in_blas =
+      nir_ine_imm(b, nir_load_deref(b, args->vars.stack_base),
+                  PANVK_BVH_INVALID_NODE);
+   nir_def *sbt_flags = nir_load_deref(b, args->vars.sbt_offset_and_flags);
+   nir_def *inst_force_opaque =
+      nir_test_mask(b, sbt_flags, PANVK_INSTANCE_FORCE_OPAQUE);
+   nir_def *inst_no_force_not_opaque =
+      nir_test_mask(b, sbt_flags, PANVK_INSTANCE_NO_FORCE_NOT_OPAQUE);
+
+   nir_def *cull_only_opaque = nir_iand(
+      b,
+      nir_iand(b, nir_inot(b, ray_flags->no_cull_opaque),
+               nir_inot(b, ray_flags->force_not_opaque)),
+      nir_ior(b, nir_inot(b, in_blas), inst_no_force_not_opaque));
+
+   nir_def *cull_no_opaque = nir_iand(
+      b,
+      nir_iand(b, nir_inot(b, ray_flags->no_cull_no_opaque),
+               nir_inot(b, ray_flags->force_opaque)),
+      nir_ior(b, nir_inot(b, in_blas), nir_inot(b, inst_force_opaque)));
+
+   return nir_ior(
+      b,
+      nir_bcsel(b, cull_only_opaque,
+                nir_imm_int(b, VK_BVH_BOX_FLAG_ONLY_OPAQUE), nir_imm_int(b, 0)),
+      nir_bcsel(b, cull_no_opaque, nir_imm_int(b, VK_BVH_BOX_FLAG_NO_OPAQUE),
+                nir_imm_int(b, 0)));
+}
+
+/* Evaluate slab test for one child given already-loaded bmin/bmax vec3s. */
+static void
+panvk_rt_slab_child(nir_builder *b, nir_def *child_id, nir_def *bmin,
+                    nir_def *bmax, nir_def *shift_bits, nir_def *packed_opaque,
+                    nir_def *packed_inv_mask, nir_def *ray_tmin,
+                    nir_def *ray_tmax, nir_def *origin, nir_def *safe_inv_dir,
+                    nir_def *box_cull_mask, nir_def *ray_cull_mask_8bit,
+                    nir_def **out_hit, nir_def **out_hit_inf,
+                    nir_def **out_tmin)
+{
+   nir_def *min_x = nir_channel(b, bmin, 0);
+   nir_def *not_nan = nir_feq(b, min_x, min_x);
+   nir_def *valid =
+      nir_iand(b, not_nan, nir_ine_imm(b, child_id, PANVK_BVH_INVALID_NODE));
+
+   /* Subtree opaque/non-opaque cull-flag pruning */
+   nir_def *op_flags =
+      nir_iand_imm(b, nir_ushr(b, packed_opaque, shift_bits), 0x3u);
+   valid = nir_iand(b, valid,
+                    nir_ieq_imm(b, nir_iand(b, op_flags, box_cull_mask), 0));
+
+   /* Subtree TLAS instance cull-mask pruning (inv_mask is 0 in BLAS) */
+   nir_def *inv_mask =
+      nir_iand_imm(b, nir_ushr(b, packed_inv_mask, shift_bits), 0xFFu);
+   nir_def *mask_pass = nir_ine_imm(
+      b, nir_iand(b, ray_cull_mask_8bit, nir_inot(b, inv_mask)), 0);
+   valid = nir_iand(b, valid, mask_pass);
+
+   nir_def *b0 = nir_fmul(b, nir_fsub(b, bmin, origin), safe_inv_dir);
+   nir_def *b1 = nir_fmul(b, nir_fsub(b, bmax, origin), safe_inv_dir);
+
+   nir_def *tmin = nir_fmax(
+      b,
+      nir_fmax(b, nir_fmin(b, nir_channel(b, b0, 0), nir_channel(b, b1, 0)),
+               nir_fmin(b, nir_channel(b, b0, 1), nir_channel(b, b1, 1))),
+      nir_fmin(b, nir_channel(b, b0, 2), nir_channel(b, b1, 2)));
+
+   nir_def *tmax = nir_fmin(
+      b,
+      nir_fmin(b, nir_fmax(b, nir_channel(b, b0, 0), nir_channel(b, b1, 0)),
+               nir_fmax(b, nir_channel(b, b0, 1), nir_channel(b, b1, 1))),
+      nir_fmax(b, nir_channel(b, b0, 2), nir_channel(b, b1, 2)));
+
+   nir_def *hit_inf =
+      nir_iand(b, valid, nir_fge(b, tmax, nir_fmax(b, ray_tmin, tmin)));
+   *out_hit_inf = hit_inf;
+   *out_hit = nir_iand(b, hit_inf, nir_flt(b, tmin, ray_tmax));
+   *out_tmin = nir_bcsel(b, hit_inf, tmin, nir_imm_float(b, INFINITY));
+}
+
+/* Evaluate one child AABB of a BVH4 AoS box node at dynamic index (cold path). */
+static void
+panvk_rt_eval_box_child(nir_builder *b, nir_def *node_addr, nir_def *child_id,
+                        nir_def *byte_off_bounds, nir_def *shift_bits,
+                        nir_def *packed_opaque, nir_def *packed_inv_mask,
+                        nir_def *ray_tmin, nir_def *ray_tmax, nir_def *origin,
+                        nir_def *safe_inv_dir, nir_def *box_cull_mask,
+                        nir_def *ray_cull_mask_8bit, nir_def **out_hit,
+                        nir_def **out_hit_inf, nir_def **out_tmin)
+{
+   nir_def *aabb_addr = nir_iadd(b, node_addr, nir_u2u64(b, byte_off_bounds));
+   nir_def *bmin = nir_load_global(b, 3, 32, aabb_addr, .align_mul = 4);
+   nir_def *bmax =
+      nir_load_global(b, 3, 32, nir_iadd_imm(b, aabb_addr, 12), .align_mul = 4);
+
+   panvk_rt_slab_child(b, child_id, bmin, bmax, shift_bits, packed_opaque,
+                       packed_inv_mask, ray_tmin, ray_tmax, origin,
+                       safe_inv_dir, box_cull_mask, ray_cull_mask_8bit,
+                       out_hit, out_hit_inf, out_tmin);
+}
+
+/* Pair-wise 128-bit (16B-aligned) streaming AoS BVH4 slab intersection:
+ * - Loads children[0..3] + flags (2 x 128-bit/64-bit loads)
+ * - Loads bounds[0..1] in 3 x 128-bit loads (48B) -> evaluates & frees them
+ * - Skips bounds[2..3] loads entirely when children[2] == INVALID (2-child boxes)
+ * - Sorts the 4 scalar (tmin, child) pairs via a 5-CAS Bose-Nelson network.
  */
 static struct panvk_box_hit_result
-panvk_rt_intersect_ray_box_ordered(nir_builder *b, nir_def *vecs[4],
+panvk_rt_intersect_ray_box_ordered(nir_builder *b, nir_def *node_addr,
                                    nir_def *ray_tmin, nir_def *ray_tmax,
-                                   nir_def *origin, nir_def *dir,
-                                   nir_def *inv_dir)
+                                   nir_def *origin, nir_def *safe_inv_dir,
+                                   nir_def *box_cull_mask,
+                                   nir_def *ray_cull_mask_8bit)
 {
-   nir_def *safe_inv_dir =
-      nir_bcsel(b, nir_feq_imm(b, dir, 0.0f), nir_imm_float(b, FLT_MAX), inv_dir);
+   nir_def *children_vec = nir_load_global(
+      b, 4, 32,
+      nir_iadd_imm(b, node_addr, offsetof(struct panvk_bvh_box_node, children)),
+      .align_mul = 16);
+   nir_def *flags_vec = nir_load_global(
+      b, 2, 32,
+      nir_iadd_imm(b, node_addr,
+                   offsetof(struct panvk_bvh_box_node, child_opaque_flags)),
+      .align_mul = 4);
+   nir_def *packed_opaque = nir_channel(b, flags_vec, 0);
+   nir_def *packed_inv_mask = nir_channel(b, flags_vec, 1);
 
-   nir_def *bounds_min[2] = {
-      nir_vec3(b, nir_channel(b, vecs[0], 0), nir_channel(b, vecs[0], 1),
-               nir_channel(b, vecs[0], 2)),
-      nir_vec3(b, nir_channel(b, vecs[1], 2), nir_channel(b, vecs[1], 3),
-               nir_channel(b, vecs[2], 0)),
-   };
-   nir_def *bounds_max[2] = {
-      nir_vec3(b, nir_channel(b, vecs[0], 3), nir_channel(b, vecs[1], 0),
-               nir_channel(b, vecs[1], 1)),
-      nir_vec3(b, nir_channel(b, vecs[2], 1), nir_channel(b, vecs[2], 2),
-               nir_channel(b, vecs[2], 3)),
-   };
-   nir_def *children[2] = {
-      nir_channel(b, vecs[3], 0),
-      nir_channel(b, vecs[3], 1),
-   };
+   nir_def *inv_node = nir_imm_int(b, PANVK_BVH_INVALID_NODE);
+   nir_def *inf = nir_imm_float(b, INFINITY);
 
-   nir_def *child_tmin[2];
-   nir_def *child_hit[2];
+   nir_def *children[4];
+   nir_def *child_tmin[4];
 
-   for (int i = 0; i < 2; i++) {
-      nir_def *min_x = nir_channel(b, bounds_min[i], 0);
-      nir_def *not_nan = nir_feq(b, min_x, min_x);
-      nir_def *valid = nir_iand(
-         b, not_nan, nir_ine_imm(b, children[i], PANVK_BVH_INVALID_NODE));
+   /* Pair 0: bounds[0..1] packed into 3 x 128-bit loads at bytes 0..47. */
+   {
+      nir_def *v0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 16);
+      nir_def *v1 =
+         nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 16);
+      nir_def *v2 =
+         nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 16);
 
-      nir_def *b0 = nir_fmul(b, nir_fsub(b, bounds_min[i], origin), safe_inv_dir);
-      nir_def *b1 = nir_fmul(b, nir_fsub(b, bounds_max[i], origin), safe_inv_dir);
+      nir_def *bmin0 = nir_vec3(b, nir_channel(b, v0, 0), nir_channel(b, v0, 1),
+                                nir_channel(b, v0, 2));
+      nir_def *bmax0 = nir_vec3(b, nir_channel(b, v0, 3), nir_channel(b, v1, 0),
+                                nir_channel(b, v1, 1));
+      nir_def *bmin1 = nir_vec3(b, nir_channel(b, v1, 2), nir_channel(b, v1, 3),
+                                nir_channel(b, v2, 0));
+      nir_def *bmax1 = nir_vec3(b, nir_channel(b, v2, 1), nir_channel(b, v2, 2),
+                                nir_channel(b, v2, 3));
 
-      nir_def *tmin = nir_fmax(
-         b,
-         nir_fmax(b, nir_fmin(b, nir_channel(b, b0, 0), nir_channel(b, b1, 0)),
-                  nir_fmin(b, nir_channel(b, b0, 1), nir_channel(b, b1, 1))),
-         nir_fmin(b, nir_channel(b, b0, 2), nir_channel(b, b1, 2)));
+      nir_def *cid0 = nir_channel(b, children_vec, 0);
+      nir_def *hit0, *hinf0, *t0;
+      panvk_rt_slab_child(b, cid0, bmin0, bmax0, nir_imm_int(b, 0),
+                          packed_opaque, packed_inv_mask, ray_tmin, ray_tmax,
+                          origin, safe_inv_dir, box_cull_mask,
+                          ray_cull_mask_8bit, &hit0, &hinf0, &t0);
+      children[0] = nir_bcsel(b, hit0, cid0, inv_node);
+      child_tmin[0] = nir_bcsel(b, hit0, t0, inf);
 
-      nir_def *tmax = nir_fmin(
-         b,
-         nir_fmin(b, nir_fmax(b, nir_channel(b, b0, 0), nir_channel(b, b1, 0)),
-                  nir_fmax(b, nir_channel(b, b0, 1), nir_channel(b, b1, 1))),
-         nir_fmax(b, nir_channel(b, b0, 2), nir_channel(b, b1, 2)));
-
-      nir_def *hit_inf =
-         nir_iand(b, valid, nir_fge(b, tmax, nir_fmax(b, ray_tmin, tmin)));
-      child_hit[i] = nir_iand(b, hit_inf, nir_flt(b, tmin, ray_tmax));
-      /* Use +INF when the child doesn't intersect the ray at all so ordering
-       * between an intersecting child and a missing child is invariant under
-       * ray_tmax shrinking.
-       */
-      child_tmin[i] = nir_bcsel(b, hit_inf, tmin, nir_imm_float(b, INFINITY));
+      nir_def *cid1 = nir_channel(b, children_vec, 1);
+      nir_def *hit1, *hinf1, *t1;
+      panvk_rt_slab_child(b, cid1, bmin1, bmax1, nir_imm_int(b, 8),
+                          packed_opaque, packed_inv_mask, ray_tmin, ray_tmax,
+                          origin, safe_inv_dir, box_cull_mask,
+                          ray_cull_mask_8bit, &hit1, &hinf1, &t1);
+      children[1] = nir_bcsel(b, hit1, cid1, inv_node);
+      child_tmin[1] = nir_bcsel(b, hit1, t1, inf);
    }
 
-   nir_def *swap = nir_flt(b, child_tmin[1], child_tmin[0]);
+   /* Pair 1: bounds[2..3] packed into 3 x 128-bit loads at bytes 48..95.
+    * Skip completely for 2-child boxes (valid children are packed in [0..n-1]).
+    */
+   nir_def *cid2 = nir_channel(b, children_vec, 2);
+   nir_def *c2_out = inv_node, *c3_out = inv_node;
+   nir_def *t2_out = inf, *t3_out = inf;
+   nir_push_if(b, nir_ine_imm(b, cid2, PANVK_BVH_INVALID_NODE));
+   {
+      nir_def *v3 =
+         nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 48), .align_mul = 16);
+      nir_def *v4 =
+         nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 64), .align_mul = 16);
+      nir_def *v5 =
+         nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 80), .align_mul = 16);
 
-   struct panvk_box_hit_result res = {
-      .near_child = nir_bcsel(b, swap, children[1], children[0]),
-      .far_child = nir_bcsel(b, swap, children[0], children[1]),
-      .near_hit = nir_bcsel(b, swap, child_hit[1], child_hit[0]),
-      .far_hit = nir_bcsel(b, swap, child_hit[0], child_hit[1]),
-   };
+      nir_def *bmin2 = nir_vec3(b, nir_channel(b, v3, 0), nir_channel(b, v3, 1),
+                                nir_channel(b, v3, 2));
+      nir_def *bmax2 = nir_vec3(b, nir_channel(b, v3, 3), nir_channel(b, v4, 0),
+                                nir_channel(b, v4, 1));
+      nir_def *bmin3 = nir_vec3(b, nir_channel(b, v4, 2), nir_channel(b, v4, 3),
+                                nir_channel(b, v5, 0));
+      nir_def *bmax3 = nir_vec3(b, nir_channel(b, v5, 1), nir_channel(b, v5, 2),
+                                nir_channel(b, v5, 3));
+
+      nir_def *hit2, *hinf2, *t2;
+      panvk_rt_slab_child(b, cid2, bmin2, bmax2, nir_imm_int(b, 16),
+                          packed_opaque, packed_inv_mask, ray_tmin, ray_tmax,
+                          origin, safe_inv_dir, box_cull_mask,
+                          ray_cull_mask_8bit, &hit2, &hinf2, &t2);
+      c2_out = nir_bcsel(b, hit2, cid2, inv_node);
+      t2_out = nir_bcsel(b, hit2, t2, inf);
+
+      nir_def *cid3 = nir_channel(b, children_vec, 3);
+      nir_def *hit3, *hinf3, *t3;
+      panvk_rt_slab_child(b, cid3, bmin3, bmax3, nir_imm_int(b, 24),
+                          packed_opaque, packed_inv_mask, ray_tmin, ray_tmax,
+                          origin, safe_inv_dir, box_cull_mask,
+                          ray_cull_mask_8bit, &hit3, &hinf3, &t3);
+      c3_out = nir_bcsel(b, hit3, cid3, inv_node);
+      t3_out = nir_bcsel(b, hit3, t3, inf);
+   }
+   nir_pop_if(b, NULL);
+   children[2] = nir_if_phi(b, c2_out, inv_node);
+   children[3] = nir_if_phi(b, c3_out, inv_node);
+   child_tmin[2] = nir_if_phi(b, t2_out, inf);
+   child_tmin[3] = nir_if_phi(b, t3_out, inf);
+
+   /* 6-CAS stable adjacent-swap sorting network for 4 (tmin, child) pairs.
+    * Stability on equal tmin is required so underflow restart's (tmin, slot)
+    * tie-breaking matches the primary traversal order exactly.
+    */
+   sort_pair(b, &child_tmin[0], &child_tmin[1], &children[0], &children[1]);
+   sort_pair(b, &child_tmin[1], &child_tmin[2], &children[1], &children[2]);
+   sort_pair(b, &child_tmin[2], &child_tmin[3], &children[2], &children[3]);
+   sort_pair(b, &child_tmin[0], &child_tmin[1], &children[0], &children[1]);
+   sort_pair(b, &child_tmin[1], &child_tmin[2], &children[1], &children[2]);
+   sort_pair(b, &child_tmin[0], &child_tmin[1], &children[0], &children[1]);
+
+   struct panvk_box_hit_result res;
+   for (int i = 0; i < 4; i++)
+      res.children[i] = children[i];
    return res;
+}
+
+/* Compact, zero-sorting-network sibling lookup for short-stack underflow
+ * restart (cold path). Finds the next hitting child strictly after `child`
+ * in deterministic ascending (tmin, slot_index) order using a 4-iter loop.
+ */
+static nir_def *
+panvk_rt_find_next_sibling(nir_builder *b, nir_def *parent_addr, nir_def *child,
+                           nir_def *ray_tmin, nir_def *ray_tmax,
+                           nir_def *origin, nir_def *safe_inv_dir,
+                           nir_def *box_cull_mask, nir_def *ray_cull_mask_8bit)
+{
+   nir_def *children_vec = nir_load_global(
+      b, 4, 32,
+      nir_iadd_imm(b, parent_addr, offsetof(struct panvk_bvh_box_node, children)),
+      .align_mul = 16);
+   nir_def *flags_vec = nir_load_global(
+      b, 2, 32,
+      nir_iadd_imm(b, parent_addr,
+                   offsetof(struct panvk_bvh_box_node, child_opaque_flags)),
+      .align_mul = 4);
+   nir_def *packed_opaque = nir_channel(b, flags_vec, 0);
+   nir_def *packed_inv_mask = nir_channel(b, flags_vec, 1);
+
+   /* Locate `child`'s slot index (0..3) and evaluate its invariant sort key. */
+   nir_def *child_idx = nir_bcsel(
+      b, nir_ieq(b, child, nir_channel(b, children_vec, 0)), nir_imm_int(b, 0),
+      nir_bcsel(b, nir_ieq(b, child, nir_channel(b, children_vec, 1)),
+                nir_imm_int(b, 1),
+                nir_bcsel(b, nir_ieq(b, child, nir_channel(b, children_vec, 2)),
+                          nir_imm_int(b, 2), nir_imm_int(b, 3))));
+
+   nir_def *dummy_hit, *dummy_inf, *child_t;
+   panvk_rt_eval_box_child(
+      b, parent_addr, child, nir_imul_imm(b, child_idx, 24),
+      nir_ishl_imm(b, child_idx, 3), packed_opaque, packed_inv_mask, ray_tmin,
+      ray_tmax, origin, safe_inv_dir, box_cull_mask, ray_cull_mask_8bit,
+      &dummy_hit, &dummy_inf, &child_t);
+
+   nir_variable *iter_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "sib_i");
+   nir_variable *best_child =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "sib_best_c");
+   nir_variable *best_t =
+      nir_local_variable_create(b->impl, glsl_float_type(), "sib_best_t");
+   nir_variable *best_idx =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "sib_best_i");
+
+   nir_store_var(b, iter_var, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, best_child, nir_imm_int(b, PANVK_BVH_INVALID_NODE), 0x1);
+   nir_store_var(b, best_t, nir_imm_float(b, INFINITY), 0x1);
+   nir_store_var(b, best_idx, nir_imm_int(b, 4), 0x1);
+
+   nir_loop *sib_loop = nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iter_var);
+      nir_push_if(b, nir_uge_imm(b, i, 4));
+      {
+         nir_jump(b, nir_jump_break);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_def *cid = nir_vector_extract(b, children_vec, i);
+      nir_def *hit, *hit_inf, *tmin;
+      panvk_rt_eval_box_child(
+         b, parent_addr, cid, nir_imul_imm(b, i, 24), nir_ishl_imm(b, i, 3),
+         packed_opaque, packed_inv_mask, ray_tmin, ray_tmax, origin,
+         safe_inv_dir, box_cull_mask, ray_cull_mask_8bit, &hit, &hit_inf,
+         &tmin);
+
+      /* Strictly after (child_t, child_idx) in ascending order */
+      nir_def *after_child =
+         nir_ior(b, nir_flt(b, child_t, tmin),
+                 nir_iand(b, nir_feq(b, child_t, tmin),
+                          nir_ult(b, child_idx, i)));
+
+      /* Strictly better than current (best_t, best_idx) */
+      nir_def *cur_bt = nir_load_var(b, best_t);
+      nir_def *cur_bi = nir_load_var(b, best_idx);
+      nir_def *better =
+         nir_ior(b, nir_flt(b, tmin, cur_bt),
+                 nir_iand(b, nir_feq(b, tmin, cur_bt), nir_ult(b, i, cur_bi)));
+
+      nir_def *take = nir_iand(b, hit, nir_iand(b, after_child, better));
+      nir_store_var(b, best_child,
+                    nir_bcsel(b, take, cid, nir_load_var(b, best_child)), 0x1);
+      nir_store_var(b, best_t, nir_bcsel(b, take, tmin, cur_bt), 0x1);
+      nir_store_var(b, best_idx, nir_bcsel(b, take, i, cur_bi), 0x1);
+
+      nir_store_var(b, iter_var, nir_iadd_imm(b, i, 1), 0x1);
+   }
+   nir_pop_loop(b, sib_loop);
+
+   return nir_load_var(b, best_child);
 }
 
 static nir_def *
@@ -201,7 +467,8 @@ panvk_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x,
 
 static nir_def *
 panvk_build_intersect_ray_tri(nir_builder *b, nir_def *tri_vecs[3],
-                              nir_def *origin, nir_def *dir)
+                              nir_def *origin, nir_def *dir,
+                              nir_def *ray_tmin, nir_def *ray_tmax)
 {
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
@@ -329,15 +596,26 @@ panvk_build_intersect_ray_tri(nir_builder *b, nir_def *tri_vecs[3],
          nir_fmul(b, w, cz));
 
       nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
-      nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
+      nir_def *det_cond_front =
+         nir_iand(b, nir_fneu_imm(b, det, 0.0f),
+                  nir_inot(b, nir_flt_imm(b, t_signed, 0.0f)));
 
       nir_push_if(b, det_cond_front);
       {
-         t = nir_fdiv(b, t, det);
-         v = nir_fdiv(b, v, det);
-         w = nir_fdiv(b, w, det);
+         /* Single reciprocal + early t-range check avoids computing v/w for
+          * out-of-range hits and replaces 3x FP32 fdiv with 1x rcp + muls.
+          */
+         nir_def *rcp_det = nir_fdiv(b, nir_imm_float(b, 1.0f), det);
+         t = nir_fmul(b, t, rcp_det);
 
-         nir_store_var(b, result, nir_vec4(b, t, det, v, w), 0xf);
+         nir_push_if(b, nir_iand(b, nir_flt(b, t, ray_tmax),
+                                 nir_flt(b, ray_tmin, t)));
+         {
+            v = nir_fmul(b, v, rcp_det);
+            w = nir_fmul(b, w, rcp_det);
+            nir_store_var(b, result, nir_vec4(b, t, det, v, w), 0xf);
+         }
+         nir_pop_if(b, NULL);
       }
       nir_pop_if(b, NULL);
    }
@@ -498,7 +776,8 @@ panvk_restore_tlas(nir_builder *b, const struct panvk_ray_traversal_args *args,
    nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 0x1);
    nir_store_deref(b, args->vars.origin, args->origin, 0x7);
    nir_store_deref(b, args->vars.dir, args->dir, 0x7);
-   nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 0x7);
+   nir_store_deref(b, args->vars.inv_dir,
+                   panvk_rt_compute_safe_inv_dir(b, vec3ones, args->dir), 0x7);
 }
 
 nir_def *
@@ -510,6 +789,7 @@ panvk_rt_build_ray_traversal(nir_builder *b,
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
 
    nir_def *vec3ones = nir_imm_vec3(b, 1.0f, 1.0f, 1.0f);
+   nir_def *ray_cull_mask_8bit = nir_ushr_imm(b, args->cull_mask, 24);
 
    struct panvk_ray_flags ray_flags = {
       .force_opaque = nir_test_mask(b, args->flags, SpvRayFlagsOpaqueKHRMask),
@@ -575,12 +855,15 @@ panvk_rt_build_ray_traversal(nir_builder *b,
          nir_push_else(b, NULL);
          {
             /* Case C: short-stack underflow -> walk up parent pointers to find
-             * the next unvisited sibling in the current BVH.
+             * the next unvisited sibling in the current BVH4.
              */
             nir_variable *child_var =
                nir_local_variable_create(b->impl, glsl_uint_type(), "rt_child");
             nir_store_var(b, child_var,
                           nir_load_deref(b, args->vars.prev_node), 0x1);
+
+            nir_def *up_cull_mask =
+               panvk_rt_compute_box_cull_mask(b, args, &ray_flags);
 
             nir_loop *up_loop = nir_push_loop(b);
             {
@@ -613,22 +896,14 @@ panvk_rt_build_ray_traversal(nir_builder *b,
 
                nir_def *parent_addr = nir_iadd(
                   b, cur_bvh, nir_u2u64(b, nir_iand_imm(b, parent, ~3u)));
-               nir_def *pvecs[4];
-               load_box_node_vecs(b, parent_addr, pvecs);
+               nir_def *next_sib = panvk_rt_find_next_sibling(
+                  b, parent_addr, child, args->tmin,
+                  nir_load_deref(b, args->vars.tmax),
+                  nir_load_deref(b, args->vars.origin),
+                  nir_load_deref(b, args->vars.inv_dir), up_cull_mask,
+                  ray_cull_mask_8bit);
 
-               struct panvk_box_hit_result pres =
-                  panvk_rt_intersect_ray_box_ordered(
-                     b, pvecs, args->tmin, nir_load_deref(b, args->vars.tmax),
-                     nir_load_deref(b, args->vars.origin),
-                     nir_load_deref(b, args->vars.dir),
-                     nir_load_deref(b, args->vars.inv_dir));
-
-               nir_def *take_far = nir_iand(
-                  b, nir_ieq(b, child, pres.near_child),
-                  nir_iand(b, pres.far_hit,
-                           nir_ine_imm(b, pres.far_child,
-                                       PANVK_BVH_INVALID_NODE)));
-               nir_push_if(b, take_far);
+               nir_push_if(b, nir_ine_imm(b, next_sib, PANVK_BVH_INVALID_NODE));
                {
                   nir_def *new_sp = nir_bcsel(
                      b, in_blas, nir_iadd_imm(b, sbase, 1), nir_imm_int(b, 1));
@@ -639,8 +914,7 @@ panvk_rt_build_ray_traversal(nir_builder *b,
                      nir_store_deref(b, args->vars.tlas_lwm, new_sp, 0x1);
                   }
                   nir_pop_if(b, NULL);
-                  nir_store_deref(b, args->vars.current_node, pres.far_child,
-                                  0x1);
+                  nir_store_deref(b, args->vars.current_node, next_sib, 0x1);
                   nir_jump(b, nir_jump_break);
                }
                nir_pop_if(b, NULL);
@@ -740,41 +1014,47 @@ panvk_rt_build_ray_traversal(nir_builder *b,
                   panvk_rt_mul_vec3_mat(b, args->dir, wto_matrix, false);
                nir_store_deref(b, args->vars.origin, obj_origin, 0x7);
                nir_store_deref(b, args->vars.dir, obj_dir, 0x7);
-               nir_store_deref(b, args->vars.inv_dir,
-                               nir_fdiv(b, vec3ones, obj_dir), 0x7);
+               nir_store_deref(
+                  b, args->vars.inv_dir,
+                  panvk_rt_compute_safe_inv_dir(b, vec3ones, obj_dir), 0x7);
             }
             nir_pop_if(b, NULL);
          }
          nir_push_else(b, NULL);
          {
-            /* Internal box node */
-            nir_def *bvecs[4];
-            load_box_node_vecs(b, node_addr, bvecs);
+            /* Internal BVH4 AoS box node (128 bytes) */
+            nir_def *box_cull_mask =
+               panvk_rt_compute_box_cull_mask(b, args, &ray_flags);
 
             struct panvk_box_hit_result bres =
                panvk_rt_intersect_ray_box_ordered(
-                  b, bvecs, args->tmin, tmax,
+                  b, node_addr, args->tmin, tmax,
                   nir_load_deref(b, args->vars.origin),
-                  nir_load_deref(b, args->vars.dir),
-                  nir_load_deref(b, args->vars.inv_dir));
+                  nir_load_deref(b, args->vars.inv_dir), box_cull_mask,
+                  ray_cull_mask_8bit);
 
-            nir_def *first = nir_bcsel(b, bres.near_hit, bres.near_child,
-                                       nir_imm_int(b, PANVK_BVH_INVALID_NODE));
-            nir_def *second = nir_bcsel(b, bres.far_hit, bres.far_child,
-                                        nir_imm_int(b, PANVK_BVH_INVALID_NODE));
+            /* Sorted hits pack tightly at [0..k-1]; missed slots are INVALID.
+             * Visit [0] directly; nested checks let 0/1-hit boxes skip all
+             * stack pushes in a single branch while preserving [3],[2],[1] order.
+             */
+            nir_store_deref(b, args->vars.current_node, bres.children[0], 0x1);
 
-            /* If only the far child hit, visit it directly without pushing. */
-            nir_def *only_far =
-               nir_iand(b, nir_inot(b, bres.near_hit), bres.far_hit);
-            nir_def *next = nir_bcsel(b, only_far, second, first);
-            nir_def *push = nir_bcsel(
-               b, only_far, nir_imm_int(b, PANVK_BVH_INVALID_NODE), second);
-
-            nir_store_deref(b, args->vars.current_node, next, 0x1);
-
-            nir_push_if(b, nir_ine_imm(b, push, PANVK_BVH_INVALID_NODE));
+            nir_push_if(
+               b, nir_ine_imm(b, bres.children[1], PANVK_BVH_INVALID_NODE));
             {
-               panvk_build_push_stack(b, args, push);
+               nir_push_if(
+                  b, nir_ine_imm(b, bres.children[2], PANVK_BVH_INVALID_NODE));
+               {
+                  nir_push_if(
+                     b, nir_ine_imm(b, bres.children[3], PANVK_BVH_INVALID_NODE));
+                  {
+                     panvk_build_push_stack(b, args, bres.children[3]);
+                  }
+                  nir_pop_if(b, NULL);
+                  panvk_build_push_stack(b, args, bres.children[2]);
+               }
+               nir_pop_if(b, NULL);
+               panvk_build_push_stack(b, args, bres.children[1]);
             }
             nir_pop_if(b, NULL);
          }
@@ -791,7 +1071,7 @@ panvk_rt_build_ray_traversal(nir_builder *b,
 
          nir_def *result = panvk_build_intersect_ray_tri(
             b, tri_vecs, nir_load_deref(b, args->vars.origin),
-            nir_load_deref(b, args->vars.dir));
+            nir_load_deref(b, args->vars.dir), args->tmin, tmax);
 
          panvk_build_triangle_case(b, args, &ray_flags, result, node_addr,
                                    tri_vecs);

@@ -1,0 +1,40 @@
+/*
+ * Copyright © 2026 Alhkxsj / PanVK contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Final pass of lock-free CSF-driven BVH4 encoder:
+ * records exact box_node_count, compacted_size, and serialization_size.
+ */
+
+#version 460
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+#include "panvk_bvh_defines.h"
+
+layout(push_constant) uniform CONSTS {
+   panvk_bvh_encode_args args;
+};
+
+void
+main(void)
+{
+   REF(panvk_bvh_header) out_hdr = REF(panvk_bvh_header)(args.output_bvh);
+   if (DEREF(out_hdr).root_node == PANVK_BVH_INVALID_NODE)
+      return;
+
+   REF(panvk_bvh4_encode_ctrl) ctrl = REF(panvk_bvh4_encode_ctrl)(args.encode_scratch);
+   uint32_t box_cnt = max(DEREF(ctrl).alloc_box_count, 1u);
+   uint32_t non_root_off = DEREF(out_hdr).non_root_boxes_offset;
+   uint32_t inst_cnt = DEREF(out_hdr).instance_count;
+
+   uint64_t comp_size =
+      uint64_t(non_root_off) +
+      uint64_t(box_cnt - 1u) * uint64_t(SIZEOF(panvk_bvh_box_node));
+
+   DEREF(out_hdr).box_node_count = box_cnt;
+   DEREF(out_hdr).compacted_size = comp_size;
+   DEREF(out_hdr).serialization_size =
+      uint64_t(SIZEOF(vk_accel_struct_serialization_header)) +
+      uint64_t(inst_cnt) * uint64_t(SIZEOF(uint64_t)) + comp_size;
+}
