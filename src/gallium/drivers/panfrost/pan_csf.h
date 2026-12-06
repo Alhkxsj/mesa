@@ -97,6 +97,7 @@ struct panfrost_csf_batch {
    uint32_t vertex_count;
    bool has_indirect;
    bool ir_fbds_emitted;
+   bool has_lsc_writes;
 };
 
 struct panfrost_csf_context {

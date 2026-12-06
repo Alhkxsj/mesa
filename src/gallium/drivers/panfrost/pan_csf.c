@@ -620,45 +620,71 @@ csf_emit_batch_end(struct panfrost_batch *batch)
 #if PAN_ARCH >= 10
    trace_panfrost_start_cache_flush(&batch->trace, &_tcs);
 #endif
+   enum mali_cs_flush_mode lsc_flush = MALI_CS_FLUSH_MODE_CLEAN;
    enum mali_cs_other_flush_mode other_flush =
       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
 #ifdef HAVE_PAN_KMOD_KBASE
-   /* Pure display-target/scanout render batches with no auxiliary GPU writes
-    * (no SSBO/image/XFB/RTT writes) cannot alias Texture L1 or shader caches
-    * read by subsequent frames; keep L2/LSC clean for WSI/CPU visibility while
-    * preserving read-only Texture L1 / shader caches across frames. */
+   /* Refine end-of-batch cache flushes for pure fragment/tile-writeback
+    * render batches:
+    * - On CSF (arch >= 10), IDVS position/varying writes target only the
+    *   persistent PAN_BO_INVISIBLE ctx->csf.tmp_geom_bo (never CPU-mapped,
+    *   never recycled into CPU-visible BO cache buckets; invisible_pool is
+    *   asserted empty). When !has_lsc_writes (no shader writes_global /
+    *   imageStore / SSBO / XFB / compute, even aliasing an FBO BO),
+    *   !batch->scratchpad (no TLS spills), and !extra_write (no query/aux
+    *   writes), only TIB->L2 writebacks occur, so LSC=NONE is safe while
+    *   keeping L2=CLEAN for full CPU/WSI/cross-context coherency.
+    * - Pure display-target/scanout batches (PAN_BO_SHAREABLE) with
+    *   non-sampled ZS use OTHER=NONE to keep RO Texture L1 hot; if any
+    *   later batch ever samples/blits from cb0 (PAN_BO_ACCESS_READ on a
+    *   SHAREABLE/SHARED BO), csf_submit_batch() triggers needs_pre_flush
+    *   (CLEAN_AND_INVALIDATE + OTHER=INVALIDATE) before the read. */
    if (panfrost_is_kbase(dev) && batch->type == PANFROST_BATCH_RENDER &&
-       batch->draws != 0 && batch->key.nr_cbufs == 1 &&
-       batch->key.cbufs[0].texture) {
-      struct panfrost_resource *cb0 =
-         pan_resource(batch->key.cbufs[0].texture);
+       (batch->draws != 0 || batch->clear != 0)) {
+      bool extra_write = false;
       struct panfrost_resource *zs =
          batch->key.zsbuf.texture ? pan_resource(batch->key.zsbuf.texture) : NULL;
-      if ((cb0->base.bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
-          (!zs || !(zs->base.bind & PIPE_BIND_SAMPLER_VIEW))) {
-         bool extra_write = false;
-         util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
-            unsigned i =
-               ptr - util_dynarray_element(&batch->bos, pan_bo_access, 0);
-            if (!(*ptr & PAN_BO_ACCESS_WRITE))
-               continue;
-            struct panfrost_bo *bo = pan_lookup_bo(dev, i);
-            if (bo != cb0->bo &&
-                (!zs || (bo != zs->bo &&
-                         (!zs->separate_stencil ||
-                          bo != zs->separate_stencil->bo)))) {
-               extra_write = true;
+
+      util_dynarray_foreach(&batch->bos, pan_bo_access, ptr) {
+         if (!(*ptr & PAN_BO_ACCESS_WRITE))
+            continue;
+         unsigned i =
+            ptr - util_dynarray_element(&batch->bos, pan_bo_access, 0);
+         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+         bool is_fb_att = false;
+         for (unsigned c = 0; c < batch->key.nr_cbufs; c++) {
+            if (batch->key.cbufs[c].texture &&
+                pan_resource(batch->key.cbufs[c].texture)->bo == bo) {
+               is_fb_att = true;
                break;
             }
          }
-         if (!extra_write)
-            other_flush = MALI_CS_OTHER_FLUSH_MODE_NONE;
+         if (!is_fb_att && zs &&
+             (bo == zs->bo ||
+              (zs->separate_stencil && bo == zs->separate_stencil->bo)))
+            is_fb_att = true;
+         if (!is_fb_att) {
+            extra_write = true;
+            break;
+         }
+      }
+
+      if (!extra_write && !batch->csf.has_lsc_writes && !batch->scratchpad) {
+         lsc_flush = MALI_CS_FLUSH_MODE_NONE;
+         if (batch->key.nr_cbufs == 1 && batch->key.cbufs[0].texture) {
+            struct panfrost_resource *cb0 =
+               pan_resource(batch->key.cbufs[0].texture);
+            if ((cb0->base.bind &
+                 (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+                (!zs || !(zs->base.bind & PIPE_BIND_SAMPLER_VIEW)))
+               other_flush = MALI_CS_OTHER_FLUSH_MODE_NONE;
+         }
       }
    }
 #endif
    struct cs_index flush_id = cs_reg32(b, 74);
    cs_move32_to(b, flush_id, 0);
-   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, lsc_flush,
                    other_flush, flush_id, cs_defer(0, 0));
    cs_wait_slot(b, PANFROST_SB_LS);
 
@@ -1535,6 +1561,7 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
                       const struct pipe_grid_info *info)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+   batch->csf.has_lsc_writes = true;
 
    /* Empty compute programs are invalid and don't make sense */
    if (batch->rsd[MESA_SHADER_COMPUTE] == 0)
@@ -1661,6 +1688,7 @@ GENX(csf_launch_xfb)(struct panfrost_batch *batch,
                      const struct pipe_draw_info *info, unsigned count)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+   batch->csf.has_lsc_writes = true;
 
    csf_select_endpoint_sb(batch, PANFROST_SB_RENDER);
    struct cs_builder *b = batch->csf.cs.builder;
@@ -1858,6 +1886,8 @@ csf_emit_draw_state(struct panfrost_batch *batch,
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
    struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
+   if ((vs && vs->info.writes_global) || (fs && fs->info.writes_global))
+      batch->csf.has_lsc_writes = true;
 
    ASSERTED bool idvs = vs->info.vs.idvs;
    bool fs_required = panfrost_fs_required(
