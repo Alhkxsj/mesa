@@ -3647,16 +3647,94 @@ emit_block(bi_context *ctx, nir_block *block)
    return ctx->current_block;
 }
 
+static bool
+bi_is_canonical_bool(nir_def *def, unsigned depth)
+{
+   if (depth > 8 || def->num_components != 1 ||
+       (def->bit_size != 16 && def->bit_size != 32))
+      return false;
+
+   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
+      uint64_t val = nir_src_as_uint(nir_src_for_ssa(def));
+      return val == 0 || val == BITFIELD64_MASK(def->bit_size);
+   }
+
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   switch (alu->op) {
+   case nir_op_flt_pan:
+   case nir_op_fge_pan:
+   case nir_op_feq_pan:
+   case nir_op_fneu_pan:
+   case nir_op_ilt_pan:
+   case nir_op_ige_pan:
+   case nir_op_ieq_pan:
+   case nir_op_ine_pan:
+   case nir_op_ult_pan:
+   case nir_op_uge_pan:
+      return true;
+
+   case nir_op_inot:
+   case nir_op_mov:
+      return nir_src_num_components(alu->src[0].src) == 1 &&
+             nir_src_bit_size(alu->src[0].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[0].src.ssa, depth + 1);
+
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+      return nir_src_num_components(alu->src[0].src) == 1 &&
+             nir_src_num_components(alu->src[1].src) == 1 &&
+             nir_src_bit_size(alu->src[0].src) == def->bit_size &&
+             nir_src_bit_size(alu->src[1].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[0].src.ssa, depth + 1) &&
+             bi_is_canonical_bool(alu->src[1].src.ssa, depth + 1);
+
+   case nir_op_bcsel_pan:
+      return nir_src_num_components(alu->src[1].src) == 1 &&
+             nir_src_num_components(alu->src[2].src) == 1 &&
+             nir_src_bit_size(alu->src[1].src) == def->bit_size &&
+             nir_src_bit_size(alu->src[2].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[1].src.ssa, depth + 1) &&
+             bi_is_canonical_bool(alu->src[2].src.ssa, depth + 1);
+
+   default:
+      return false;
+   }
+}
+
 static void
 emit_if(bi_context *ctx, nir_if *nif)
 {
    bi_block *before_block = ctx->current_block;
 
+   /* If the branch condition is a bitwise NOT of a canonical all-0 / all-1
+    * boolean, invert the BRANCHZ polarity instead of emitting LSHIFT_OR .not.
+    */
+   nir_src *cond_src = &nif->condition;
+   enum bi_cmpf cmpf = BI_CMPF_EQ;
+   while (nir_src_num_components(*cond_src) == 1 &&
+          (nir_src_bit_size(*cond_src) == 16 ||
+           nir_src_bit_size(*cond_src) == 32)) {
+      nir_alu_instr *alu = nir_src_as_alu(*cond_src);
+      if (!alu || alu->op != nir_op_inot ||
+          nir_src_is_const(alu->src[0].src) ||
+          nir_src_num_components(alu->src[0].src) != 1 ||
+          nir_src_bit_size(alu->src[0].src) != alu->def.bit_size ||
+          !bi_is_canonical_bool(alu->src[0].src.ssa, 0))
+         break;
+
+      cond_src = &alu->src[0].src;
+      cmpf = (cmpf == BI_CMPF_EQ) ? BI_CMPF_NE : BI_CMPF_EQ;
+   }
+
    /* Speculatively emit the branch, but we can't fill it in until later */
    bi_builder _b = bi_init_builder(ctx, bi_after_block(ctx->current_block));
    bi_instr *then_branch =
-      bi_branchz_i16(&_b, bi_half(bi_src_index(&nif->condition), false),
-                     bi_zero(), BI_CMPF_EQ);
+      bi_branchz_i16(&_b, bi_half(bi_src_index(cond_src), false),
+                     bi_zero(), cmpf);
 
    /* Emit the two subblocks. */
    bi_block *then_block = emit_cf_list(ctx, &nif->then_list);
