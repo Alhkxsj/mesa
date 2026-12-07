@@ -152,7 +152,10 @@ impl DepTracker {
                 var_ip = ip;
             }
 
-            if discard_ip != usize::MAX && instr.reads_discard() {
+            // Capture WaW and RaW hazards for discard state
+            if discard_ip != usize::MAX
+                && (instr.reads_discard() || instr.writes_discard())
+            {
                 deps.add_dep(ip, discard_ip);
             }
             if instr.writes_discard() {

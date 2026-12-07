@@ -12,6 +12,7 @@
 #include "util/u_memory.h"
 #include "util/u_prim.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "nir_serialize.h"
 #include "pan_bo.h"
 #include "pan_context.h"
@@ -92,6 +93,178 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
    return true;
 }
 
+/*
+ * Lower ARB_cull_distance without requiring a compute geometry pre-pass.
+ *
+ * Adapted from Asahi's zero-plane cull lowering for Valhall/Bifrost:
+ *   VS emits v_i = (gl_CullDistance[i] < 0.0 ? 0.0 : 1.0) into generic slots
+ *   VARYING_SLOT_CULL_DIST0/1 (leaving VARYING_SLOT_CLIP_DIST0/1 intact for
+ *   any FS reads or transform feedback).
+ *   Under perspective-correct smooth interpolation with w > 0, v_i is
+ *   identically 0 across a primitive iff gl_CullDistance[i] < 0 at every
+ *   vertex, which holds iff val == 0 && dFdx(val) == 0 && dFdy(val) == 0.
+ */
+struct cull_dist_vs_ctx {
+   unsigned clip_size;
+   unsigned cull_size;
+   unsigned base0;
+};
+
+static bool
+lower_cull_distance_vs_store(nir_builder *b, nir_intrinsic_instr *intr,
+                             void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+       sem.location != VARYING_SLOT_CLIP_DIST1)
+      return false;
+
+   if (!nir_src_is_const(intr->src[1]))
+      return false;
+
+   const struct cull_dist_vs_ctx *ctx = data;
+   unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
+   unsigned base_comp =
+      (loc - VARYING_SLOT_CLIP_DIST0) * 4 + nir_intrinsic_component(intr);
+   unsigned ncomps = nir_src_num_components(intr->src[0]);
+   unsigned wmask = nir_intrinsic_write_mask(intr);
+   bool progress = false;
+
+   for (unsigned c = 0; c < ncomps; c++) {
+      if (!(wmask & BITFIELD_BIT(c)))
+         continue;
+
+      unsigned total_comp = base_comp + c;
+      if (total_comp < ctx->clip_size ||
+          total_comp >= ctx->clip_size + ctx->cull_size)
+         continue;
+
+      unsigned cull_idx = total_comp - ctx->clip_size;
+      unsigned slot = cull_idx / 4;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *elem = nir_channel(b, intr->src[0].ssa, c);
+      nir_def *keep = nir_b2f32(b, nir_inot(b, nir_flt_imm(b, elem, 0.0f)));
+
+      nir_store_output(b, keep, nir_imm_int(b, 0),
+                       .base = ctx->base0 + slot,
+                       .component = cull_idx & 3,
+                       .write_mask = 1,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = VARYING_SLOT_CULL_DIST0 + slot,
+                       .io_semantics.num_slots = 1);
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool
+panfrost_nir_lower_cull_distance_vs(nir_shader *s)
+{
+   unsigned cull_size = MIN2(s->info.cull_distance_array_size, 8);
+   if (!cull_size)
+      return false;
+
+   unsigned num_slots = DIV_ROUND_UP(cull_size, 4);
+   struct cull_dist_vs_ctx ctx = {
+      .clip_size = s->info.clip_distance_array_size,
+      .cull_size = cull_size,
+      .base0 = s->num_outputs,
+   };
+   s->num_outputs += num_slots;
+
+   bool progress = nir_shader_intrinsics_pass(
+      s, lower_cull_distance_vs_store, nir_metadata_control_flow, &ctx);
+   if (progress) {
+      s->info.outputs_written |=
+         BITFIELD64_RANGE(VARYING_SLOT_CULL_DIST0, num_slots);
+   }
+   return progress;
+}
+
+static bool
+panfrost_nir_lower_cull_distance_fs(nir_shader *s, uint8_t nr_distances)
+{
+   if (!nr_distances)
+      return false;
+
+   unsigned num_slots = DIV_ROUND_UP(nr_distances, 4);
+   unsigned base0 = s->num_inputs;
+   s->num_inputs += num_slots;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *bary =
+      nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *culled = nir_imm_false(&b);
+
+   for (unsigned i = 0; i < nr_distances; ++i) {
+      unsigned slot = i / 4;
+      nir_def *val = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = base0 + slot,
+         .component = i & 3,
+         .dest_type = nir_type_float32,
+         .io_semantics.location = VARYING_SLOT_CULL_DIST0 + slot,
+         .io_semantics.num_slots = 1);
+      nir_def *dx = nir_ddx(&b, val);
+      nir_def *dy = nir_ddy(&b, val);
+      nir_def *zero_plane = nir_iand(
+         &b, nir_feq_imm(&b, val, 0.0f),
+         nir_iand(&b, nir_feq_imm(&b, dx, 0.0f), nir_feq_imm(&b, dy, 0.0f)));
+      culled = nir_ior(&b, culled, zero_plane);
+   }
+
+   nir_demote_if(&b, culled);
+
+   s->info.inputs_read |= BITFIELD64_RANGE(VARYING_SLOT_CULL_DIST0, num_slots);
+   s->info.fs.uses_discard = true;
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+static bool
+panfrost_nir_guard_xfb_bounds(nir_shader *s, const struct panfrost_sysvals *sv)
+{
+   int num_verts_id = -1;
+   for (unsigned i = 0; i < sv->sysval_count; i++) {
+      if (sv->sysvals[i] == PAN_SYSVAL_NUM_VERTICES) {
+         num_verts_id = (int)i;
+         break;
+      }
+   }
+   if (num_verts_id < 0)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   unsigned ubo_off = (unsigned)num_verts_id * 16u;
+   nir_def *num_verts = nir_load_ubo(
+      &b, 1, 32, nir_imm_int(&b, PAN_UBO_SYSVALS), nir_imm_int(&b, ubo_off),
+      .align_mul = 16, .align_offset = 0, .range_base = ubo_off, .range = 4);
+   nir_def *max_verts = nir_load_ubo(
+      &b, 1, 32, nir_imm_int(&b, PAN_UBO_SYSVALS), nir_imm_int(&b, ubo_off + 4),
+      .align_mul = 16, .align_offset = 4, .range_base = ubo_off + 4, .range = 4);
+   nir_def *vtx_idx = nir_iadd(
+      &b, nir_imul(&b, nir_load_instance_id(&b), num_verts),
+      nir_load_raw_vertex_id(&b));
+   nir_def *in_bounds = nir_ult(&b, vtx_idx, max_verts);
+
+   nir_push_if(&b, in_bounds);
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, NULL);
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 static void
 panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
                         struct util_debug_callback *dbg,
@@ -149,6 +322,11 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
          NIR_PASS(_, s, pan_nir_lower_var_special_pan);
       }
 
+      if (key->fs.cull_distance_size) {
+         NIR_PASS(_, s, panfrost_nir_lower_cull_distance_fs,
+                  key->fs.cull_distance_size);
+      }
+
       if (key->fs.clip_plane_enable) {
          NIR_PASS(_, s, nir_lower_clip_fs, key->fs.clip_plane_enable,
                   false, true);
@@ -199,6 +377,11 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
    }
 
    NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);
+
+   if (s->info.stage == MESA_SHADER_VERTEX &&
+       s->info.has_transform_feedback_varyings) {
+      NIR_PASS(_, s, panfrost_nir_guard_xfb_bounds, &out->sysvals);
+   }
 
    /* For now, we only allow pushing the default UBO 0, and the sysval UBO (if
     * present). Both of these are mapped on the CPU, but other UBOs are not.
@@ -332,7 +515,7 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
       key->sprite_coord_enable = rast->sprite_coord_enable;
    }
 
-   /* User clip plane lowering needed everywhere */
+   /* User clip plane & cull distance lowering */
    if (rast) {
       key->clip_plane_enable = rast->clip_plane_enable;
 
@@ -340,7 +523,12 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
          key->line_smooth = rast->line_smooth;
    }
 
-   if (!key->clip_plane_enable)
+   if (dev->arch >= 6 && ctx->uncompiled[MESA_SHADER_VERTEX]) {
+      key->cull_distance_size =
+         ctx->uncompiled[MESA_SHADER_VERTEX]->cull_distance_size;
+   }
+
+   if (!key->clip_plane_enable && !key->cull_distance_size)
       key->vs_varying_layout = uncompiled->vs_varying_layout;
 
    if (dev->arch <= 5) {
@@ -450,7 +638,11 @@ panfrost_update_shader_variant(struct panfrost_context *ctx,
    if (compiled == NULL)
       compiled = panfrost_new_variant_locked(ctx, uncompiled, &key);
 
-   ctx->prog[type] = compiled;
+   if (ctx->prog[type] != compiled) {
+      ctx->prog[type] = compiled;
+      ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;
+      ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+   }
 
    simple_mtx_unlock(&uncompiled->lock);
 }
@@ -605,6 +797,11 @@ panfrost_create_shader_state(struct pipe_context *pctx,
    }
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
+      if (dev->arch >= 6 && nir->info.cull_distance_array_size > 0) {
+         so->cull_distance_size = MIN2(nir->info.cull_distance_array_size, 8);
+         NIR_PASS(_, nir, panfrost_nir_lower_cull_distance_vs);
+      }
+
       struct pan_varying_layout *varying_layout = &so->vs_varying_layout;
       pan_varying_collect_formats(varying_layout, nir, dev->arch);
       pan_build_varying_layout_compact(varying_layout, nir, dev->arch);

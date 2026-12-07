@@ -1383,9 +1383,10 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
 
          struct panfrost_resource *rsrc = pan_resource(target->buffer);
          unsigned offset = panfrost_xfb_offset(stride, target);
+         unsigned end = target->buffer_offset + target->buffer_size;
 
-         util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset,
-                        target->buffer_size - offset);
+         if (offset < end)
+            util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset, end);
 
          panfrost_batch_write_rsrc(batch, rsrc);
 
@@ -1395,6 +1396,7 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
 
       case PAN_SYSVAL_NUM_VERTICES:
          uniforms[i].u[0] = batch->ctx->vertex_count;
+         uniforms[i].u[1] = batch->ctx->xfb_max_verts;
          break;
 
       case PAN_SYSVAL_NUM_WORK_GROUPS:
@@ -3069,38 +3071,91 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
    JOBX(emit_fragment_job)(batch, pfb);
 }
 
+struct panfrost_xfb_bounds {
+   uint64_t prims_needed;
+   uint64_t prims_written;
+   uint32_t prims_per_inst;
+   uint32_t verts_per_prim;
+   bool overflow;
+};
+
+static struct panfrost_xfb_bounds
+panfrost_compute_xfb_bounds(struct panfrost_context *ctx,
+                            const struct panfrost_compiled_shader *vs,
+                            const struct pipe_draw_info *info,
+                            unsigned draw_count)
+{
+   struct panfrost_xfb_bounds b = {0};
+   b.prims_per_inst = u_prims_for_vertices(info->mode, draw_count);
+   b.prims_needed = (uint64_t)b.prims_per_inst * info->instance_count;
+   b.verts_per_prim = u_vertices_for_prims(info->mode, 1);
+
+   if (!ctx->streamout.num_targets || !b.prims_needed)
+      return b;
+
+   const struct pipe_stream_output_info *so = &vs->stream_output;
+   uint64_t max_prims = b.prims_needed;
+
+   for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
+      struct pipe_stream_output_target *target = ctx->streamout.targets[i];
+      if (!target)
+         continue;
+      unsigned stride = so->stride[i] * 4;
+      if (!stride)
+         continue;
+
+      uint64_t used_bytes = (uint64_t)pan_so_target(target)->offset * stride;
+      uint64_t avail_bytes =
+         (used_bytes < target->buffer_size)
+            ? (target->buffer_size - used_bytes)
+            : 0;
+      uint64_t max_verts = avail_bytes / stride;
+      uint64_t target_max_prims =
+         b.verts_per_prim ? (max_verts / b.verts_per_prim) : 0;
+      if (target_max_prims < max_prims)
+         max_prims = target_max_prims;
+   }
+
+   b.prims_written = max_prims;
+   b.overflow = (b.prims_written < b.prims_needed);
+   return b;
+}
+
 /* Count generated primitives (when there is no geom/tess shaders) for
  * transform feedback */
 
 static void
 panfrost_statistics_record(struct panfrost_context *ctx,
-                           const struct pipe_draw_info *info,
-                           const struct pipe_draw_start_count_bias *draw)
+                           const struct panfrost_xfb_bounds *xfb)
 {
    if (!ctx->active_queries)
       return;
 
-   uint32_t prims = u_prims_for_vertices(info->mode, draw->count);
-   ctx->prims_generated += prims;
+   ctx->prims_generated += xfb->prims_needed;
 
    if (!ctx->streamout.num_targets)
       return;
 
-   ctx->tf_prims_generated += prims;
+   ctx->tf_prims_generated += xfb->prims_written;
+   if (xfb->overflow)
+      ctx->tf_overflow_count++;
    ctx->dirty |= PAN_DIRTY_SO;
 }
 
 static void
-panfrost_update_streamout_offsets(struct panfrost_context *ctx)
+panfrost_update_streamout_offsets(struct panfrost_context *ctx,
+                                  const struct panfrost_xfb_bounds *xfb)
 {
-   unsigned count =
-      u_stream_outputs_for_vertices(ctx->active_prim, ctx->vertex_count);
+   if (!ctx->streamout.num_targets || !xfb->prims_written)
+      return;
+
+   uint64_t count = xfb->prims_written * xfb->verts_per_prim;
 
    for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
       if (!ctx->streamout.targets[i])
          continue;
 
-      pan_so_target(ctx->streamout.targets[i])->offset += count;
+      pan_so_target(ctx->streamout.targets[i])->offset += (uint32_t)count;
    }
 }
 
@@ -3309,7 +3364,7 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
    struct panfrost_context *ctx = batch->ctx;
 
    /* Nothing to do */
-   if (batch->ctx->streamout.num_targets == 0)
+   if (batch->ctx->streamout.num_targets == 0 || info->instance_count == 0)
       return;
 
    /* TODO: XFB with index buffers */
@@ -3484,19 +3539,38 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    unsigned vertex_count =
       panfrost_draw_get_vertex_count(batch, info, draw, idvs);
 
-   panfrost_statistics_record(ctx, info, draw);
+   struct panfrost_xfb_bounds xfb =
+      panfrost_compute_xfb_bounds(ctx, vs, info, draw->count);
+
+   panfrost_statistics_record(ctx, &xfb);
 
    panfrost_update_state_3d(batch);
    panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
    panfrost_clean_state_3d(ctx);
 
-   if (ctx->uncompiled[MESA_SHADER_VERTEX]->xfb) {
-      panfrost_launch_xfb(batch, info, draw->count);
+   if (ctx->uncompiled[MESA_SHADER_VERTEX]->xfb && xfb.prims_written > 0) {
+      uint64_t max_verts = xfb.prims_written * xfb.verts_per_prim;
+      ctx->xfb_max_verts = (uint32_t)MIN2(max_verts, (uint64_t)UINT32_MAX);
+      if (!xfb.overflow) {
+         panfrost_launch_xfb(batch, info, draw->count);
+      } else if (info->instance_count == 1) {
+         unsigned clamped = MIN2(draw->count, ctx->xfb_max_verts);
+         panfrost_launch_xfb(batch, info, clamped);
+      } else {
+         struct pipe_draw_info xfb_info = *info;
+         if (xfb.prims_per_inst > 0) {
+            uint64_t needed_inst =
+               DIV_ROUND_UP(xfb.prims_written, xfb.prims_per_inst);
+            xfb_info.instance_count =
+               (unsigned)MIN2(needed_inst, (uint64_t)info->instance_count);
+         }
+         panfrost_launch_xfb(batch, &xfb_info, draw->count);
+      }
    }
 
    /* Increment transform feedback offsets */
-   panfrost_update_streamout_offsets(ctx);
+   panfrost_update_streamout_offsets(ctx, &xfb);
 
    /* Any side effects must be handled by the XFB shader, so we only need
     * to run vertex shaders if we need rasterization.
@@ -3742,8 +3816,8 @@ panfrost_draw_indirect(struct pipe_context *pipe,
    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
    panfrost_clean_state_3d(ctx);
 
-   /* Increment transform feedback offsets */
-   panfrost_update_streamout_offsets(ctx);
+   /* Indirect draws with active streamout are handled on the CPU path above. */
+   assert(ctx->streamout.num_targets == 0);
 
    /* Any side effects must be handled by the XFB shader, so we only need
     * to run vertex shaders if we need rasterization.

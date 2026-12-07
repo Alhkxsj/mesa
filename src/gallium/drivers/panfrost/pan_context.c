@@ -775,6 +775,12 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       query->start = ctx->tf_prims_generated;
       break;
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      query->start = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      query->start = ctx->tf_overflow_count;
+      break;
 
    case PAN_QUERY_DRAW_CALLS:
       query->start = ctx->draw_calls;
@@ -819,6 +825,12 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       query->end = ctx->tf_prims_generated;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      query->end = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      query->end = ctx->tf_overflow_count;
       break;
    case PAN_QUERY_DRAW_CALLS:
       query->end = ctx->draw_calls;
@@ -925,6 +937,13 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
       vresult->u64 = query->end - query->start;
       break;
 
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      panfrost_flush_all_batches(ctx, "SO overflow query");
+      vresult->u64 = 0;
+      vresult->b = (query->end != query->start);
+      break;
+
    case PAN_QUERY_DRAW_CALLS:
       vresult->u64 = query->end - query->start;
       break;
@@ -965,6 +984,8 @@ panfrost_get_query_result_resource(struct pipe_context *pipe,
          case PIPE_QUERY_TIMESTAMP_DISJOINT:
          case PIPE_QUERY_PRIMITIVES_GENERATED:
          case PIPE_QUERY_PRIMITIVES_EMITTED:
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+         case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
          case PAN_QUERY_DRAW_CALLS:
             val = 1;
             break;
@@ -983,6 +1004,8 @@ panfrost_get_query_result_resource(struct pipe_context *pipe,
       switch (query->type) {
       case PIPE_QUERY_OCCLUSION_PREDICATE:
       case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+      case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
          val = res.b ? 1 : 0;
          break;
       case PIPE_QUERY_TIMESTAMP_DISJOINT:
