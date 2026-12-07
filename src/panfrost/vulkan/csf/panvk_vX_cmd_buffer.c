@@ -115,8 +115,12 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
 
    cs_wait_slots(b, dev->csf.sb.all_mask);
 
-   /* save CS error if non-zero */
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+   /* save CS error if non-zero (Panthor reads subq_ctx->last_error in
+    * gpu_queue_check_status(); kbase checks kbase_csf_context_status_fast()
+    * and ring cs_error_barrier(), never reading last_error, so skip the
+    * blocking pointer-chased cs_flush_loads() stall on kbase). */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !panvk_device_uses_kbase(dev)) {
       struct cs_index sync_addr = cs_scratch_reg64(b, 0);
       struct cs_index error = cs_scratch_reg32(b, 2);
 
@@ -316,7 +320,14 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       (work_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
       !cmdbuf->state.gfx.render.suspended &&
+      !cmdbuf->state.vt_writes_global &&
+      !cmdbuf->state.vt_has_unwaited_writes &&
+      !cmdbuf->state.contains_timestamp_queries &&
+      !cmdbuf->state.uses_poly_heap &&
+      !u_trace_has_points(&cmdbuf->utrace.uts[PANVK_SUBQUEUE_VERTEX_TILER]) &&
+      !PANVK_DEBUG(DUMP) &&
       !dev->vk.enabled_features.vertexPipelineStoresAndAtomics;
+   cmdbuf->state.skip_vt_clean = skip_vt_clean;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
@@ -888,6 +899,10 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
       }
 
       uint32_t other_dst = crc.dst_subqueue_mask & ~BITFIELD_BIT(exec);
+      if (exec == PANVK_SUBQUEUE_VERTEX_TILER &&
+          !(other_dst & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT))) {
+         cmdbuf->state.vt_has_unwaited_writes = true;
+      }
       if (other_dst) {
          struct panvk_cs_deps post = {0};
          post.src[exec].wait_sb_mask = SB_MASK(LS);
@@ -1294,6 +1309,9 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
               secondary->state.tls.info.tls.size);
       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
       primary->state.draw_count += secondary->state.draw_count;
+      primary->state.vt_writes_global |= secondary->state.vt_writes_global;
+      primary->state.vt_has_unwaited_writes |= secondary->state.vt_has_unwaited_writes;
+      primary->state.frag_lsc_dirty |= secondary->state.frag_lsc_dirty;
 
       /* Write the conditional rendering flag into the subqueue context
        * for inherited secondaries. The secondary's draws load from this

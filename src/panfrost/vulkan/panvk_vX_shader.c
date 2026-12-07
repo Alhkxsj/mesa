@@ -78,6 +78,7 @@ struct panvk_fs_lazy_state {
    uint32_t hw_tile_image_color_read;
    bool hw_tile_image_z_read;
    bool hw_tile_image_s_read;
+   uint8_t live_color_outputs;
    uint32_t nir_blob_size;
    void *nir_blob;
 };
@@ -542,6 +543,29 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    pan_preprocess_nir(nir, PAN_ARCH);
 }
 
+static uint8_t
+panvk_fs_live_color_output_mask(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state || !state->rp ||
+       state->rp->attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RP_ATTACHMENTS) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP))
+      return 0xff;
+
+   uint8_t live_mask = 0;
+   const uint32_t count =
+      MIN2(state->rp->color_attachment_count, MESA_VK_MAX_COLOR_ATTACHMENTS);
+   for (uint32_t i = 0; i < count; i++) {
+      if (state->rp->color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+         continue;
+
+      uint8_t loc = state->cal ? state->cal->color_map[i] : (uint8_t)i;
+      if (loc != MESA_VK_ATTACHMENT_UNUSED && loc < 8)
+         live_mask |= BITFIELD_BIT(loc);
+   }
+   return live_mask;
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -566,6 +590,12 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+      if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+         uint8_t live_color_outputs = panvk_fs_live_color_output_mask(state);
+         _mesa_blake3_update(&blake3_ctx, &live_color_outputs,
+                             sizeof(live_color_outputs));
+      }
 
 #if PAN_ARCH >= 10
       bool needs_poly_pos =
@@ -5815,6 +5845,7 @@ panvk_compile_shader(struct panvk_device *dev,
          lazy->hw_tile_image_color_read = variant->fs.tile_image_color_read;
          lazy->hw_tile_image_z_read = variant->fs.tile_image_z_read;
          lazy->hw_tile_image_s_read = variant->fs.tile_image_s_read;
+         lazy->live_color_outputs = panvk_fs_live_color_output_mask(state);
          shader->fs_lazy = lazy;
       }
 #endif
@@ -5823,8 +5854,9 @@ panvk_compile_shader(struct panvk_device *dev,
        * to a driver-provided FAU instead of using the blend descriptors
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
+      const uint8_t live_color_outputs = panvk_fs_live_color_output_mask(state);
       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false,
-               0 /* fragcolor_nr_cbufs */);
+               0 /* fragcolor_nr_cbufs */, live_color_outputs);
 
       variant->own_bin = true;
 
@@ -5896,7 +5928,8 @@ panvk_compile_shader(struct panvk_device *dev,
          nir_assign_io_var_locations(db_nir, nir_var_shader_out);
          panvk_lower_nir_io(db_nir);
          NIR_PASS(_, db_nir, panvk_nir_lower_viewport_index_fs);
-         NIR_PASS(_, db_nir, pan_nir_lower_fs_outputs, false, 0);
+         NIR_PASS(_, db_nir, pan_nir_lower_fs_outputs, false, 0,
+                  live_color_outputs);
 
          db_variant->own_bin = true;
          result = panvk_compile_nir(dev, db_nir, info->flags, &inputs, state,
@@ -5958,7 +5991,8 @@ panvk_compile_shader(struct panvk_device *dev,
          nir_assign_io_var_locations(stats_nir, nir_var_shader_out);
          panvk_lower_nir_io(stats_nir);
          NIR_PASS(_, stats_nir, panvk_nir_lower_viewport_index_fs);
-         NIR_PASS(_, stats_nir, pan_nir_lower_fs_outputs, false, 0);
+         NIR_PASS(_, stats_nir, pan_nir_lower_fs_outputs, false, 0,
+                  live_color_outputs);
 
          stats_variant->own_bin = true;
          result = panvk_compile_nir(dev, stats_nir, info->flags, &inputs, state,
@@ -6128,7 +6162,8 @@ panvk_per_arch(shader_get_fs_variant_lazy)(struct panvk_device *dev,
       var->fs.tile_image_s_read |= db_s_read;
    }
 
-   NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, 0);
+   NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, 0,
+            lazy->live_color_outputs);
 
    struct pan_compile_inputs inputs = lazy->inputs;
    if (lazy->has_varying_layout)
@@ -6629,6 +6664,7 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       lazy->hw_tile_image_color_read = blob_read_uint32(blob);
       lazy->hw_tile_image_z_read = blob_read_uint8(blob) != 0;
       lazy->hw_tile_image_s_read = blob_read_uint8(blob) != 0;
+      lazy->live_color_outputs = blob_read_uint8(blob);
       lazy->nir_blob_size = blob_read_uint32(blob);
       if (blob->overrun || !lazy->nir_blob_size) {
          free(lazy);
@@ -6797,6 +6833,7 @@ panvk_shader_serialize(struct vk_device *vk_dev,
       blob_write_uint32(blob, lazy->hw_tile_image_color_read);
       blob_write_uint8(blob, lazy->hw_tile_image_z_read ? 1 : 0);
       blob_write_uint8(blob, lazy->hw_tile_image_s_read ? 1 : 0);
+      blob_write_uint8(blob, lazy->live_color_outputs);
       blob_write_uint32(blob, lazy->nir_blob_size);
       blob_write_bytes(blob, lazy->nir_blob, lazy->nir_blob_size);
    }

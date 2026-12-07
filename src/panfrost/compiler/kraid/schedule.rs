@@ -242,13 +242,16 @@ fn pressure_schedule_block(
 
     let orig_max_reg = bl.max_live_bytes().reg;
     // Target 32-register (128B) 100% occupancy budget on v9-v14 (including
-    // Mali-G925 v13), leaving 6-register headroom for post-schedule legalize()
-    // so latency-hiding hoisting never pushes a <=32-reg shader over the cliff.
+    // Mali-G925 v13), using a soft hoisting target (22 regs on v9-v14) and a
+    // hard acceptance ceiling (28 regs, leaving 4-register headroom before the
+    // 32-reg occupancy cliff for post-schedule legalize()) so transient 3/4-vec
+    // TEX+ALU live-set peaks do not discard latency-hiding schedules.
     let cliff_budget: u32 = if model.arch() < 15 { 32 * 4 } else { 16 * 4 };
-    let safe_headroom: u32 = if model.arch() < 15 { 26 * 4 } else { 12 * 4 };
+    let safe_headroom: u32 = if model.arch() < 15 { 22 * 4 } else { 10 * 4 };
+    let accept_headroom: u32 = if model.arch() < 15 { 28 * 4 } else { 14 * 4 };
     let pressure_budget = orig_max_reg.max(safe_headroom).min(cliff_budget);
     let max_allowed_reg = if orig_max_reg <= cliff_budget {
-        pressure_budget
+        orig_max_reg.max(accept_headroom).min(cliff_budget)
     } else {
         orig_max_reg
     };
@@ -263,7 +266,7 @@ fn pressure_schedule_block(
 
     loop {
         let mut best_ip = usize::MAX;
-        let mut best_key = (true, true, i32::MAX);
+        let mut best_key = (u8::MAX, true, i32::MAX);
         let cur_reg = live.bytes().reg;
         for ip in deps.ready() {
             let mut rel_pressure = 0_i32;
@@ -281,19 +284,19 @@ fn pressure_schedule_block(
             let is_msg = is_latency_hiding_msg(model, &b.instrs[ip].op);
             let next_reg = (cur_reg as i32 + rel_pressure).max(0) as u32;
             // In bottom-up scheduling, picking non-messages first pushes
-            // latency-hiding read messages earlier in the block. Never let
-            // latency-hiding push live bytes above pressure_budget.
+            // latency-hiding read messages earlier in the block. Three explicit
+            // tiers preserve strict preference for staying <= pressure_budget:
+            //   tier 0: <= pressure_budget (hoist read messages, then min pressure)
+            //   tier 1: (pressure_budget, max_allowed_reg] (min pressure only)
+            //   tier 2: > max_allowed_reg (min pressure only, last resort)
             let key = if orig_max_reg <= cliff_budget
                 && next_reg <= pressure_budget
             {
-                // Safe under the 32-reg cliff: prioritize hoisting read
-                // messages (schedule non-messages first bottom-up), then
-                // minimize pressure.
-                (false, is_msg, rel_pressure)
+                (0u8, is_msg, rel_pressure)
+            } else if next_reg <= max_allowed_reg {
+                (1u8, false, rel_pressure)
             } else {
-                // Above the cliff: focus on reducing pressure first, using
-                // message hoisting as tie-breaker.
-                (next_reg > max_allowed_reg, false, rel_pressure)
+                (2u8, false, rel_pressure)
             };
 
             if key <= best_key {

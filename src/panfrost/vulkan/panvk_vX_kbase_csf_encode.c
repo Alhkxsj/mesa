@@ -98,11 +98,16 @@ kbase_clean_caches(struct cs_builder *b,
                    const struct panvk_kbase_csf_encode_info *info,
                    struct cs_index flush_id)
 {
-   /* Clean dirty L2 and LSC lines to memory without invalidating L2/LSC or
-    * Texture L1 (OTHER=NONE), keeping caches warm across submits while ensuring
-    * coherent visibility for CPU readback, WSI scanout, and timeline signals. */
+   /* Clean dirty L2 (and LSC when shaders may have dirtied LSC) without
+    * invalidating L2/LSC or Texture L1 (OTHER=NONE), keeping caches warm
+    * across submits while ensuring coherent visibility for CPU readback,
+    * WSI scanout, and timeline signals. Pure tile-writeback FRAGMENT batches
+    * bypass Shader Core LSC and only need L2 CLEAN. */
+   enum mali_cs_flush_mode lsc_mode = info->post_clean_skip_lsc
+      ? MALI_CS_FLUSH_MODE_NONE
+      : MALI_CS_FLUSH_MODE_CLEAN;
    cs_move32_to(b, flush_id, 0);
-   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, lsc_mode,
                    MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
                    cs_defer(0, info->flush_slot));
    cs_wait_slot(b, info->flush_slot);

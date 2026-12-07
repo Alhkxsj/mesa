@@ -140,7 +140,7 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
                              const struct panvk_kbase_csf_stream *streams,
                              uint32_t stream_count, uint64_t heap,
                              uint32_t flush_id, bool skip_pre_flush,
-                             bool post_clean,
+                             bool post_clean, bool post_clean_skip_lsc,
                              const uint64_t deferred_progress[PANVK_SUBQUEUE_COUNT],
                              const struct panvk_kbase_timeline_wait *timeline_waits,
                              uint32_t timeline_wait_count,
@@ -178,6 +178,7 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .flush_id = flush_id,
       .skip_pre_flush = skip_pre_flush,
       .post_clean = post_clean,
+      .post_clean_skip_lsc = post_clean_skip_lsc,
       .seqno_address = kbase_csf_queue_seqno_va(queue->kbase.queues[subqueue]),
       .timeline_waits = timeline_waits,
       .timeline_wait_count = timeline_wait_count,
@@ -241,7 +242,7 @@ kbase_compute_encode_ex(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .size = stream_size,
    };
    return kbase_compute_encode_streams(queue, subqueue, &single, 1, heap,
-                                       flush_id, skip_pre_flush, false, NULL,
+                                       flush_id, skip_pre_flush, false, false, NULL,
                                        timeline_waits, timeline_wait_count,
                                        completion_waits, completion_wait_count,
                                        timeline_signals, timeline_signal_count,
@@ -1441,6 +1442,23 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       batch_enabled ? CLAMP(rest_avail / KBASE_RING_WORDS_PER_CALL, 1u,
                             (uint32_t)KBASE_MAX_BATCH_STREAMS)
                     : 1u;
+   uint8_t submit_work_subqueues = 0;
+   bool submit_vt_needs_clean = false;
+   bool submit_frag_lsc_dirty =
+      p_atomic_read(&dev->printf.used) != 0 || PANVK_DEBUG(DUMP);
+   for (uint32_t i = 0; i < cmdbuf_count; i++) {
+      struct panvk_cmd_buffer *cb =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      submit_work_subqueues |= cb->state.work_subqueues;
+      if ((cb->state.work_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) &&
+          !cb->state.skip_vt_clean)
+         submit_vt_needs_clean = true;
+      if (cb->state.frag_lsc_dirty || cb->state.tls.info.tls.size > 0)
+         submit_frag_lsc_dirty = true;
+   }
+   if (!(submit_work_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)))
+      submit_vt_needs_clean = true;
+
    uint32_t planned_batches = 0;
    uint32_t last_active_wave[PANVK_SUBQUEUE_COUNT] = {0, 0, 0};
    for (uint32_t start = 0; start < cmdbuf_count; ) {
@@ -1504,6 +1522,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    uint32_t last_compute_stream_count = 0;
    bool last_frag_skip_pre_flush = false;
    bool last_frag_post_clean = false;
+   bool last_frag_post_clean_skip_lsc = false;
    uint32_t last_frag_wait_count = 0;
    struct panvk_kbase_csf_stream last_frag_streams[KBASE_MAX_BATCH_STREAMS];
    uint64_t last_frag_deferred[PANVK_SUBQUEUE_COUNT] = {0};
@@ -1573,14 +1592,23 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          const bool skip_pre_flush =
             batch_work_subqueues != 0 && !subqueue_has_work && !entry_wait_count;
          /* When batching defers finish_cs() clean to submit end, emit a single
-          * L2+LSC CLEAN (OTHER=NONE) on each active subqueue's final active
-          * wave in this submit (avoiding inter-wave wipes and missing cleans
-          * on earlier-wave-only subqueues). */
+          * CLEAN (OTHER=NONE) on each active subqueue's final active wave in
+          * this submit. Honor skip_vt_clean on VERTEX_TILER (tiler output stays
+          * hot in L2 for FRAGMENT, which cleans at submit end) and skip LSC
+          * clean on pure tile-writeback FRAGMENT submits with no shader stores
+          * or TLS spills. */
          const bool is_sq_last_wave = (b_idx == last_active_wave[j]);
+         const bool submit_sq_has_work =
+            (submit_work_subqueues & BITFIELD_BIT(j)) != 0;
+         const bool sq_needs_post_clean =
+            j == PANVK_SUBQUEUE_VERTEX_TILER
+               ? (submit_sq_has_work && submit_vt_needs_clean)
+               : (submit_sq_has_work ||
+                  (submit_work_subqueues == 0 && j == PANVK_SUBQUEUE_COMPUTE));
          const bool post_clean =
-            batch_enabled && is_sq_last_wave &&
-            (subqueue_has_work ||
-             (batch_work_subqueues == 0 && j == PANVK_SUBQUEUE_COMPUTE));
+            batch_enabled && is_sq_last_wave && sq_needs_post_clean;
+         const bool post_clean_skip_lsc =
+            j == PANVK_SUBQUEUE_FRAGMENT && !submit_frag_lsc_dirty;
          uint64_t entry_deferred[PANVK_SUBQUEUE_COUNT];
          memcpy(entry_deferred, planned_deferred[j], sizeof(entry_deferred));
          memset(planned_deferred[j], 0, sizeof(planned_deferred[j]));
@@ -1598,6 +1626,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
             last_wave_flush_id = wave_flush_id;
             last_frag_skip_pre_flush = skip_pre_flush;
             last_frag_post_clean = post_clean;
+            last_frag_post_clean_skip_lsc = post_clean_skip_lsc;
             last_frag_wait_count = entry_wait_count;
             memcpy(last_frag_streams, streams,
                    stream_count * sizeof(streams[0]));
@@ -1607,7 +1636,8 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          }
          if (!kbase_compute_encode_streams(queue, j, streams, stream_count,
                                            heap, wave_flush_id, skip_pre_flush,
-                                           post_clean, entry_deferred,
+                                           post_clean, post_clean_skip_lsc,
+                                           entry_deferred,
                                            timeline_waits, entry_wait_count,
                                            NULL, 0, NULL, 0, entry)) {
             result = VK_ERROR_UNKNOWN;
@@ -1722,6 +1752,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                                           last_wave_flush_id,
                                           last_frag_skip_pre_flush,
                                           last_frag_post_clean,
+                                          last_frag_post_clean_skip_lsc,
                                           last_frag_deferred,
                                           timeline_waits,
                                           last_frag_wait_count,
@@ -1780,6 +1811,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
                                           last_wave_flush_id,
                                           last_compute_skip_pre_flush,
                                           last_compute_post_clean,
+                                          false,
                                           last_compute_deferred,
                                           timeline_waits,
                                           last_compute_wait_count,

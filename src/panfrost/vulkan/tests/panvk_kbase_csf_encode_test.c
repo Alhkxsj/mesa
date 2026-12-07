@@ -303,5 +303,30 @@ main(void)
    assert(batch_calls == 3);
    assert(post_clean_count == 1);
    assert(post_clean_idx > last_call_idx);
+
+   /* Pure tile-writeback FRAGMENT batches skip LSC clean (L2=CLEAN, LSC=NONE). */
+   info.post_clean_skip_lsc = true;
+   assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+   unsigned l2_only_clean_count = 0;
+   unsigned l2_only_clean_idx = 0;
+   last_call_idx = 0;
+   for (unsigned i = 0; i < size / 8; i++) {
+      uint8_t opcode = commands[i] >> 56;
+      if (opcode == MALI_CS_OPCODE_CALL) {
+         last_call_idx = i;
+      } else if (opcode == MALI_CS_OPCODE_FLUSH_CACHE2) {
+         struct MALI_CS_FLUSH_CACHE2 packet;
+         MALI_CS_FLUSH_CACHE2_unpack(
+            (const struct mali_cs_flush_cache2_packed *)&commands[i], &packet);
+         if (packet.l2_flush_mode == MALI_CS_FLUSH_MODE_CLEAN &&
+             packet.lsc_flush_mode == MALI_CS_FLUSH_MODE_NONE &&
+             packet.other_flush_mode == MALI_CS_OTHER_FLUSH_MODE_NONE) {
+            l2_only_clean_count++;
+            l2_only_clean_idx = i;
+         }
+      }
+   }
+   assert(l2_only_clean_count == 1);
+   assert(l2_only_clean_idx > last_call_idx);
    return 0;
 }

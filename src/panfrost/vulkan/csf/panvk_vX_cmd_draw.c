@@ -1936,8 +1936,9 @@ mark_crc_valid_after_fragment(struct cs_builder *b,
 #if PAN_ARCH >= 11
 static void
 patch_crc_init(struct cs_builder *b, struct pan_fb_desc_info *fbd_info,
-               struct cs_index fbd_ptr_reg, uint64_t fb_size,
-               uint32_t fbd_stride, uint32_t enabled_layer_count)
+               uint32_t crc_clear_color_lo, struct cs_index fbd_ptr_reg,
+               uint64_t fb_size, uint32_t fbd_stride,
+               uint32_t enabled_layer_count)
 {
    struct pan_fb_crc_rt_info crc_info;
    if (!GENX(pan_fb_get_crc_rt_info)(fbd_info, &crc_info))
@@ -1949,21 +1950,21 @@ patch_crc_init(struct cs_builder *b, struct pan_fb_desc_info *fbd_info,
    struct cs_index clear_color_lo = cs_scratch_reg32(b, 6);
 
    const int crc_clear_color_lo_offset = fb_size + 2 * sizeof(uint32_t);
+   const uint32_t clear_color_lo_base = crc_clear_color_lo & ~PAN_CRC_INIT_MASK;
 
    cs_move64_to(b, header_addr, crc_info.header_addr);
    cs_load32_to(b, crc_init, header_addr, PAN_CRC_INIT_OFFSET);
 
    cs_move32_to(b, mask, PAN_CRC_INIT_MASK);
    cs_and32(b, crc_init, crc_init, mask);
-   cs_not32(b, mask, mask);
+   cs_move32_to(b, clear_color_lo, clear_color_lo_base);
+   cs_or32(b, clear_color_lo, clear_color_lo, crc_init);
 
    /* CRC reads and writes stay enabled; changing crc_init invalidates
-    * previously generated CRC values.
+    * previously generated CRC values. Using the CPU-known base avoids a
+    * redundant per-layer GPU load + SB_ID(LS) stall on the freshly emitted FBD.
     */
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
-      cs_load32_to(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
-      cs_and32(b, clear_color_lo, clear_color_lo, mask);
-      cs_or32(b, clear_color_lo, clear_color_lo, crc_init);
       cs_store32(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
 
       if (i + 1 < enabled_layer_count)
@@ -2073,6 +2074,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    uint32_t crc_rtd_flags = 0;
 #elif PAN_ARCH >= 11
    const bool has_crc_patch = render_needs_crc_patch(cmdbuf);
+   uint32_t crc_clear_color_lo = 0;
 #endif
    const bool copy_fbds =
       simul_use && (cmdbuf->state.gfx.render.tiler || has_crc_patch);
@@ -2177,6 +2179,14 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          crc_fbd_flags = fbd_word;
          crc_rtd_flags = rtd_word;
       }
+#elif PAN_ARCH >= 11
+      if (has_crc_patch) {
+         assert(has_zs_crc_ext);
+         uint32_t word = fb_descs.zs_crc->opaque[2];
+
+         assert(i == 0 || word == crc_clear_color_lo);
+         crc_clear_color_lo = word;
+      }
 #endif
    }
 
@@ -2270,7 +2280,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    }
 
    /* Wait for IR info push to complete */
-   cs_wait_slot(b, SB_ID(LS));
+   if (!cmdbuf_skips_gpu_heap_ops(cmdbuf))
+      cs_wait_slot(b, SB_ID(LS));
 
    if (copy_fbds) {
       struct cs_index cur_tiler = cs_reg64(b, PANVK_CS_REG_TILER_DESC_PTR);
@@ -2374,7 +2385,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
                             fbd_ptr_reg, fb_sz, fbd_sz, 1);
 #elif PAN_ARCH >= 11
             /* Patch CRC init for the copied descriptor. */
-            patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz, 1);
+            patch_crc_init(b, &fbd_info, crc_clear_color_lo, fbd_ptr_reg,
+                           fb_sz, fbd_sz, 1);
 #endif
             cs_flush_stores(b);
          }
@@ -2415,8 +2427,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          patch_crc_valid(b, &crc_info, crc_fbd_flags, crc_rtd_flags,
                          fbd_ptr_reg, fb_sz, fbd_sz, enabled_layer_count);
 #elif PAN_ARCH >= 11
-         patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz,
-                        enabled_layer_count);
+         patch_crc_init(b, &fbd_info, crc_clear_color_lo, fbd_ptr_reg, fb_sz,
+                        fbd_sz, enabled_layer_count);
 #endif
          cs_flush_stores(b);
       }
@@ -2573,6 +2585,9 @@ static void
 prepare_fs(struct panvk_cmd_buffer *cmdbuf,
            const struct panvk_shader_variant *fs)
 {
+   if (fs && (fs->info.writes_global || fs->info.tls_size > 0))
+      cmdbuf->state.frag_lsc_dirty = true;
+
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
@@ -3593,6 +3608,9 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *vs = get_rast_vs(cmdbuf);
    const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
    ASSERTED bool idvs = vs->info.vs.idvs;
+
+   if (vs->info.writes_global || vs->info.tls_size > 0)
+      cmdbuf->state.vt_writes_global = true;
    VkResult result;
 
    assert(vs);
@@ -9837,6 +9855,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   if (resuming)
+      cmdbuf->state.frag_lsc_dirty = true;
 
    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
 
@@ -10695,6 +10715,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
          cs_move64_to(b, oq_syncobj, 0);
          cs_store64(b, oq_syncobj, cs_subqueue_ctx_reg(b),
                     offsetof(struct panvk_cs_subqueue_context, render.oq_chain));
+         cs_flush_stores(b);
 
          cs_single_link_list_for_each_from(b, oq_chain,
                                            struct panvk_cs_occlusion_query, node) {

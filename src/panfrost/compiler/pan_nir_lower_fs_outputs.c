@@ -89,7 +89,8 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
 
 bool
 pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
-                         unsigned fragcolor_nr_cbufs)
+                         unsigned fragcolor_nr_cbufs,
+                         uint8_t color_output_mask)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
@@ -188,6 +189,11 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
       /* Only broadcast gl_FragColor to the bound cbufs */
       if (out.color[0] && i >= fragcolor_nr_cbufs)
          break;
+
+      if (!(color_output_mask & BITFIELD_BIT(i))) {
+         shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+         continue;
+      }
 
       shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
 

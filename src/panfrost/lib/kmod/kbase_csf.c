@@ -1374,6 +1374,8 @@ publish_locked(struct kbase_csf_context *ctx,
     * CS_ACTIVE after ringing it because a suspend can race the write; the
     * scheduler kick below safely resumes the group in that case.  Skipping
     * the ioctl when the doorbell was consumed keeps the hot path cheap. */
+   bool rang_doorbell[CSF_MAX_PUBLISH] = {0};
+   bool any_doorbell = false;
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
       volatile uint32_t *active =
@@ -1381,7 +1383,18 @@ publish_locked(struct kbase_csf_context *ctx,
                                CS_USER_IO_OUTPUT_CS_ACTIVE);
       if (*active) {
          *(volatile uint32_t *)q->user_io = 1;
-         gpu_wmb();
+         rang_doorbell[i] = true;
+         any_doorbell = true;
+      }
+   }
+   if (any_doorbell)
+      gpu_wmb();
+   for (uint32_t i = 0; i < count; i++) {
+      struct kbase_csf_queue *q = queues[i];
+      if (rang_doorbell[i]) {
+         volatile uint32_t *active =
+            (volatile uint32_t *)((uint8_t *)q->user_io + 2 * CSF_PAGE_SIZE +
+                                  CS_USER_IO_OUTPUT_CS_ACTIVE);
          if (*active) {
             diag_publish(q, "doorbell", 0, 0);
             diag_ring_pub(q, flush_ret[i], "doorbell");
