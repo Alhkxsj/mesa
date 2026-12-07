@@ -47,7 +47,7 @@ Technical reference for the PanVK `mali_kbase` CSF backend, its runtime environm
   - Batches up to 32 command buffers per `vkQueueSubmit` into one ring entry / doorbell per active subqueue (`PANVK_KBASE_SUBMIT_BATCH=1`), skips full-chip `L2+LSC` clean at secondary command buffer boundaries, and fuses pure-graphics timeline semaphore signals into the trailing batch to avoid extra doorbells.
   - Per-subqueue cache flush attribution (`collect_subqueue_cache_flushes()`): `HOST_WRITE` flushes only target subqueues and RO L1 `OTHERS=INVALIDATE` filters by destination stages, avoiding waking idle `COMPUTE` subqueues on graphics RTT barriers.
 - **Low-overhead waiting**:
-  - `kbase_csf_wait()` and `panvk_kbase_timeline.c` atomically read `seqno_map` on `IO_COHERENT` BOs using AArch64 `sevl/wfe/ldaxr` by default (`PANVK_KBASE_WAIT_WFE=1`, falling back to spin when remaining timeout `< 100 µs` or BO is non-coherent). Spin paths use `CNTVCT_EL0` with adaptive `1× / 4× / 8× ISB` backoff.
+  - `kbase_csf_wait()` and `panvk_kbase_timeline.c` atomically read `seqno_map` on `IO_COHERENT` BOs using AArch64 `sevl/wfe/ldaxr` only when opted in with `PANVK_KBASE_WAIT_WFE=1` (default `0` spins; a `WFE` halt is released by the kernel completion IRQ and eats the `PANVK_KBASE_WAIT_SPIN_US` window). Remaining timeout `< 100 µs` or a non-coherent BO also falls back to spin. Spin paths use `CNTVCT_EL0` with adaptive `1× / 4× / 8× ISB` backoff.
 - **12-bucket BO cache & MediaTek SLC**:
   - `kbase_kmod.c` implements a 12-bucket power-of-2 BO cache (`4 KiB`–`8 MiB`), exact `(vm, size, req_flags)` matching, per-bucket LIFO (warm TLB/SLC) + global LRU (64 MiB cap / 2 s TTL, `munmap`/`MEM_FREE` outside locks, automatic flush-and-retry on OOM).
   - `kbase_kmod_dev_gpu_mem_group()` detects `/sys/devices/platform/mgm` and `prod_id` to bind GPU-only memory and tiler heaps to MTK SLC `group 6` on Dimensity G720/G925 (falling back to `group 0` on error). Internal control/sync BOs (CSF rings, seqno, timeline, `priv_bo`) use hardware ACE-Lite `IO_COHERENT`.
@@ -111,7 +111,7 @@ Defaults match `main` source.
 | `PANVK_KBASE_BO_CACHE_MB` | `64` | BO cache size cap in MiB (max `512`) |
 | `PANVK_KBASE_USER_CACHE_SYNC` | `1` | ARM64 userland `dc civac` cache maintenance (`0` forces kernel ioctl) |
 | `PANVK_KBASE_DMA_HEAP` | `/dev/dma_heap/system` | DMA-HEAP path for dma-buf export |
-| `PANVK_KBASE_WAIT_WFE` | `1` | Use `sevl/wfe/ldaxr` on `IO_COHERENT` waits (`0` uses `CNTVCT_EL0` + adaptive ISB) |
+| `PANVK_KBASE_WAIT_WFE` | `0` (opt-in) | Set `1` to use `sevl/wfe/ldaxr` on `IO_COHERENT` waits; default `0` uses `CNTVCT_EL0` + adaptive ISB |
 | `PANVK_KBASE_WAIT_SPIN_US` | `250` | Userland spin budget (µs) before `ppoll` |
 | `PANVK_KBASE_ASYNC_SUBMIT` | `1` | Async doorbell submission (`0` forces sync wait per submit) |
 
