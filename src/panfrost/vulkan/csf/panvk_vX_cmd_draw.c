@@ -3443,6 +3443,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    bool dirty = gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||
                 fs_user_dirty(cmdbuf) ||
                 gfx_state_dirty(cmdbuf, IDVS) ||
+                gfx_state_dirty(cmdbuf, RENDER_STATE) ||
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, FSR);
@@ -3462,7 +3463,13 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
             : MALI_POINT_SIZE_ARRAY_FORMAT_NONE;
 #endif
 
-         cfg.layer_index_enable = writes_layer && !eff_view_mask;
+         /* When rendering to a single-layer framebuffer (layer_count == 1),
+          * keep layer indexing disabled so out-of-range gl_Layer values route
+          * to layer 0 instead of being discarded by the tiler (matches
+          * RADV/ANV/Turnip and satisfies OpenGL/Zink non-layered FBO rules;
+          * preserve layer_count == 0 for inherited secondary cmdbufs). */
+         cfg.layer_index_enable = writes_layer && !eff_view_mask &&
+                                  cmdbuf->state.gfx.render.layer_count != 1;
 
          cfg.position_fifo_format = extended_fifo
             ? MALI_FIFO_FORMAT_EXTENDED
@@ -10160,6 +10167,12 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
    STATIC_ASSERT(PANVK_SUBQUEUE_VERTEX_TILER == 0);
 
 #if PAN_ARCH >= 11
+   /* Drain the current VT endpoint scoreboard slot before signaling the
+    * fragment subqueue. On v13 (Mali-G925), SYNC_ADD64 with DEFER_INDIRECT
+    * alone can wake RUN_FRAGMENT before heavy spilling IDVS jobs finish
+    * writing varyings, causing intermittent corruption/zero reads. */
+   cs_wait_indirect(b);
+
    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
    struct cs_index add_val = cs_scratch_reg64(b, 2);
 
