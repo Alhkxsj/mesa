@@ -1757,7 +1757,9 @@ emit_tiler_oom_context(struct cs_builder *b, struct panfrost_batch *batch)
    ctx->counter = 0;
    ctx->bbox_min = (batch->miny << 16) | batch->minx;
    ctx->bbox_max = ((batch->maxy - 1) << 16) | (batch->maxx - 1);
-   ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu;
+   ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo
+                       ? batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu
+                       : 0;
 
    for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; ++i)
       ctx->fbds[i] = alloc_fbd(batch);
@@ -1979,8 +1981,8 @@ csf_emit_draw_state(struct panfrost_batch *batch,
       cfg.high_depth_cull = rast->depth_clip_far;
 
       /* Non-fixed restart indices should have been lowered */
+      cfg.primitive_restart = info->primitive_restart && info->index_size > 0;
       assert(!cfg.primitive_restart || panfrost_is_implicit_prim_restart(info));
-      cfg.primitive_restart = info->primitive_restart;
 
       cfg.position_fifo_format = panfrost_writes_point_size(ctx)
                                     ? MALI_FIFO_FORMAT_EXTENDED

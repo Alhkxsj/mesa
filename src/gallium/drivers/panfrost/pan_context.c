@@ -1403,6 +1403,10 @@ void
 panfrost_context_reinit(struct panfrost_context *ctx)
 {
    pan_screen(ctx->base.screen)->vtbl.context_cleanup(ctx);
-   ASSERTED int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
-   assert(!ret);
+   int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
+   if (ret) {
+      mesa_loge("panfrost: context re-initialization failed (%d); "
+                "marking context noop", ret);
+      ctx->is_noop = true;
+   }
 }

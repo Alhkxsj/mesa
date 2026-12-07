@@ -31,19 +31,58 @@
  * OpenGL ES level hardware that lack constant point-size hardware state.
  */
 
-static void
-lower_point_size_mov_after(nir_builder *b, nir_variable *in)
+static nir_def *
+load_clamped_point_size(nir_builder *b, nir_variable *in)
 {
    nir_def *load = nir_load_var(b, in);
-   load = nir_fclamp(b, nir_channel(b, load, 0), nir_channel(b, load, 1), nir_channel(b, load, 2));
+   return nir_fclamp(b, nir_channel(b, load, 0), nir_channel(b, load, 1),
+                     nir_channel(b, load, 2));
+}
+
+static unsigned
+find_free_output_base(nir_shader *shader)
+{
+   unsigned base = shader->num_outputs;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_output:
+            case nir_intrinsic_store_per_vertex_output:
+            case nir_intrinsic_store_per_view_output:
+            case nir_intrinsic_store_per_primitive_output: {
+               nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+               unsigned end = nir_intrinsic_base(intr) + MAX2(sem.num_slots, 1);
+               base = MAX2(base, end);
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return base;
+}
+
+static void
+lower_point_size_mov_after(nir_builder *b, nir_variable *in, unsigned base)
+{
+   nir_def *load = load_clamped_point_size(b, in);
    nir_store_output(b, load, nir_imm_int(b, 0),
-                    .io_semantics.location = VARYING_SLOT_PSIZ);
+                    .base = base,
+                    .write_mask = 0x1,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = VARYING_SLOT_PSIZ,
+                    .io_semantics.num_slots = 1);
 }
 
 static bool
 lower_point_size_mov(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   nir_variable *var = NULL;
    switch (intr->intrinsic) {
    case nir_intrinsic_store_output:
    case nir_intrinsic_store_per_vertex_output:
@@ -57,10 +96,11 @@ lower_point_size_mov(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    default:
       return false;
    }
-   b->cursor = nir_after_instr(&intr->instr);
-   lower_point_size_mov_after(b, data);
-   if (var && !var->data.explicit_location)
-      nir_instr_remove(&intr->instr);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *load = load_clamped_point_size(b, data);
+   if (intr->src[0].ssa->bit_size == 16)
+      load = nir_f2f16(b, load);
+   nir_src_rewrite(&intr->src[0], load);
    return true;
 }
 
@@ -82,13 +122,16 @@ st_nir_lower_point_size_mov(nir_shader *shader,
                                    "gl_PointSizeClampedMESA",
                                    packed_driver_uniform_storage);
 
-   if (shader->info.outputs_written & VARYING_BIT_PSIZ) {
+   if (shader->info.outputs_written & VARYING_BIT_PSIZ)
       progress = nir_shader_intrinsics_pass(shader, lower_point_size_mov, preserved, in);
-   } else {
+
+   if (!progress) {
       nir_function_impl *impl = nir_shader_get_entrypoint(shader);
       nir_builder b = nir_builder_at(nir_before_impl(impl));
+      unsigned base = find_free_output_base(shader);
 
-      lower_point_size_mov_after(&b, in);
+      lower_point_size_mov_after(&b, in, base);
+      shader->num_outputs = base + 1;
       shader->info.outputs_written |= VARYING_BIT_PSIZ;
       progress = true;
       nir_progress(true, impl, preserved);
