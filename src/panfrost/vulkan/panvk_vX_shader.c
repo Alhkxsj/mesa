@@ -4350,13 +4350,21 @@ tes_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 static bool
 panvk_nir_lower_tes(nir_shader *nir, bool to_hw_vs,
-                    enum tess_primitive_mode prim_mode, bool point_mode,
+                    enum tess_primitive_mode prim_mode,
                     uint64_t tes_outputs_mask, uint32_t tes_out_stride_B)
 {
    NIR_PASS(_, nir, nir_lower_tess_coord_z,
             prim_mode == TESS_PRIMITIVE_TRIANGLES);
-   if (to_hw_vs && point_mode)
-      NIR_PASS(_, nir, nir_lower_default_point_size);
+
+   /* Do not call nir_lower_default_point_size() here:
+    * 1) Mali Valhall natively defaults point size to 1.0f when the shader
+    *    does not write VARYING_SLOT_PSIZ (via IDVS.PRIMITIVE_SIZE on v10-v12
+    *    and hardware default on v13+, matching regular VS and GS).
+    * 2) nir_lower_default_point_size() emits a raw nir_store_output with
+    *    base = 0 before nir_lower_io() lowers nir_var_shader_out, colliding
+    *    with VARYING_SLOT_POS (base = 0) so nir_opt_combine_stores() deletes
+    *    the gl_Position write completely.
+    */
 
    if (!to_hw_vs)
       NIR_PASS(_, nir, nir_lower_returns);
@@ -5268,8 +5276,7 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, tes_hw_nir, nir_opt_dce);
       NIR_PASS(_, tes_hw_nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
 
-      NIR_PASS(_, tes_hw_nir, panvk_nir_lower_tes, true, prim_mode, point_mode,
-               0, 0);
+      NIR_PASS(_, tes_hw_nir, panvk_nir_lower_tes, true, prim_mode, 0, 0);
       tes_hw_nir->info.stage = MESA_SHADER_VERTEX;
       tes_hw_nir->info.inputs_read = 0;
       tes_hw_nir->info.patch_inputs_read = 0;
@@ -5386,7 +5393,7 @@ panvk_compile_shader(struct panvk_device *dev,
             PAN_ARCH, MESA_SHADER_COMPUTE, false);
 
          NIR_PASS(_, tes_cs_nir, panvk_nir_lower_tes, false, prim_mode,
-                  point_mode, tes_outputs_mask, tes_out_stride_B);
+                  tes_outputs_mask, tes_out_stride_B);
          NIR_PASS(_, tes_cs_nir, nir_lower_vars_to_ssa);
 
          nir_lower_compute_system_values_options tes_cs_opts = {

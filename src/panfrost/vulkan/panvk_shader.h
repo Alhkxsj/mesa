@@ -842,9 +842,11 @@ panvk_shader_tes_hw_variant(const struct panvk_shader *shader)
    if (!shader || shader->vk.stage != MESA_SHADER_TESS_EVAL)
       return NULL;
 
-   const struct panvk_shader_variant *var =
-      &shader->variants[PANVK_TES_VARIANT_HW];
-   return var->bin_size ? var : NULL;
+   /* Always compiled as the primary TES variant (like panvk_shader_hw_variant);
+    * an empty TES followed by GS or rasterizer discard legitimately has
+    * bin_size == 0 and must not drop the draw call.
+    */
+   return &shader->variants[PANVK_TES_VARIANT_HW];
 }
 
 static inline const struct panvk_shader_variant *
