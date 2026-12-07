@@ -9729,6 +9729,8 @@ panvk_per_arch(cmd_inherit_render_state)(
       att_loc_info = &att_loc_info_default;
 
    vk_cmd_set_rendering_attachment_locations(&cmdbuf->vk, att_loc_info);
+   vk_cmd_set_cb_attachment_count(&cmdbuf->vk,
+                                  inheritance_info->colorAttachmentCount);
 }
 
 static void

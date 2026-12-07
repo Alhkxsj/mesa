@@ -790,13 +790,14 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
       int renderpass_info_idx = next->renderpass_info_idx;
       /* don't reset if fb state is unflushed */
       bool fb_has_work = TC_RENDERPASS_INFO_HAS_WORK(tc->renderpass_info_recording->data32[0]);
+      bool ended = tc->renderpass_info_recording->ended;
       if (renderpass_info_idx > 0) {
          uint32_t fb_info = tc->renderpass_info_recording->data32[0];
          next->renderpass_info_idx = -1;
          tc_batch_increment_renderpass_info(tc, tc->next, false);
-         if (fb_has_work && tc->seen_fb_state && !tc->renderpass_info_recording->ended)
+         if (fb_has_work && tc->seen_fb_state && !ended)
             tc->renderpass_info_recording->data32[0] = fb_info;
-      } else if (!fb_has_work) {
+      } else if (!fb_has_work || ended) {
          tc->renderpass_info_recording->data32[0] = 0;
       }
       tc->renderpass_info_recording->ended = false;
@@ -5302,8 +5303,13 @@ tc_clear(struct pipe_context *_pipe, unsigned buffers,
       /* partial clear info is useful for drivers to know whether any zs writes occur;
        * drivers are responsible for optimizing partial clear -> full clear
        */
-      if (info && buffers & PIPE_CLEAR_DEPTHSTENCIL)
-         info->zsbuf_clear_partial |= !info->zsbuf_clear;
+      if (info) {
+         info->cbuf_invalidate &= ~(buffers >> 2);
+         if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
+            info->zsbuf_clear_partial |= !info->zsbuf_clear;
+            info->zsbuf_invalidate = false;
+         }
+      }
    } else {
       struct tc_renderpass_info *info = tc_get_renderpass_info(tc);
       if (info) {
@@ -5313,12 +5319,14 @@ tc_clear(struct pipe_context *_pipe, unsigned buffers,
          }
          /* full clears use a different load operation, but are only valid if draws haven't occurred yet */
          info->cbuf_clear |= (buffers >> 2) & ~info->cbuf_load;
+         info->cbuf_invalidate &= ~(buffers >> 2);
          if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
             if (!info->zsbuf_load && !info->zsbuf_clear_partial)
                info->zsbuf_clear = true;
             else if (!info->zsbuf_clear)
                /* this is a clear that occurred after a draw: flag as partial to ensure it isn't ignored */
                info->zsbuf_clear_partial = true;
+            info->zsbuf_invalidate = false;
          }
       }
    }

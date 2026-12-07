@@ -891,6 +891,8 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    render->fb.nr_samples = ms2ss ? ms2ss_info->rasterizationSamples : 1;
 
    assert(pRenderingInfo->colorAttachmentCount <= PAN_MAX_RTS);
+   vk_cmd_set_cb_attachment_count(&cmdbuf->vk,
+                                  pRenderingInfo->colorAttachmentCount);
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
       const VkRenderingAttachmentInfo *att =
          &pRenderingInfo->pColorAttachments[i];
