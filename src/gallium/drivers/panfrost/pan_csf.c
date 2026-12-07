@@ -1768,7 +1768,8 @@ emit_tiler_oom_context(struct cs_builder *b, struct panfrost_batch *batch)
 static void
 csf_emit_draw_flags(struct panfrost_context *ctx, enum mesa_prim mode,
                     bool fs_required, struct MALI_DCD_FLAGS_0 *flags_0,
-                    struct MALI_DCD_FLAGS_1 *flags_1)
+                    struct MALI_DCD_FLAGS_1 *flags_1,
+                    struct MALI_DCD_FLAGS_2 *flags_2)
 {
    struct pipe_rasterizer_state *rast = &ctx->rasterizer->base;
    struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
@@ -1877,6 +1878,71 @@ csf_emit_draw_flags(struct panfrost_context *ctx, enum mesa_prim mode,
             (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask;
       }
    }
+
+#if PAN_ARCH >= 13
+   static int hsr_enable = -1;
+   if (hsr_enable < 0)
+      hsr_enable = !debug_get_bool_option("PANFROST_KBASE_NO_HSR_DCD2", false);
+
+   /* Valhall v13+ HSR prepass control.  Gallium previously hard-coded the
+    * whole DCD_FLAGS_2 register to zero, which permanently disables both HSR
+    * hierarchical culling and the depth-read hints, so every fragment ran
+    * through the full late-Z path.  PanVK populates these bits
+    * (panvk_vX_cmd_draw.c build_dcd_flags()); mirror that logic here.
+    */
+   if (flags_2 && fs_required && hsr_enable) {
+      const unsigned rt_written =
+         (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask;
+
+      flags_2->read_mask = ctx->fb_rt_mask;
+      flags_2->write_mask = rt_written;
+
+      /* "No shader read" refers to reading the depth/stencil *surface* out of
+       * the tile buffer (framebuffer fetch / input attachment), which the
+       * compiler records as fs.hsr.ld_tile (BI_OPCODE_LD_TILE).  Gallium
+       * Panfrost exposes no framebuffer-fetch extension, so a Gallium
+       * fragment shader can never perform such a read and these hints are
+       * always safe to set.  Reading gl_FragCoord.z is not a depth-surface
+       * read and is unaffected.  PanVK derives the same bits from
+       * z_attachment_read()/s_attachment_read().
+       */
+      flags_2->no_shader_depth_read = !fs->info.fs.hsr.ld_tile;
+      flags_2->no_shader_stencil_read = !fs->info.fs.hsr.ld_tile;
+
+      /* HSR can cull only when nothing reads back the tile. */
+      flags_2->hsr_can_cull = !fs->info.fs.hsr.ld_tile && rt_written &&
+                              !(ctx->fb_rt_mask & rt_written);
+
+      /* Depth is written whenever the depth test is enabled with a write
+       * mask, matching the D/S descriptor we emit for this draw. */
+      const bool writes_z = ctx->depth_stencil->writes_zs;
+      flags_2->z_write_or_stencil = writes_z;
+
+      const bool late_zs =
+         flags_0 && flags_0->pixel_kill_operation == MALI_PIXEL_KILL_FORCE_LATE;
+      const bool shader_modifies_coverage =
+         fs->info.fs.writes_coverage || fs->info.fs.can_discard ||
+         ctx->blend->base.alpha_to_coverage;
+
+      flags_2->hsr_can_be_culled =
+         !fs->info.fs.sidefx &&
+         !fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit &&
+         !fs->info.fs.hsr.rasterizer_coverage_read &&
+         !fs->info.fs.hsr.ld_tile &&
+         !fs->info.fs.hsr.centroid_interpolation &&
+         (!shader_modifies_coverage || !flags_2->z_write_or_stencil || late_zs);
+
+      flags_2->hsr_update_operation = shader_modifies_coverage || late_zs
+                                         ? MALI_HSR_UPDATE_LATE
+                                         : MALI_HSR_UPDATE_EARLY;
+      flags_2->hsr_prepass_kill_operation =
+         MALI_HSR_PREPASS_KILL_FOLLOW_HSR_UPDATE;
+      flags_2->enable_varying_shading_in_pre_pass =
+         fs->info.fs.hsr.varying_before_atest_zsemit &&
+         (flags_2->hsr_update_operation == MALI_HSR_UPDATE_LATE ||
+          late_zs);
+   }
+#endif
 }
 
 static uint32_t
@@ -1929,7 +1995,9 @@ csf_emit_draw_state(struct panfrost_batch *batch,
 
    cs_move32_to(b, cs_sr_reg32(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET), 0);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
+#if PAN_ARCH < 13
    cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), 0);
+#endif
 
    cs_move64_to(b, cs_sr_reg64(b, IDVS, TILER_CTX), csf_get_tiler_desc(batch));
 
@@ -1994,12 +2062,27 @@ csf_emit_draw_state(struct panfrost_batch *batch,
    struct MALI_DCD_FLAGS_1 dcd_flags1_unpacked = { 0, };
    struct mali_dcd_flags_0_packed dcd_flags0;
    struct mali_dcd_flags_1_packed dcd_flags1;
+#if PAN_ARCH >= 13
+   struct MALI_DCD_FLAGS_2 dcd_flags2_unpacked = { 0, };
+#endif
+
    csf_emit_draw_flags(ctx, info->mode, fs_required, &dcd_flags0_unpacked,
-                       &dcd_flags1_unpacked);
+                       &dcd_flags1_unpacked,
+#if PAN_ARCH >= 13
+                       &dcd_flags2_unpacked
+#else
+                       NULL
+#endif
+   );
    MALI_DCD_FLAGS_0_pack(&dcd_flags0, &dcd_flags0_unpacked);
    MALI_DCD_FLAGS_1_pack(&dcd_flags1, &dcd_flags1_unpacked);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), dcd_flags0.opaque[0]);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD1), dcd_flags1.opaque[0]);
+#if PAN_ARCH >= 13
+   MALI_DCD_FLAGS_2_PACKED_T dcd_flags2;
+   MALI_DCD_FLAGS_2_pack(&dcd_flags2, &dcd_flags2_unpacked);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), dcd_flags2.opaque[0]);
+#endif
 
 #if PAN_ARCH >= 13
    cs_move32_to(b, cs_reg32(b, MALI_IDVS_SR_LINE_WIDTH),
@@ -2187,7 +2270,8 @@ csf_emit_fullscreen_dcd(struct panfrost_batch *batch, uint64_t resources,
    struct panfrost_context *ctx = batch->ctx;
    struct pan_ptr dcd = pan_pool_alloc_desc(&batch->pool.base, DRAW);
 
-   csf_emit_draw_flags(ctx, MESA_PRIM_QUADS, true, dcd_flags0, dcd_flags1);
+   csf_emit_draw_flags(ctx, MESA_PRIM_QUADS, true, dcd_flags0, dcd_flags1,
+                       NULL);
 
    pan_cast_and_pack(dcd.cpu, DRAW, cfg) {
       /* Flags */
