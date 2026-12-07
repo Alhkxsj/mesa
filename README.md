@@ -1,10 +1,10 @@
-# Mesa — PanVK `mali_kbase` CSF Fork
+# Mesa — PanVK & Panfrost `mali_kbase` CSF Fork
 
 [中文说明](docs/panvk-kbase/README.zh-CN.md) | [Docs Index](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
 
-This is a Mesa `26.3.0-devel` fork that adds a standalone `mali_kbase` CSF backend (`/dev/mali0`) to PanVK, so Linux arm64 userspace (such as a Debian chroot or container on Android) can run Vulkan 1.4 and OpenGL 4.6 / GLES 3.2 (via Zink) directly on Arm's vendor kernel driver without needing DRM/`panthor`.
+A Mesa `26.3.0-devel` fork that talks directly to Arm's `mali_kbase` CSF kernel driver (`/dev/mali0`) from Linux arm64 userspace (Android chroot / container), without DRM/`panthor`. It runs Vulkan 1.4 via PanVK, OpenGL 4.6 / GLES 3.2 via Zink, and native Gallium Panfrost OpenGL/GLES on the `panfrost-g925-gl` / `panfrost-9300` branches.
 
-This repository is not affiliated with upstream Mesa, Arm, MediaTek, or Khronos. The driver reports `conformanceVersion = 0.0.0.0` and is not Khronos-conformant. Please do not file issues from this fork on upstream Mesa's GitLab.
+Independent fork — not affiliated with Mesa, Arm, MediaTek, or Khronos. Reports `conformanceVersion = 0.0.0.0` (not Khronos-conformant). Do not file issues from this fork on upstream Mesa GitLab.
 
 ## What Works
 
@@ -36,7 +36,8 @@ Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991,
 See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
 
 - **`main`** — Primary Debian/glibc arm64 branch (PanVK Vulkan 1.4 + Zink OpenGL 4.6, KRAID CI, `panvk-kbase-powerd`).
-- **`panfrost-9300`** — Native Gallium Panfrost OpenGL 4.6 over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
+- **`panfrost-g925-gl`** — Mali-G925 full-stack branch adding opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`), KRAID `force_half_regs`, `./build.sh --profile full`, and CI `full-o3` packaging on top of `main` + `panfrost-9300`.
+- **`panfrost-9300`** — Native Gallium Panfrost OpenGL over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
 - **`dimensity-9300`** — Dimensity 9300+ (G720, r44) PanVK bring-up branch. General platform fixes are merged into `main`.
 - **`termux`** — Native Android Termux (Bionic) branch (`termux-26.3.0-devel`), based on an earlier `main` snapshot (`20261203-5`) with Bionic compatibility patches; does not yet include KRAID or Batch 1–3.
 

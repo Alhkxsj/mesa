@@ -1,10 +1,10 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
 
-# PanVK `mali_kbase` CSF 后端
+# PanVK & Panfrost `mali_kbase` CSF 后端
 
-这是一个基于 Mesa `26.3.0-devel` 的独立 fork，在 PanVK 里实现了一套直接对接 Arm 厂商内核驱动 `mali_kbase` CSF（`/dev/mali0`）的用户态后端，用于在没有 DRM/`panthor` 的 Android Linux chroot 或容器环境中运行 Vulkan 1.4 与 Zink（OpenGL 4.6 / GLES 3.2）。
+基于 Mesa `26.3.0-devel` 的独立 fork，直接从 Linux arm64 用户态（Android chroot / 容器）对接 Arm 厂商内核驱动 `mali_kbase` CSF（`/dev/mali0`），不依赖 DRM/`panthor`。支持 PanVK Vulkan 1.4、Zink OpenGL 4.6 / GLES 3.2，以及 `panfrost-g925-gl` / `panfrost-9300` 分支上的原生 Gallium Panfrost OpenGL/GLES。
 
-本仓库与上游 Mesa、Arm、联发科和 Khronos 无关，驱动上报 `conformanceVersion = 0.0.0.0`，未申请 Khronos 一致性认证。与本 fork 相关的问题请不要提给上游 Mesa GitLab。
+与上游 Mesa、Arm、联发科和 Khronos 无关；驱动上报 `conformanceVersion = 0.0.0.0`，未申请 Khronos 一致性认证。本 fork 的问题请不要提给上游 Mesa GitLab。
 
 ## 当前支持范围
 
@@ -54,7 +54,7 @@ Vulkan 应用 / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / 引擎
 
 | 分级 | 维护者 | 分支 | GPU / SoC | 内核接口 | 验证范围 |
 |---|---|---|---|---|---|
-| 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12（天玑 9400+，MT6991） | `mali_kbase` r49p1（UAPI 1.30） | 完整实机 CTS、VVL、光追、Zink、DVFS、WSI |
+| 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `panfrost-g925-gl`, `termux` | Mali-G925 MC12（天玑 9400+，MT6991） | `mali_kbase` r49p1（UAPI 1.30） | 完整实机 CTS、VVL、光追、Zink、原生 Panfrost、DVFS、WSI |
 | 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`（通用改动已并入 `main`） | Mali-G720 MC12（天玑 9300+，MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 运行时兼容 G720 与 r44；`panfrost-9300` 另提供原生 Gallium Panfrost OpenGL 4.6 |
 
 分支与标签差异见 [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md)。
