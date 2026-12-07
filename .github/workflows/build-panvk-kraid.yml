@@ -23,8 +23,16 @@ jobs:
         include:
           - profile: o3
             meson_args: "-Doptimization=3 -Ddebug=false -Db_ndebug=true"
+            gallium_drivers: ""
+            gl_args: "-Degl=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled"
           - profile: o0
             meson_args: "-Doptimization=0 -Ddebug=true -Db_ndebug=false"
+            gallium_drivers: ""
+            gl_args: "-Degl=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled"
+          - profile: full-o3
+            meson_args: "-Doptimization=3 -Ddebug=false -Db_ndebug=true"
+            gallium_drivers: "panfrost,zink"
+            gl_args: "-Degl=enabled -Dglx=dri -Dglvnd=enabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled"
     steps:
       - name: Install Debian 13 arm64 Mesa + Rust/KRAID build deps
         run: |
@@ -38,12 +46,13 @@ jobs:
             libllvmspirvlib-19-dev clang-19 \
             rustc cargo bindgen \
             libdrm-dev libelf-dev libexpat1-dev zlib1g-dev libzstd-dev \
-            libudev-dev libvulkan-dev \
+            libudev-dev libvulkan-dev libglvnd-dev \
             libwayland-dev wayland-protocols libwayland-egl-backend-dev \
-            libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev \
-            libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
-            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
-            x11proto-dev
+            libx11-dev libx11-xcb-dev libxext-dev libxdamage-dev libxfixes-dev \
+            libxxf86vm-dev libxrandr-dev libxshmfence-dev \
+            libxcb1-dev libxcb-dri3-dev libxcb-glx0-dev libxcb-present-dev \
+            libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxcb-keysyms1-dev x11proto-dev
           rustc --version
           bindgen --version
           meson --version
@@ -56,12 +65,12 @@ jobs:
           meson setup build-${{ matrix.profile }} \
             ${{ matrix.meson_args }} \
             -Dvulkan-drivers=panfrost \
-            -Dgallium-drivers= \
+            -Dgallium-drivers=${{ matrix.gallium_drivers }} \
             -Dplatforms=x11,wayland \
             -Dpanfrost-kmds=kbase,panthor \
             -Dpanfrost-rust=true \
             -Dpanfrost-disassemble=true \
-            -Degl=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+            ${{ matrix.gl_args }} \
             -Dllvm=enabled \
             -Dbuild-tests=true \
             -Dvalgrind=disabled \
@@ -70,9 +79,13 @@ jobs:
 
       - name: Compile PanVK + KRAID (${{ matrix.profile }})
         run: |
-          ninja -C build-${{ matrix.profile }} -j$(nproc) \
-            src/panfrost/vulkan/libvulkan_panfrost.so \
-            src/panfrost/vulkan/panvk-kbase-powerd
+          if [ "${{ matrix.profile }}" = "full-o3" ]; then
+            ninja -C build-${{ matrix.profile }} -j$(nproc)
+          else
+            ninja -C build-${{ matrix.profile }} -j$(nproc) \
+              src/panfrost/vulkan/libvulkan_panfrost.so \
+              src/panfrost/vulkan/panvk-kbase-powerd
+          fi
 
       - name: Run arm64 unit tests (${{ matrix.profile }})
         run: |
@@ -92,6 +105,19 @@ jobs:
             PANVK_DEB_DATE="${{ inputs.deb_date }}" \
             PANVK_DEB_REVISION="${{ inputs.deb_revision || github.run_number }}" \
               ./build.sh --build-dir build-o3 --deb-only out
+          elif [ "${{ matrix.profile }}" = "full-o3" ]; then
+            MESA_VER="$(tr -d '[:space:]' < VERSION)"
+            mkdir -p out/gl-stack
+            cp build-full-o3/src/gallium/targets/dri/libgallium-${MESA_VER}.so out/gl-stack/
+            cp build-full-o3/src/gallium/targets/dril/libdril_dri.so out/gl-stack/
+            cp build-full-o3/src/egl/libEGL_mesa.so.0.0.0 out/gl-stack/
+            cp build-full-o3/src/glx/libGLX_mesa.so.0.0.0 out/gl-stack/
+            cp build-full-o3/src/panfrost/vulkan/libvulkan_panfrost.so out/gl-stack/
+            cp build-full-o3/src/panfrost/vulkan/panvk-kbase-powerd out/gl-stack/
+            readelf -d out/gl-stack/libgallium-${MESA_VER}.so | grep NEEDED
+            (cd out/gl-stack && sha256sum * > SHA256SUMS)
+            tar -C out/gl-stack -czf out/panfrost-gl-kraid-full-o3-arm64.tar.gz .
+            rm -rf out/gl-stack
           fi
           (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
           ls -lh out/

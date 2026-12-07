@@ -29,6 +29,8 @@ GALLIUM_EXPLICIT=0
 PLATFORMS_EXPLICIT=0
 KMDS_EXPLICIT=0
 VULKAN_EXPLICIT=0
+KRAID="${PANVK_KRAID:-auto}"
+KRAID_EXPLICIT=0
 JOBS="${PANVK_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 RECONFIGURE=0
 CLEAN=0
@@ -81,13 +83,15 @@ Profiles:
   --profile release     Performance (-O3, b_ndebug=true) PanVK kbase ICD [default]
   --profile debug       Debug (-O0, assertions + host unit tests)
   --profile both        Build both release (-O3) and debug (-O0)
-  --profile full        Extensible full stack (PanVK + Gallium Panfrost/Zink + EGL/GLES2)
+  --profile full        Full stack (PanVK + Gallium Panfrost/Zink + EGL/GLX/GLES2/GLVND + KRAID)
 
 Build & Output Options:
   --build-dir DIR       Override build directory (single profile)
   --build-root DIR      Base directory for profile subdirs (default: ../mesa-port-builds if present, else ./build)
   --prefix DIR          Meson install prefix (default: /usr/local)
   --jobs, -j N          Parallel Ninja jobs (default: nproc)
+  --kraid               Enable Rust KRAID compiler (-Dpanfrost-rust=true)
+  --no-kraid            Disable Rust KRAID compiler (-Dpanfrost-rust=false)
   --all-targets         Build all configured Mesa targets instead of only libvulkan_panfrost.so
   --reconfigure         Force meson setup --reconfigure on an existing build directory
   --clean               Remove the target build directory before configuring
@@ -132,6 +136,10 @@ while [ "$#" -gt 0 ]; do
             GALLIUM_DRIVERS="${2:?--gallium requires an argument}"; GALLIUM_EXPLICIT=1; shift 2 ;;
         --meson-arg)
             EXTRA_MESON_ARGS+=("${2:?--meson-arg requires an argument}"); shift 2 ;;
+        --kraid)
+            KRAID=1; KRAID_EXPLICIT=1; shift ;;
+        --no-kraid)
+            KRAID=0; KRAID_EXPLICIT=1; shift ;;
         --reconfigure)
             RECONFIGURE=1; shift ;;
         --clean)
@@ -175,19 +183,54 @@ case "$PROFILE" in
         exit 2 ;;
 esac
 
+use_kraid_for_profile() {
+    local prof="$1"
+    case "$KRAID" in
+        1|true|yes) return 0 ;;
+        0|false|no) return 1 ;;
+        auto)
+            [ "$prof" = "full" ] && return 0
+            return 1 ;;
+        *)
+            echo "Error: invalid PANVK_KRAID='$KRAID' (expected: auto, 0, 1)" >&2
+            exit 2 ;;
+    esac
+}
+
+prepare_kraid_env() {
+    if [ -d "${HOME:-}/.cargo/bin" ] && [[ ":$PATH:" != *":${HOME}/.cargo/bin:"* ]]; then
+        export PATH="${HOME}/.cargo/bin:$PATH"
+    fi
+    # bindgen 0.71 fails to parse Mesa NIR headers against libclang-22 on multi-LLVM hosts.
+    if [ -z "${LIBCLANG_PATH:-}" ] && [ -d /usr/lib/llvm-19/lib ] && \
+       compgen -G "/usr/lib/llvm-19/lib/libclang*.so*" >/dev/null 2>&1; then
+        export LIBCLANG_PATH="/usr/lib/llvm-19/lib"
+    fi
+}
+
 check_deps() {
     local missing=()
     local cmd
+    local need_kraid=0
+    if use_kraid_for_profile "$PROFILE"; then
+        need_kraid=1
+        prepare_kraid_env
+    fi
     for cmd in meson ninja python3 pkg-config; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
+    if [ "$need_kraid" -eq 1 ]; then
+        for cmd in rustc cargo bindgen; do
+            command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+        done
+    fi
     if [ "$BUILD_DEB" -eq 1 ]; then
         command -v dpkg-deb >/dev/null 2>&1 || missing+=("dpkg-deb")
     fi
 
     if [ "${#missing[@]}" -gt 0 ]; then
         echo "Error: missing required tool(s): ${missing[*]}" >&2
-        echo "Hint (Debian/Ubuntu): sudo apt-get install meson ninja-build python3 python3-mako python3-yaml pkg-config dpkg-dev" >&2
+        echo "Hint (Debian/Ubuntu): sudo apt-get install meson ninja-build python3 python3-mako python3-yaml pkg-config dpkg-dev rustc cargo bindgen" >&2
         return 1
     fi
 
@@ -212,14 +255,22 @@ check_deps() {
             pkg-config --exists "$pkg" 2>/dev/null || pkg_missing+=("$pkg")
         done
     fi
+    if [ "$PROFILE" = "full" ]; then
+        pkg-config --exists libglvnd 2>/dev/null || pkg_missing+=("libglvnd")
+        if [[ ",$PLATFORMS," == *,x11,* ]]; then
+            for pkg in xext xdamage xxf86vm xcb-glx; do
+                pkg-config --exists "$pkg" 2>/dev/null || pkg_missing+=("$pkg")
+            done
+        fi
+    fi
 
     if [ "${#pkg_missing[@]}" -gt 0 ]; then
         echo "Error: missing pkg-config library(ies): ${pkg_missing[*]}" >&2
-        echo "Hint (Debian/Ubuntu): sudo apt-get install libdrm-dev zlib1g-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxshmfence-dev libxcb-randr0-dev libxcb-xfixes0-dev" >&2
+        echo "Hint (Debian/Ubuntu): sudo apt-get install libdrm-dev zlib1g-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxshmfence-dev libxcb-randr0-dev libxcb-xfixes0-dev libglvnd-dev libxext-dev libxdamage-dev libxxf86vm-dev libxcb-glx0-dev" >&2
         return 1
     fi
 
-    echo "[deps] OK (meson $(meson --version), ninja $(ninja --version), arch=${MULTIARCH})"
+    echo "[deps] OK (meson $(meson --version), ninja $(ninja --version), arch=${MULTIARCH}, kraid=${need_kraid})"
 }
 
 resolve_build_dir() {
@@ -296,6 +347,12 @@ build_profile() {
             ;;
         full)
             [ "$GALLIUM_EXPLICIT" -eq 0 ] && gallium="panfrost,zink"
+            local glx_opt="disabled"
+            if [[ ",$PLATFORMS," == *,x11,* ]]; then
+                glx_opt="dri"
+            fi
+            local tests_opt="false"
+            [ "$RUN_TESTS" -eq 1 ] && tests_opt="true"
             meson_args+=(
                 "-Dbuildtype=debugoptimized"
                 "-Ddebug=false"
@@ -306,11 +363,20 @@ build_profile() {
                 "-Dgles1=disabled"
                 "-Dgles2=enabled"
                 "-Degl=enabled"
-                "-Dglx=disabled"
-                "-Dbuild-tests=false"
+                "-Dglx=${glx_opt}"
+                "-Dglvnd=enabled"
+                "-Dvalgrind=disabled"
+                "-Dbuild-tests=${tests_opt}"
             )
             ;;
     esac
+
+    if use_kraid_for_profile "$prof"; then
+        prepare_kraid_env
+        meson_args+=("-Dpanfrost-rust=true")
+    elif [ "$KRAID" = "0" ] || [ "$KRAID" = "false" ] || [ "$KRAID" = "no" ]; then
+        meson_args+=("-Dpanfrost-rust=false")
+    fi
 
     if [ "${#EXTRA_MESON_ARGS[@]}" -gt 0 ]; then
         meson_args+=("${EXTRA_MESON_ARGS[@]}")
@@ -324,7 +390,7 @@ build_profile() {
     local need_reconf="$RECONFIGURE"
     if [ "$PLATFORMS_EXPLICIT" -eq 1 ] || [ "$KMDS_EXPLICIT" -eq 1 ] || \
        [ "$VULKAN_EXPLICIT" -eq 1 ] || [ "$GALLIUM_EXPLICIT" -eq 1 ] || \
-       [ "${#EXTRA_MESON_ARGS[@]}" -gt 0 ]; then
+       [ "$KRAID_EXPLICIT" -eq 1 ] || [ "${#EXTRA_MESON_ARGS[@]}" -gt 0 ]; then
         need_reconf=1
     fi
 
@@ -354,6 +420,18 @@ build_profile() {
         sha="$(sha256sum "$so_path" | awk '{print $1}')"
         sz="$(stat -c%s "$so_path")"
         echo "[done] profile=${prof} so=${so_path} bytes=${sz} sha256=${sha}"
+    fi
+    if [ "$prof" = "full" ]; then
+        local art
+        for art in \
+            "$bdir/src/gallium/targets/dri/libgallium-${MESA_VERSION}.so" \
+            "$bdir/src/gallium/targets/dril/libdril_dri.so" \
+            "$bdir/src/egl/libEGL_mesa.so.0.0.0" \
+            "$bdir/src/glx/libGLX_mesa.so.0.0.0"; do
+            if [ -f "$art" ]; then
+                echo "[done] profile=${prof} lib=${art} bytes=$(stat -c%s "$art") sha256=$(sha256sum "$art" | awk '{print $1}')"
+            fi
+        done
     fi
 }
 
