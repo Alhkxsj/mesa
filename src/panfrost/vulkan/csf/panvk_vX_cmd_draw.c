@@ -7062,14 +7062,17 @@ get_gs_compact_shader(struct panvk_device *dev)
             nir_u2u64(&b, nir_imul_imm(&b, nir_imul(&b, p_slot, out_vpp), 4)));
 
          nir_def *v0 = nir_load_global(&b, 1, 32, src_ptr, .align_mul = 4);
-         nir_def *v1 = nir_bcsel(
-            &b, nir_uge_imm(&b, out_vpp, 2),
-            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src_ptr, 4), .align_mul = 4),
-            v0);
-         nir_def *v2 = nir_bcsel(
-            &b, nir_uge_imm(&b, out_vpp, 3),
-            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src_ptr, 8), .align_mul = 4),
-            v0);
+         nir_def *v1_load = NULL;
+         nir_push_if(&b, nir_uge_imm(&b, out_vpp, 2));
+         v1_load = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src_ptr, 4), .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         nir_def *v1 = nir_if_phi(&b, v1_load, v0);
+
+         nir_def *v2_load = NULL;
+         nir_push_if(&b, nir_uge_imm(&b, out_vpp, 3));
+         v2_load = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src_ptr, 8), .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         nir_def *v2 = nir_if_phi(&b, v2_load, v0);
 
          nir_variable *var_keep = nir_local_variable_create(b.impl, glsl_bool_type(), "keep");
          nir_store_var(&b, var_keep, nir_imm_true(&b), 0x1);
