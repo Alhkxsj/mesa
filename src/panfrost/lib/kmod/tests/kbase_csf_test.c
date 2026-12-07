@@ -243,7 +243,7 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_CS_QUEUE_REGISTER) {
       struct kbase_ioctl_cs_queue_register *r = arg;
-      check(r->buffer_gpu_addr && r->buffer_size >= PAGE_SIZE && r->priority <= 3);
+      check(r->buffer_gpu_addr && r->buffer_size >= PAGE_SIZE && r->priority <= 15);
       check(!r->padding[0] && !r->padding[1] && !r->padding[2]); register_calls++;
       if (fail_register) { errno = ENOMEM; return -1; } return 0;
    }

@@ -2610,6 +2610,8 @@ impl Shader<'_> {
 
         let mut reg_limit: u16 = if DEBUG.contains(DebugFlags::SPILL) {
             16 * 4
+        } else if self.info.force_half_regs {
+            u16::from(self.model.max_reg_count()).min(32) * 4
         } else {
             u16::from(self.model.max_reg_count()) * 4
         };
@@ -2620,7 +2622,8 @@ impl Shader<'_> {
         if self.model.arch() < 15
             && !DEBUG.contains(DebugFlags::SPILL)
             && max_live.reg > 32 * 4
-            && max_live.reg <= u32::from(reg_limit)
+            && (self.info.force_half_regs
+                || max_live.reg <= u32::from(reg_limit))
             && self.can_remat_to_limit(&live, 32 * 4)
         {
             // Recover 100% occupancy (32 regs vs 64 regs on v9-v14) using

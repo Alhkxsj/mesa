@@ -2199,6 +2199,8 @@ pub struct ShaderInfo {
     pub is_blend: bool,
     /// Is this a fragment shader?
     pub is_fragment: bool,
+    /// Cap register allocation to 32 work registers (e.g. 1024-thread CS on Valhall)
+    pub force_half_regs: bool,
 }
 
 impl ShaderInfo {

@@ -138,6 +138,7 @@ impl<'a> ShaderFromNir<'a> {
                 tls_size: nir.scratch_size,
                 is_blend: inputs.is_blend,
                 is_fragment: nir.info.stage() == MESA_SHADER_FRAGMENT,
+                force_half_regs: inputs.force_half_regs,
                 ..ShaderInfo::default()
             },
             constant_pool_label: None,
