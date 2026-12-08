@@ -55,14 +55,18 @@ See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
 
 # Build both profiles and package a local .deb
 ./build.sh --profile both --deb
+
+# Build full stack (PanVK + Gallium Panfrost/Zink + EGL/GLX/GBM + KRAID) and package both .debs
+./build.sh --deb-full
 ```
 
 For KRAID (`-Dpanfrost-rust=true`), see [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) or [`.github/workflows/build-panvk-kraid.yml`](.github/workflows/build-panvk-kraid.yml).
 
-Install and pin the `.deb` so APT does not replace it with upstream `mesa-vulkan-drivers`:
+Install and pin the `.deb` packages so APT does not replace them with upstream Mesa:
 
 ```bash
-sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb
+sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb build/packages/mesa-panfrost-gl-kbase_*_arm64.deb
+sudo apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase
 sudo apt-mark hold mesa-panvk-kbase
 ```
 

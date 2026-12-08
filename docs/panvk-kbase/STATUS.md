@@ -12,8 +12,8 @@ Historical release notes and the full SHA-256 replacement chain are in [CHANGELO
 
 | Item | Value |
 |---|---|
-| Debian package | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1` (`arm64`, `hold ok installed`, local full-stack `-O3 + KRAID` build from `18bb4a0`) |
-| APT pin | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
+| Debian packages | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1` + `mesa-panfrost-gl-kbase 26.3.0~devel+kbase20261208-1` (`arm64`, both `hold ok installed`, built via `./build.sh --deb-full-only` from `18bb4a0`) |
+| APT pin | `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
 | Release driver (`-O3` + KRAID, stripped) | `857c8d7bbb3f47c471f5e75092406403e761647a83b8804fa38c2125ba11f9d7` (27,696,704 B) |
 | Power arbiter (`panvk-kbase-powerd`) | `8862053af80fb20d150f594518b0ee52a6bdc9ce2025cf3db022644adebd3ce1` (89,208 B) |
 | Matching Gallium Panfrost + Zink / EGL / GLX / GBM (`-O3` + KRAID, stripped) | `libgallium-26.3.0-devel.so` (`c8c2a199…`, 33,777,792 B), `dri/libdril_dri.so` (`161f66ba…`, with `panfrost_dri.so` & `zink_dri.so` symlinks), `libEGL_mesa.so.0.0.0` (`6026760c…`), `libGLX_mesa.so.0.0.0` (`a6fcf20c…`), `libgbm.so.1.0.0` (`269c53df…`) |
@@ -23,7 +23,7 @@ Historical release notes and the full SHA-256 replacement chain are in [CHANGELO
 
 1. **Full-stack `panfrost-g925-gl` merged into `main`**: Brings opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`, `PAN_MESA_DEBUG=gl3`), KRAID `force_half_regs`, `./build.sh --profile full`, and CI `full-o3` packaging onto `main` alongside PanVK Vulkan 1.4 and default Zink OpenGL 4.6 / GLES 3.2.
 2. **6 CTS-verified driver & KRAID fixes (`eb1a07b..18bb4a0`)**: `gs_compact` OOB load guard (`geometry_shader.*` 133/133), `fn_set_fbds_provoking_vertex` FRAGMENT dump region (`blend_equation_advanced.*` 88/88), KRAID `legalize_message()` FAU limits (`texture_view.view_sampling`), TES CS execution under `rasterizerDiscardEnable` (`loadStoreTES`), `VT -> COMPUTE` barrier & TCS/TES/GS stage mapping (`gpu_shader5.*` 22/22, `texture_view.*` 7/7), and Zink 16K 3D/cube/array clamp (`direct_state_access.framebuffers_texture_layer_attachment`).
-3. **System-installed verification (no `LD_LIBRARY_PATH` / ICD overrides)**: `pan-kmod-host` + `panfrost` unit tests 99/99 PASS; `vulkaninfo` Mali-G925 Vulkan 1.4; `eglinfo` Zink GL 4.6 / GLES 3.2 & native Panfrost GL 3.3 / GLES 3.1; CTS smoke (PanVK `subgroups.basic` 21/21, Zink `geometry_shader` 133/133, `blend_equation_advanced` 88/88, `gpu_shader5` 22/22, `texture_view` 7/7, native Panfrost `ssbo.atomic` 48/48) all PASS with 0 GPU faults.
+3. **System-installed verification (no `LD_LIBRARY_PATH` / ICD overrides)**: `pan-kmod-host` + `panfrost` unit tests 99/99 PASS; `vulkaninfo` Mali-G925 Vulkan 1.4; `eglinfo` Zink GL 4.6 / GLES 3.2 & native Panfrost GL 3.3 / GLES 3.1; full 13-scene headless `vkmark` (800×600, `auto`): Bifrost **19,399** / KRAID **21,177** (+9.2%, `cube` 32,003 FPS, `effect2d blur` +19.6%); CTS smoke (PanVK `subgroups.basic` 21/21, Zink `geometry_shader` 133/133, `blend_equation_advanced` 88/88, `gpu_shader5` 22/22, `texture_view` 7/7, native Panfrost `ssbo.atomic` 48/48) all PASS with 0 GPU faults.
 
 ---
 

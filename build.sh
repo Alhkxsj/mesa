@@ -37,6 +37,7 @@ CLEAN=0
 RUN_TESTS=0
 BUILD_ALL_TARGETS=0
 BUILD_DEB=0
+BUILD_DEB_FULL=0
 DEB_ONLY=0
 DEB_OUT_DIR=""
 DEB_DATE="${PANVK_DEB_DATE:-}"
@@ -107,6 +108,8 @@ Verification & Packaging:
   --test                Build debug profile and run pan-kmod-host unit tests in a clean environment
   --deb [OUT_DIR]       Build release profile and create a local mesa-panvk-kbase Debian package
   --deb-only [OUT_DIR]  Package an existing --build-dir into mesa-panvk-kbase .deb without rebuilding
+  --deb-full [OUT_DIR]  Build full profile and create both mesa-panvk-kbase and mesa-panfrost-gl-kbase .debs
+  --deb-full-only [DIR] Package an existing full --build-dir into both .debs without rebuilding
   --check-deps          Verify build tools and libraries, then exit
   -h, --help            Show this help message
 EOF
@@ -159,6 +162,27 @@ while [ "$#" -gt 0 ]; do
         --deb-only)
             BUILD_DEB=1
             DEB_ONLY=1
+            if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                DEB_OUT_DIR="$2"; shift 2
+            else
+                shift
+            fi
+            ;;
+        --deb-full)
+            BUILD_DEB=1
+            BUILD_DEB_FULL=1
+            PROFILE="full"
+            if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                DEB_OUT_DIR="$2"; shift 2
+            else
+                shift
+            fi
+            ;;
+        --deb-full-only)
+            BUILD_DEB=1
+            BUILD_DEB_FULL=1
+            DEB_ONLY=1
+            PROFILE="full"
             if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
                 DEB_OUT_DIR="$2"; shift 2
             else
@@ -456,9 +480,24 @@ run_host_tests() {
         meson test -C "$bdir" --suite pan-kmod-host --print-errorlogs
 }
 
+resolve_deb_maintainer() {
+    if [ -n "${PANVK_DEB_MAINTAINER:-}" ]; then
+        echo "$PANVK_DEB_MAINTAINER"
+        return 0
+    fi
+    local git_name git_email
+    git_name="$(git -C "$SCRIPT_DIR" config user.name 2>/dev/null || echo "Alhkxsj")"
+    git_email="$(git -C "$SCRIPT_DIR" config user.email 2>/dev/null || echo "Alhkxsj@users.noreply.github.com")"
+    echo "${git_name} <${git_email}>"
+}
+
 package_deb() {
     local bdir so_path out_dir
-    bdir="$(resolve_build_dir release)"
+    if [ "$BUILD_DEB_FULL" -eq 1 ]; then
+        bdir="$(resolve_build_dir full)"
+    else
+        bdir="$(resolve_build_dir release)"
+    fi
     so_path="$bdir/src/panfrost/vulkan/libvulkan_panfrost.so"
     if [ ! -f "$so_path" ]; then
         echo "Error: release binary not found at $so_path" >&2
@@ -472,7 +511,6 @@ package_deb() {
     base_ver="${MESA_VERSION%%-*}"
     date_tag="${DEB_DATE:-$(date +%Y%m%d)}"
     pkg_ver="${PANVK_DEB_VERSION:-${base_ver}~devel+kbase${date_tag}-${DEB_REVISION}}"
-    sha="$(sha256sum "$so_path" | awk '{print $1}')"
     icd_arch="$(uname -m)"
     deb_path="${out_dir}/mesa-panvk-kbase_${pkg_ver}_${DEB_ARCH}.deb"
 
@@ -487,10 +525,37 @@ package_deb() {
         "$stage/etc/profile.d" \
         "$stage/usr/share/doc/mesa-panvk-kbase"
 
+    # Prefer meson install staging when available to strip build-tree RUNPATH cleanly
+    local mstage=""
+    if [ -f "$bdir/build.ninja" ] && command -v meson >/dev/null 2>&1; then
+        mstage="$(mktemp -d)"
+        if DESTDIR="$mstage" meson install -C "$bdir" --no-rebuild --quiet 2>/dev/null && \
+           [ -f "$mstage/usr/lib/${MULTIARCH}/libvulkan_panfrost.so" ]; then
+            so_path="$mstage/usr/lib/${MULTIARCH}/libvulkan_panfrost.so"
+        elif [ -f "$mstage/${PREFIX#/}/${LIBDIR}/libvulkan_panfrost.so" ]; then
+            so_path="$mstage/${PREFIX#/}/${LIBDIR}/libvulkan_panfrost.so"
+        fi
+    fi
+
     install -m 0755 "$so_path" "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so"
     local powerd_path="$bdir/src/panfrost/vulkan/panvk-kbase-powerd"
     if [ -x "$powerd_path" ]; then
         install -m 0755 "$powerd_path" "$stage/usr/lib/${MULTIARCH}/panvk-kbase-powerd"
+    fi
+    [ -n "$mstage" ] && rm -rf -- "$mstage"
+
+    if command -v strip >/dev/null 2>&1; then
+        strip --strip-debug "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so" 2>/dev/null || true
+        if [ -f "$stage/usr/lib/${MULTIARCH}/panvk-kbase-powerd" ]; then
+            strip --strip-debug "$stage/usr/lib/${MULTIARCH}/panvk-kbase-powerd" 2>/dev/null || true
+        fi
+    fi
+    sha="$(sha256sum "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so" | awk '{print $1}')"
+
+    local extra_deps=""
+    if command -v readelf >/dev/null 2>&1 && \
+       readelf -d "$stage/usr/lib/${MULTIARCH}/libvulkan_panfrost_kbase.so" 2>/dev/null | grep -q "libdisplay-info\.so\.2"; then
+        extra_deps=", libdisplay-info2"
     fi
 
     cat > "$stage/usr/share/vulkan/icd.d/panfrost_kbase_icd.${icd_arch}.json" <<EOF
@@ -526,14 +591,7 @@ EOF
 
     local installed_kb deb_maintainer
     installed_kb="$(du -sk "$stage/usr" "$stage/etc" | awk '{s+=$1} END {print s}')"
-    if [ -n "${PANVK_DEB_MAINTAINER:-}" ]; then
-        deb_maintainer="$PANVK_DEB_MAINTAINER"
-    else
-        local git_name git_email
-        git_name="$(git -C "$SCRIPT_DIR" config user.name 2>/dev/null || echo "Alhkxsj")"
-        git_email="$(git -C "$SCRIPT_DIR" config user.email 2>/dev/null || echo "Alhkxsj@users.noreply.github.com")"
-        deb_maintainer="${git_name} <${git_email}>"
-    fi
+    deb_maintainer="$(resolve_deb_maintainer)"
 
     cat > "$stage/DEBIAN/control" <<EOF
 Package: mesa-panvk-kbase
@@ -544,7 +602,7 @@ Homepage: https://github.com/Alhkxsj/mesa
 Installed-Size: ${installed_kb}
 Provides: vulkan-icd
 Conflicts: mesa-vulkan-drivers
-Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libexpat1, libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libudev1, libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-keysyms1, libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libzstd1, libvulkan1
+Depends: libc6 (>= 2.38), libdrm2 (>= 2.4.108), libexpat1, libgcc-s1 (>= 3.0), libstdc++6 (>= 11), libudev1, libx11-xcb1, libxcb-dri3-0 (>= 1.17.0), libxcb-keysyms1, libxcb-present0 (>= 1.17.0), libxcb-randr0 (>= 1.13), libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb1 (>= 1.9.2), libxshmfence1, libwayland-client0 (>= 1.20), zlib1g (>= 1:1.1.4), libzstd1, libvulkan1${extra_deps}
 Section: libs
 Priority: optional
 Description: Mesa PanVK Vulkan 1.4 (-O3) ICD for Mali Valhall kbase CSF
@@ -575,10 +633,160 @@ EOF
     echo "      sudo dpkg -i '${deb_path}' && sudo apt-mark hold mesa-panvk-kbase"
 }
 
+package_deb_full_gl() {
+    local bdir out_dir
+    bdir="$(resolve_build_dir full)"
+    out_dir="${DEB_OUT_DIR:-$SCRIPT_DIR/build/packages}"
+    mkdir -p "$out_dir"
+
+    local base_ver date_tag pkg_ver stage mstage deb_path
+    base_ver="${MESA_VERSION%%-*}"
+    date_tag="${DEB_DATE:-$(date +%Y%m%d)}"
+    pkg_ver="${PANVK_DEB_VERSION:-${base_ver}~devel+kbase${date_tag}-${DEB_REVISION}}"
+    deb_path="${out_dir}/mesa-panfrost-gl-kbase_${pkg_ver}_${DEB_ARCH}.deb"
+
+    stage="$(mktemp -d)"
+    mstage="$(mktemp -d)"
+    chmod 0755 "$stage"
+    trap 'rm -rf -- "${stage:-}" "${mstage:-}"; trap - RETURN' RETURN
+
+    local src_lib=""
+    if [ -f "$bdir/build.ninja" ] && command -v meson >/dev/null 2>&1; then
+        DESTDIR="$mstage" meson install -C "$bdir" --no-rebuild --quiet
+        if [ -f "$mstage/usr/lib/${MULTIARCH}/libgallium-${MESA_VERSION}.so" ]; then
+            src_lib="$mstage/usr/lib/${MULTIARCH}"
+        elif [ -f "$mstage/${PREFIX#/}/${LIBDIR}/libgallium-${MESA_VERSION}.so" ]; then
+            src_lib="$mstage/${PREFIX#/}/${LIBDIR}"
+        fi
+    fi
+
+    local dst_lib="$stage/usr/lib/${MULTIARCH}"
+    mkdir -p "$stage/DEBIAN" "$dst_lib/dri" "$dst_lib/gbm"
+
+    if [ -n "$src_lib" ]; then
+        install -m 0755 "$src_lib/libgallium-${MESA_VERSION}.so" "$dst_lib/"
+        install -m 0755 "$src_lib/dri/libdril_dri.so" "$dst_lib/dri/"
+        install -m 0755 "$src_lib/libEGL_mesa.so.0.0.0" "$dst_lib/"
+        install -m 0755 "$src_lib/libGLX_mesa.so.0.0.0" "$dst_lib/"
+        install -m 0755 "$src_lib/libgbm.so.1.0.0" "$dst_lib/"
+        [ -f "$src_lib/gbm/dri_gbm.so" ] && install -m 0755 "$src_lib/gbm/dri_gbm.so" "$dst_lib/gbm/"
+    else
+        install -m 0755 "$bdir/src/gallium/targets/dri/libgallium-${MESA_VERSION}.so" "$dst_lib/"
+        install -m 0755 "$bdir/src/gallium/targets/dril/libdril_dri.so" "$dst_lib/dri/"
+        install -m 0755 "$bdir/src/egl/libEGL_mesa.so.0.0.0" "$dst_lib/"
+        install -m 0755 "$bdir/src/glx/libGLX_mesa.so.0.0.0" "$dst_lib/"
+        install -m 0755 "$bdir/src/gbm/libgbm.so.1.0.0" "$dst_lib/"
+        [ -f "$bdir/src/gbm/backends/dri/dri_gbm.so" ] && \
+            install -m 0755 "$bdir/src/gbm/backends/dri/dri_gbm.so" "$dst_lib/gbm/"
+    fi
+    ln -s libdril_dri.so "$dst_lib/dri/panfrost_dri.so"
+    ln -s libdril_dri.so "$dst_lib/dri/zink_dri.so"
+
+    if command -v strip >/dev/null 2>&1; then
+        for f in \
+            "$dst_lib/libgallium-${MESA_VERSION}.so" \
+            "$dst_lib/dri/libdril_dri.so" \
+            "$dst_lib/libEGL_mesa.so.0.0.0" \
+            "$dst_lib/libGLX_mesa.so.0.0.0" \
+            "$dst_lib/libgbm.so.1.0.0" \
+            "$dst_lib/gbm/dri_gbm.so"; do
+            [ -f "$f" ] && strip --strip-debug "$f" 2>/dev/null || true
+        done
+    fi
+
+    local gal_sha llvm_dep=""
+    gal_sha="$(sha256sum "$dst_lib/libgallium-${MESA_VERSION}.so" | awk '{print $1}')"
+    if command -v readelf >/dev/null 2>&1; then
+        local llvm_ver
+        llvm_ver="$(readelf -d "$dst_lib/libgallium-${MESA_VERSION}.so" 2>/dev/null | sed -n 's/.*libLLVM\.so\.\([0-9]\+\).*/\1/p' | head -n 1)"
+        [ -n "$llvm_ver" ] && llvm_dep=", libllvm${llvm_ver}"
+    fi
+
+    local installed_kb deb_maintainer
+    installed_kb="$(du -sk "$stage/usr" | awk '{s+=$1} END {print s}')"
+    deb_maintainer="$(resolve_deb_maintainer)"
+
+    cat > "$stage/DEBIAN/control" <<EOF
+Package: mesa-panfrost-gl-kbase
+Version: ${pkg_ver}
+Architecture: ${DEB_ARCH}
+Maintainer: ${deb_maintainer}
+Homepage: https://github.com/Alhkxsj/mesa
+Installed-Size: ${installed_kb}
+Depends: mesa-panvk-kbase (= ${pkg_ver}), libgl1-mesa-dri, libegl-mesa0, libglx-mesa0, libgbm1${llvm_dep}
+Section: libs
+Priority: optional
+Description: Mesa Gallium Panfrost + Zink OpenGL 4.6 / GLES 3.2 stack for Mali kbase CSF
+ Locally built (-O3 + KRAID) Gallium Panfrost, Zink, EGL, GLX, and GBM libraries
+ matching mesa-panvk-kbase, installed cleanly via dpkg-divert so Debian Mesa
+ packages remain intact and reversible on uninstall.
+ libgallium SHA256: ${gal_sha}.
+EOF
+
+    cat > "$stage/DEBIAN/preinst" <<EOF
+#!/bin/sh
+set -e
+if [ "\$1" = "install" ] || [ "\$1" = "upgrade" ]; then
+    for f in \
+        /usr/lib/${MULTIARCH}/dri/libdril_dri.so \
+        /usr/lib/${MULTIARCH}/dri/panfrost_dri.so \
+        /usr/lib/${MULTIARCH}/dri/zink_dri.so \
+        /usr/lib/${MULTIARCH}/libEGL_mesa.so.0.0.0 \
+        /usr/lib/${MULTIARCH}/libGLX_mesa.so.0.0.0 \
+        /usr/lib/${MULTIARCH}/libgbm.so.1.0.0 \
+        /usr/lib/${MULTIARCH}/gbm/dri_gbm.so; do
+        dpkg-divert --package mesa-panfrost-gl-kbase --add --rename \
+            --divert "\${f}.debian-mesa" "\${f}" >/dev/null
+    done
+fi
+EOF
+    chmod 0755 "$stage/DEBIAN/preinst"
+
+    cat > "$stage/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    ldconfig
+fi
+EOF
+    chmod 0755 "$stage/DEBIAN/postinst"
+
+    cat > "$stage/DEBIAN/postrm" <<EOF
+#!/bin/sh
+set -e
+if [ "\$1" = "remove" ] || [ "\$1" = "abort-install" ] || [ "\$1" = "disappear" ]; then
+    for f in \
+        /usr/lib/${MULTIARCH}/dri/libdril_dri.so \
+        /usr/lib/${MULTIARCH}/dri/panfrost_dri.so \
+        /usr/lib/${MULTIARCH}/dri/zink_dri.so \
+        /usr/lib/${MULTIARCH}/libEGL_mesa.so.0.0.0 \
+        /usr/lib/${MULTIARCH}/libGLX_mesa.so.0.0.0 \
+        /usr/lib/${MULTIARCH}/libgbm.so.1.0.0 \
+        /usr/lib/${MULTIARCH}/gbm/dri_gbm.so; do
+        dpkg-divert --package mesa-panfrost-gl-kbase --remove --rename \
+            --divert "\${f}.debian-mesa" "\${f}" >/dev/null
+    done
+    ldconfig
+fi
+EOF
+    chmod 0755 "$stage/DEBIAN/postrm"
+
+    (cd "$stage" && find usr -type f -print0 | xargs -0 md5sum > DEBIAN/md5sums)
+    dpkg-deb --root-owner-group --build "$stage" "$deb_path" >/dev/null
+
+    echo "[deb] Built ${deb_path}"
+    echo "[deb] SHA256: $(sha256sum "$deb_path" | awk '{print $1}')"
+    echo "[deb] Install & pin:"
+    echo "      sudo dpkg -i '${deb_path}' && sudo apt-mark hold mesa-panfrost-gl-kbase"
+}
+
 main() {
     if [ "$DEB_ONLY" -eq 1 ]; then
         command -v dpkg-deb >/dev/null 2>&1 || { echo "Error: dpkg-deb not found" >&2; exit 1; }
         package_deb
+        if [ "$BUILD_DEB_FULL" -eq 1 ]; then
+            package_deb_full_gl
+        fi
         return 0
     fi
 
@@ -599,10 +807,18 @@ main() {
     fi
 
     if [ "$BUILD_DEB" -eq 1 ]; then
-        if [ "$PROFILE" != "release" ] && [ "$PROFILE" != "both" ]; then
-            build_profile release
+        if [ "$BUILD_DEB_FULL" -eq 1 ]; then
+            if [ "$PROFILE" != "full" ]; then
+                build_profile full
+            fi
+            package_deb
+            package_deb_full_gl
+        else
+            if [ "$PROFILE" != "release" ] && [ "$PROFILE" != "both" ]; then
+                build_profile release
+            fi
+            package_deb
         fi
-        package_deb
     fi
 }
 

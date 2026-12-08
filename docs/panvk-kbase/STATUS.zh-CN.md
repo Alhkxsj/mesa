@@ -12,8 +12,8 @@
 
 | 项目 | 当前值 |
 |---|---|
-| Debian 安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1`（`arm64`，`hold ok installed`，基于 `18bb4a0` 本地全栈 `-O3 + KRAID` 构建） |
-| APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
+| Debian 安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1` + `mesa-panfrost-gl-kbase 26.3.0~devel+kbase20261208-1`（`arm64`，均已 `hold ok installed`，由 `./build.sh --deb-full-only` 基于 `18bb4a0` 打包） |
+| APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
 | 性能版驱动（`-O3` + KRAID，stripped） | `857c8d7bbb3f47c471f5e75092406403e761647a83b8804fa38c2125ba11f9d7`（27,696,704 B） |
 | 功耗仲裁器（`panvk-kbase-powerd`） | `8862053af80fb20d150f594518b0ee52a6bdc9ce2025cf3db022644adebd3ce1`（89,208 B） |
 | 同期 Gallium Panfrost + Zink / EGL / GLX / GBM（`-O3` + KRAID，stripped） | `libgallium-26.3.0-devel.so`（`c8c2a199…`，33,777,792 B）、`dri/libdril_dri.so`（`161f66ba…`，`panfrost_dri.so` 与 `zink_dri.so` 均已软链）、`libEGL_mesa.so.0.0.0`（`6026760c…`）、`libGLX_mesa.so.0.0.0`（`a6fcf20c…`）、`libgbm.so.1.0.0`（`269c53df…`） |
@@ -23,7 +23,7 @@
 
 1. **`panfrost-g925-gl` 全栈合并回 `main`**：在保留 PanVK Vulkan 1.4 与默认 Zink OpenGL 4.6 / GLES 3.2 的同时，把按需启用的原生 Gallium Panfrost OpenGL/GLES（`MESA_LOADER_DRIVER_OVERRIDE=panfrost`、`PAN_MESA_DEBUG=gl3`）、KRAID `force_half_regs`、`./build.sh --profile full` 与 CI `full-o3` 打包统一收口到 `main`。
 2. **6 项 CTS 驱动与编译器修复（`eb1a07b..18bb4a0`）**：`gs_compact` 越界加载保护（`geometry_shader.*` 133/133）、`fn_set_fbds_provoking_vertex` 归属 FRAGMENT 子队列（`blend_equation_advanced.*` 88/88）、KRAID `legalize_message()` FAU 合法化（`texture_view.view_sampling`）、`rasterizerDiscardEnable` 下 TES 计算写全局内存（`loadStoreTES`）、`VT -> COMPUTE` 跨子队列屏障与 TCS/TES/GS stage 映射（`gpu_shader5.*` 22/22、`texture_view.*` 7/7）、Zink 16K 纹理上限钳制（`direct_state_access.framebuffers_texture_layer_attachment`）。
-3. **系统安装态直跑验证（无 `LD_LIBRARY_PATH` / ICD 覆盖）**：`pan-kmod-host` + `panfrost` 单元测试 99/99 PASS；`vulkaninfo` 命中 Mali-G925 Vulkan 1.4；`eglinfo` 命中 Zink GL 4.6 / GLES 3.2 与原生 Panfrost GL 3.3 / GLES 3.1；CTS 冒烟（PanVK `subgroups.basic` 21/21，Zink `geometry_shader` 133/133、`blend_equation_advanced` 88/88、`gpu_shader5` 22/22、`texture_view` 7/7，原生 Panfrost `ssbo.atomic` 48/48）全部 PASS，0 硬件故障。
+3. **系统安装态直跑验证（无 `LD_LIBRARY_PATH` / ICD 覆盖）**：`pan-kmod-host` + `panfrost` 单元测试 99/99 PASS；`vulkaninfo` 命中 Mali-G925 Vulkan 1.4；`eglinfo` 命中 Zink GL 4.6 / GLES 3.2 与原生 Panfrost GL 3.3 / GLES 3.1；完整 13 场景 headless `vkmark`（800×600，`auto`）：Bifrost **19,399** / KRAID **21,177**（+9.2%，`cube` 32,003 FPS，`effect2d blur` +19.6%）；CTS 冒烟（PanVK `subgroups.basic` 21/21，Zink `geometry_shader` 133/133、`blend_equation_advanced` 88/88、`gpu_shader5` 22/22、`texture_view` 7/7，原生 Panfrost `ssbo.atomic` 48/48）全部 PASS，0 硬件故障。
 
 ---
 
