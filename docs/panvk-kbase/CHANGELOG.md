@@ -13,8 +13,23 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1)
 ```
+
+---
+
+## `20261208-1` (`857c8d7b…` · Full-stack `main` merge of `panfrost-g925-gl` · `b3f0e42..18bb4a0`)
+
+- **Merged `panfrost-g925-gl` (and `panfrost-9300`) into `main`**: Unified PanVK Vulkan 1.4, Zink OpenGL 4.6 / GLES 3.2 (default), and opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`, `PAN_MESA_DEBUG=gl3`) on `main`, with `./build.sh --profile full` and CI `full-o3` packaging.
+- **Native Panfrost + KRAID + OpenGL 4.6 fixes (`b01f76a..74e460e`)**: KRAID RA `force_half_regs` (32-reg cap for 1024-thread CS), `ARB_cull_distance` / `ARB_transform_feedback_overflow_query`, KRAID multi-DISCARD scheduling, EDS3 `attachment_count` & Zink/TC `storeOp` blackout fix, `point_size_mov` output base, Valhall adjacency modes, CSF reinit crash, TES `point_mode` `gl_Position`, non-layered FBO `gl_Layer`, and v11+ `flush_tiling` drain.
+- **6 CTS-driven hardware fault & compiler fixes (`eb1a07b..18bb4a0`)**:
+  - `eb1a07b`: Guard `gs_compact` v1/v2 global loads with `nir_push_if` (fixes OOB read GPU fault in `KHR-GL46.geometry_shader.*`: 133/133 PASS).
+  - `47dd195`: Track `fn_set_fbds_provoking_vertex` `dump_region_size` on `PANVK_SUBQUEUE_FRAGMENT` (fixes CSF VA `0x0` write fault in `KHR-GL46.blend_equation_advanced.*`: 88/88 PASS).
+  - `71d19c8`: Enforce Valhall FAU slot and bandwidth limits in `kraid/legalize.rs` `legalize_message()` (fixes illegal dual-uniform-slot `LD_PKA` in `KHR-GL46.texture_view.view_sampling`).
+  - `a11dc92`: Run TES compute shader when `rasterizerDiscardEnable` is set and TES writes global memory (fixes `KHR-GL46.shader_image_load_store.basic-allTargets-loadStoreTES`).
+  - `8efdb83`: Bridge `VERTEX_SHADER -> COMPUTE_SHADER` barriers for compute-emulated VS/XFB/GS/Tess/non-solid-poly draws and map TCS/TES/GS subqueue stages (fixes `KHR-GL46.gpu_shader5.*` 22/22 PASS and `KHR-GL46.texture_view.*` 7/7 PASS).
+  - `18bb4a0`: Clamp Zink 3D/cube/array texture limits to 16K so `pipe_resource::array_size` (`uint16_t`) and `pipe_box::z/depth` (`int16_t`) cannot overflow (fixes `tb0`/`tb1` writeback page fault in `KHR-GL46.direct_state_access.framebuffers_texture_layer_attachment`).
+- **Verification (system-installed `-O3 + KRAID` full stack, no `LD_LIBRARY_PATH` overrides)**: `pan-kmod-host` + `panfrost` unit tests 99/99 PASS; `dEQP-VK.subgroups.basic.*` 21/21 PASS; `KHR-GL46.geometry_shader.*` 133/133, `blend_equation_advanced.*` 88/88, `gpu_shader5.*` 22/22, `texture_view.*` 7/7 PASS; native Panfrost `dEQP-GLES31.functional.ssbo.atomic.*` 48/48 PASS; 0 GPU faults.
 
 ---
 

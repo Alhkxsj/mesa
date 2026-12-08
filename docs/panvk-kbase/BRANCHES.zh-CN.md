@@ -8,8 +8,8 @@
 
 | 分支 | 维护者 | 目标用户态 | 目标硬件 | 说明 |
 |---|---|---|---|---|
-| `main` | [@Alhkxsj](https://github.com/Alhkxsj) | Linux arm64 glibc（Debian 13 chroot / 容器） | 主目标：Mali-G925 MC12（天玑 9400+，r49p1）；运行时兼容 Mali-G720 MC12（天玑 9300+，r44） | 主开发与发布分支（PanVK Vulkan 1.4 + Zink OpenGL 4.6）。包含 195 项设备扩展、KRAID Rust 编译器、BVH4/HPLOC/Refit 光追、BC1–BC7 解码、Batch 1–2、12 桶 BO 缓存、Zink 板块 A/B 与 `panvk-kbase-powerd`。 |
-| `panfrost-g925-gl` | [@Alhkxsj](https://github.com/Alhkxsj) | Linux arm64 glibc（Debian 13 chroot / 容器） | Mali-G925 MC12（天玑 9400+，MT6991，r49p1）与 Mali-G720 MC12 | **Mali-G925 全栈整合分支（原生 Gallium Panfrost + Zink + PanVK + KRAID）**。在 `main` 基础上合并 `panfrost-9300`、合入 `b0560d0`（EDS3 与 Zink/TC `storeOp` 修复）、在 KRAID 寄存器分配中落地 `force_half_regs`（1024-thread CS 32 寄存器上限），并提供 `./build.sh --profile full` 与 CI `full-o3` 打包。默认仍走 Zink，通过 `MESA_LOADER_DRIVER_OVERRIDE=panfrost` 按需启用原生 Panfrost（`PAN_MESA_DEBUG=gl3` 暴露 GL 3.3 + GL 4.3–4.6 扩展）。 |
+| `main` | [@Alhkxsj](https://github.com/Alhkxsj) | Linux arm64 glibc（Debian 13 chroot / 容器） | 主目标：Mali-G925 MC12（天玑 9400+，r49p1）；运行时兼容 Mali-G720 MC12（天玑 9300+，r44） | 主开发与发布全栈分支（PanVK Vulkan 1.4 + Zink OpenGL 4.6 默认 + 原生 Gallium Panfrost OpenGL/GLES 通过 `MESA_LOADER_DRIVER_OVERRIDE=panfrost` 按需启用）。包含 195 项设备扩展、KRAID Rust 编译器（含 `force_half_regs` 与 FAU 消息指令合法化）、BVH4/HPLOC/Refit 光追、BC1–BC7 解码、Batch 1–2、12 桶 BO 缓存、Zink 板块 A/B、`./build.sh --profile full`、CI `full-o3` 打包与 `panvk-kbase-powerd`。 |
+| `panfrost-g925-gl` | [@Alhkxsj](https://github.com/Alhkxsj) | Linux arm64 glibc（Debian 13 chroot / 容器） | Mali-G925 MC12（天玑 9400+，MT6991，r49p1）与 Mali-G720 MC12 | Mali-G925 全栈整合分支——**已在 `20261208-1` 快进合入 `main`**，保留分支指针兼容既有本地克隆。 |
 | `panfrost-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Linux arm64 glibc（Debian / Anland） | Mali-G720 MC12（天玑 9300+，MT6989，r44） | **原生 Gallium Panfrost OpenGL 4.6 on `mali_kbase` CSF** 分支。在持续同步 `main` 的基础上，直接为原生 Panfrost 驱动解锁 OpenGL 4.3–4.6（`ARB_base_instance`、`ARB_shader_draw_parameters`、SoftFP64 `ARB_gpu_shader_fp64`/`ARB_vertex_attrib_64bit`、`ARB_query_buffer_object`、1024-thread CS、多核 `OCCLUSION_PREDICATE` 修复、原生 Panfrost `powerd` 遥测与纯 tile-writeback 批优化）。 |
 | `dimensity-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Linux arm64 glibc（Debian / Anland） | Mali-G720 MC12（天玑 9300+，MT6989，r44 / UAPI 1.21） | 天玑 9300+ PanVK 适配与调优分支。通用改动（G720 ID、r44 UAPI 与 KCPU fence 兼容、SLC、DVFS、WFE/ISB 自旋、64-bit split 去重等）均已合入 `main`；分支仅保留少量 9300 专属实验开关（如 `PANVK_FORCE_BC`）。 |
 | `termux` | [@Alhkxsj](https://github.com/Alhkxsj) | Android Termux 原生（Bionic libc，非 chroot） | Mali-G925 MC12 | 基于 `20261203-5`（`ccb8bdf`）叠加 Bionic 兼容补丁（`6ef838e`，移除 glibc 依赖、适配 Termux 与 `adpkg`）。尚未同步 `main` 后续的 KRAID、Batch 1–3 与 `powerd`。 |
@@ -24,8 +24,7 @@
 
 ## 3. 分支选择
 
-- **Debian / Ubuntu arm64（glibc chroot / 容器，PanVK Vulkan 1.4 + Zink GL 4.6）**：无论天玑 9400/9400+（G925）还是天玑 9300/9300+（G720），直接使用 `main`。
-- **天玑 9400/9400+（G925）全栈（原生 Gallium Panfrost + Zink + PanVK + KRAID）**：使用 `panfrost-g925-gl`（`./build.sh --profile full`）。
+- **Debian / Ubuntu arm64（glibc chroot / 容器，全栈：PanVK Vulkan 1.4 + Zink GL 4.6 + 原生 Gallium Panfrost）**：无论天玑 9400/9400+（G925）还是天玑 9300/9300+（G720），直接使用 `main`（`./build.sh --profile full`）；`panfrost-g925-gl` 已合入 `main`。
 - **天玑 9300/9300+ 原生 Gallium Panfrost OpenGL 4.6（不走 Zink）**：使用 `panfrost-9300`。
 - **仅复现 9300 历史实验开关（如 `PANVK_FORCE_BC`）**：参考 `dimensity-9300`。
 - **Android Termux 原生（Bionic，非 chroot）**：使用 `termux`。若要在 Bionic 上用最新的 `main` 特性，需要另建分支把 `6ef838e` rebase 到 `main` HEAD 并重新验证 Bionic 编译。

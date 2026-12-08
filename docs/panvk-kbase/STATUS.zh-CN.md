@@ -8,29 +8,22 @@
 
 ## 1. 当前版本状态
 
-### 1.1 系统已安装版本（`20261207-1`）
+### 1.1 系统已安装版本（`20261208-1`）
 
 | 项目 | 当前值 |
 |---|---|
-| Debian 安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261207-1`（`arm64`，`hold ok installed`，CI Run `47692964589`） |
+| Debian 安装包 | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1`（`arm64`，`hold ok installed`，基于 `18bb4a0` 本地全栈 `-O3 + KRAID` 构建） |
 | APT 防覆盖锁定 | `apt-mark hold mesa-panvk-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
-| 性能版驱动（`-O3` + KRAID） | `25ff13ae7ecddcbe7f2b5fa5e0d2b4cb87fb130c4f5d1c9d2a530dfeab5bc173`（39,096,968 B） |
-| 调试版驱动（`-O0` + KRAID） | `58b92fc896d4be8b74acae151032c1c19c30116c7cf8c530a4a34a4911ace071`（182,895,968 B） |
-| 功耗仲裁器（`panvk-kbase-powerd`） | `0a36c3bed00a0f4f5b2e2aac17bf23f02167070c85144d76320bf6193e94279f`（89,368 B，仅依赖 `libc.so.6`） |
-| 同期 Zink / EGL / GLX（`-O3`） | `libgallium-26.3.0-devel.so`（`e60d2430…`，含板块 A UMA BO shadowing 与板块 B EDS3/GPL/optimal_keys）、`libEGL_mesa.so.0.0.0`（`57e5182c…`）、`libGLX_mesa.so.0.0.0`（`3427bc13…`）、`dri/libdril_dri.so`（`44efc5a9…`） |
+| 性能版驱动（`-O3` + KRAID，stripped） | `857c8d7bbb3f47c471f5e75092406403e761647a83b8804fa38c2125ba11f9d7`（27,696,704 B） |
+| 功耗仲裁器（`panvk-kbase-powerd`） | `8862053af80fb20d150f594518b0ee52a6bdc9ce2025cf3db022644adebd3ce1`（89,208 B） |
+| 同期 Gallium Panfrost + Zink / EGL / GLX / GBM（`-O3` + KRAID，stripped） | `libgallium-26.3.0-devel.so`（`c8c2a199…`，33,777,792 B）、`dri/libdril_dri.so`（`161f66ba…`，`panfrost_dri.so` 与 `zink_dri.so` 均已软链）、`libEGL_mesa.so.0.0.0`（`6026760c…`）、`libGLX_mesa.so.0.0.0`（`a6fcf20c…`）、`libgbm.so.1.0.0`（`269c53df…`） |
 | 首代冻结件（不覆盖） | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895`（`$WORKSPACE/mesa-port-backups/release/frozen/`） |
 
-### 1.2 相对 `20261206-9` 的新增内容（已随 `20261207-1` 发布）
+### 1.2 相对 `20261207-1` 的新增内容（已随 `20261208-1` 发布）
 
-在 `20261206-9` 之后，`main` 新增了 3 组已通过真机与 CTS 验收的提交：
-
-1. **Draw / Dispatch 热路径与 Compute WLS 复用（`6a49367`）**：`CmdPushConstants2KHR` 字节比较早退、重复管线/描述符绑定跳过、Compute WLS 小尺寸复用。
-2. **KRAID Valhall 编译器优化（`2b229dd`）**：补齐 Valhall NIR 优化、全局 CFG scoreboard（`assign_sb`）、32-reg 重算与 helper discard。
-3. **纯 GPU 光追升级至 BVH4 + HPLOC + 64-bit Morton + BLAS Refit（`050ab38`，`panvk-bvh-v2`）**：
-   - 128B 4 叉 AoS BVH4、CSF 逐层无锁 SAH 折叠（额外 build scratch 为 0）、`hploc_internal.comp` 越界与共享内存屏障修复、`>4096` 叶子/非快建 TLAS 启用 64-bit Morton；
-   - 无锁自底向上 BLAS Refit（`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`，`has_update = true`）；
-   - 配对 128-bit AoS 流式遍历 + 6-CAS 稳定排序 + 16 槽短栈 + cull flags / `inv_cull_mask` 剪枝 + 单 `rcp_det` Woop 求交；
-   - 修复 `kraid/spill.rs` 中溢出 `PhiDst` 边拷贝缺少 `edge_temp_bytes` 余量导致的寄存器上限 panic。
+1. **`panfrost-g925-gl` 全栈合并回 `main`**：在保留 PanVK Vulkan 1.4 与默认 Zink OpenGL 4.6 / GLES 3.2 的同时，把按需启用的原生 Gallium Panfrost OpenGL/GLES（`MESA_LOADER_DRIVER_OVERRIDE=panfrost`、`PAN_MESA_DEBUG=gl3`）、KRAID `force_half_regs`、`./build.sh --profile full` 与 CI `full-o3` 打包统一收口到 `main`。
+2. **6 项 CTS 驱动与编译器修复（`eb1a07b..18bb4a0`）**：`gs_compact` 越界加载保护（`geometry_shader.*` 133/133）、`fn_set_fbds_provoking_vertex` 归属 FRAGMENT 子队列（`blend_equation_advanced.*` 88/88）、KRAID `legalize_message()` FAU 合法化（`texture_view.view_sampling`）、`rasterizerDiscardEnable` 下 TES 计算写全局内存（`loadStoreTES`）、`VT -> COMPUTE` 跨子队列屏障与 TCS/TES/GS stage 映射（`gpu_shader5.*` 22/22、`texture_view.*` 7/7）、Zink 16K 纹理上限钳制（`direct_state_access.framebuffers_texture_layer_attachment`）。
+3. **系统安装态直跑验证（无 `LD_LIBRARY_PATH` / ICD 覆盖）**：`pan-kmod-host` + `panfrost` 单元测试 99/99 PASS；`vulkaninfo` 命中 Mali-G925 Vulkan 1.4；`eglinfo` 命中 Zink GL 4.6 / GLES 3.2 与原生 Panfrost GL 3.3 / GLES 3.1；CTS 冒烟（PanVK `subgroups.basic` 21/21，Zink `geometry_shader` 133/133、`blend_equation_advanced` 88/88、`gpu_shader5` 22/22、`texture_view` 7/7，原生 Panfrost `ssbo.atomic` 48/48）全部 PASS，0 硬件故障。
 
 ---
 
