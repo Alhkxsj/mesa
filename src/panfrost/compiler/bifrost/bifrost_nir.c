@@ -1356,6 +1356,7 @@ struct kraid_hsr_scan_state {
    bool seen_varying;
    bool seen_wait_or_tile;
    bool seen_atest_or_zs;
+   bool seen_quad_op;
 };
 
 static bool
@@ -1365,7 +1366,11 @@ kraid_hsr_scan_instr(nir_builder *b, nir_instr *instr, void *data)
    struct pan_shader_info *info = st->info;
 
    if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
       st->seen_wait_or_tile = true;
+      if (nir_tex_instr_has_implicit_derivative(tex) ||
+          tex->op == nir_texop_gradient_pan)
+         st->seen_quad_op = true;
       return false;
    }
 
@@ -1432,6 +1437,19 @@ kraid_hsr_scan_instr(nir_builder *b, nir_instr *instr, void *data)
       if (st->seen_wait_or_tile)
          info->fs.hsr.wait_or_tile_access_before_atest_zsemit = true;
       break;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      st->seen_quad_op = true;
+      break;
    default:
       break;
    }
@@ -1451,6 +1469,7 @@ kraid_gather_hsr_info_nir(nir_shader *nir, struct pan_shader_info *info)
 
    if (nir->info.outputs_read != 0)
       info->fs.hsr.ld_tile = true;
+   info->fs.hsr.ld_tile_quad_op = info->fs.hsr.ld_tile && st.seen_quad_op;
 
    const bool has_zs_emit =
       (nir->info.outputs_written &

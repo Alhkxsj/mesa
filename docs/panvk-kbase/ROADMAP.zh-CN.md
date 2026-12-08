@@ -25,17 +25,17 @@
 
 综合审计了骁龙 **Turnip**（`freedreno/vulkan`）、苹果 **Honeykrisp**（`asahi/vulkan`）、树莓派 **V3DV**（`broadcom/vulkan`）、**PowerVR**（`imagination/vulkan`）与 **NVK/NAK** 中适用于 Mali-G925（纯硬件 TBDR + CSF 三子队列 + KRAID）的优化项，按优先级与周期排序如下：
 
-| 优先级 | 计划项 | 借鉴来源 | 为什么值得做（源码已核实） | 预估周期 |
-|---:|---|---|---|---|
-| **P1** | **AFBC 保活与命中率审计（含 `EXT_host_image_copy` / Zink `STORAGE_BIT`）+ AFRC 评估** | 骁龙 Turnip（UBWC 保活） | [panvk_image.c](../../src/panfrost/vulkan/panvk_image.c) 遇到 `STORAGE_BIT` / `HOST_TRANSFER_BIT` 直接关掉 AFBC；需核查 Zink 与 `optimalDeviceAccess` 是否导致 FBO/纹理静默退回非压缩，并评估 G925 v13 硬件 AFRC（[pan_afrc.h](../../src/panfrost/lib/pan_afrc.h)）用于只读纹理。 | 短（数小时） |
-| **P1** | **回迁 `!47040`（`simplify push sets`）+ `CmdBindDescriptorSets2` 脏位去重** | 骁龙 Turnip（Draw-State 分组与去重） | [panvk_vX_cmd_desc_state.c](../../src/panfrost/vulkan/panvk_vX_cmd_desc_state.c) 仍有 `TODO: Invalidate only if the shader tables are disturbed`；结合上游 `!47040` 可直接压低高 DrawCall（Zink / DXVK / 游戏）CPU 开销。 | 短（1–2 小时） |
-| **P1** | **磁盘着色器缓存命中率与 GPL 热启动实测** | Turnip / Honeykrisp 缓存实践 | `panvk_physical_device.c` 已为 kbase 接通 `disk_cache`（区分 KRAID/Bifrost），需在 Zink `glmark2` / Godot 上实测冷热启动命中率，确认编译停顿归零。 | 短（1 小时） |
-| **P2** | **CSF 三子队列并行度 & CPU-GPU 同步气泡审计** | Turnip（并发 Binning / 非阻塞队列） | 排查真实负载里残留的同步等待（`vkDeviceWaitIdle`、Zink `flush_batch(wait=true)`）及把 `COMPUTE` 与 `VT`/`FRAGMENT` 强行串行化的多余 Barrier，并分离原生 Vulkan / Zink / 原生 Panfrost 帧时瓶颈。 | 短（半天） |
-| **P2** | **KRAID 编译器深挖：`reswizzle` + `VAR_TEX`（`opt_var.rs`）覆盖扩展** | NVK/NAK + Turnip `tex_prefetch` | 核查 `jekstrand/kraid/reswizzle`（消减半精度向量 `MOV`）及 `opt_var.rs` 融合 `LD_VAR + TEX → VAR_TEX` 的命中率，继续压低指令数与寄存器压力。 | 短（半天） |
-| **P2** | **`LD_TILE` 下放宽 HSR/Early-ZS 限制 & 空 Render Pass 核查** | V3DV / Honeykrisp（纯 TBDR 实践） | [panvk_vX_cmd_draw.c](../../src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c) 中 `LD_TILE` 保守限制了 HSR/Early-ZS（代码自带 `FUTURE` 注释），同时核查 0 Draw 纯 Clear Render Pass 是否彻底零 Tiler 开销。 | 短（数小时） |
-| **P3** | **非固定功能混合内联（Inline Blend Shader）** | Honeykrisp + PanVK 上游实验 | 将常用软件混合逻辑内联进 FS，消除独立 Blend Shader 跳转与寄存器保存开销（对双源混合/逻辑运算/混合格式有效）。 | 中（1–2 天） |
-| **P3** | **Compute 路径 Clear/Copy 异步化 & 同 FBO 连续 Render Pass 合并** | Turnip `tu_clear_blit` + Honeykrisp `merge_control_streams` | 减少 Copy/Clear 抢占图形 Tiler，以及减少 Zink/延迟渲染频繁切分 Render Pass 造成的 Tile Buffer 反复写回/重载。 | 中（数天） |
-| **P3** | **原生 Gallium Panfrost 轻量扩展补齐（可选）** | 上游 Panfrost | 仅补百行级小扩展（如 `GL_EXT_YUV_target`、`ARB_draw_buffers_blend`、`ARB_sample_shading`）；不做 1,500–2,500 行的 Compute GS/Tess（桌面 GL 4.6 由默认 Zink 覆盖）。 | 短（按需单项） |
+| 优先级 | 计划项 | 状态 | 借鉴来源 | 结果 / 源码核实 | 预估周期 |
+|---:|---|---|---|---|---|
+| **P1** | **磁盘着色器缓存命中率与 GPL 热启动实测** | **已完成** | Turnip / Honeykrisp | 实测原生 PanVK（`vkmark`）首轮热启动 **100%**（28/28）；Zink GL 4.6（已开 GPL）热启动下 PanVK 缓存 **100%**（`gpu_shader5` 98/98，-26.2%；`geometry_shader` 556/556，-43.7%）。 | 已完结 |
+| **P1** | **回迁 `!47040`（`simplify push sets`）+ 描述符脏位去重** | **已完成** | 骁龙 Turnip（Draw-State 去重） | 回迁 `bd1ca50`+`d584545`（14 文件净减 ~200 行，Push Descriptor 直写 GPU 池，零 CPU 暂存拷贝），并将 `CmdSetDescriptorBufferOffsets2EXT` / 嵌入式采样器 / FAU Push-UBO 统一接入按 Set 粒度的 `CSF_DESC_DIRTY`（CTS 194/194 PASS）。 | 已完结 |
+| **P1** | **AFBC 保活与命中率审计（含 `EXT_host_image_copy`）+ AFRC 评估** | **已完成** | 骁龙 Turnip（UBWC 保活） | 实机探针揪出双平面 `VK_FORMAT_D32_SFLOAT_S8_UINT` 误用单平面检查导致 `optimalDeviceAccess=TRUE`，使 Zink 给所有 `D32S8` FBO 附带 `HOST_TRANSFER_BIT` 而静默丢掉 AFBC；已修复 [panvk_physical_device.c](../../src/panfrost/vulkan/panvk_physical_device.c) 并为 `STORAGE_BIT`/VRS 保留高速主机拷贝（CTS 456/456 PASS）。AFRC 属有损固定压缩率，需应用显式申请，不静默启用。 | 已完结 |
+| **P2** | **`LD_TILE` 下放宽 HSR/Early-ZS 限制 & 空 Render Pass 核查** | **已完成** | V3DV / Honeykrisp（纯 TBDR） | 确认 0 Draw 纯 Clear Render Pass 在 CSF 已零 Tiler 开销；在 Bifrost/KRAID 新增 `ld_tile_quad_op` 精确判定，放宽 [panvk_vX_cmd_draw.c](../../src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c) 中无 `CLPER`/隐式导数纹理的 `LD_TILE` 对 `hsr_can_be_culled` 的限制（KRAID+Bifrost `local_read` + `input_output` 144/144 PASS）。 | 已完结 |
+| **P2** | **CSF 三子队列并行度 & CPU-GPU 同步气泡审计** | 待办 | Turnip（并发 Binning / 非阻塞队列） | 排查真实负载里残留的同步等待（`vkDeviceWaitIdle`、Zink `flush_batch(wait=true)`）及把 `COMPUTE` 与 `VT`/`FRAGMENT` 强行串行化的多余 Barrier。 | 短（半天） |
+| **P2** | **KRAID 编译器深挖：`reswizzle` + `VAR_TEX`（`opt_var.rs`）覆盖扩展** | 待办 | NVK/NAK + Turnip `tex_prefetch` | 核查 `jekstrand/kraid/reswizzle`（消减半精度向量 `MOV`）及 `opt_var.rs` 融合 `LD_VAR + TEX → VAR_TEX` 的命中率。 | 短（半天） |
+| **P3** | **非固定功能混合内联（Inline Blend Shader）** | 待办 | Honeykrisp + PanVK 上游实验 | 将常用软件混合逻辑内联进 FS，消除独立 Blend Shader 跳转与寄存器保存开销。 | 中（1–2 天） |
+| **P3** | **Compute 路径 Clear/Copy 异步化 & 同 FBO 连续 Render Pass 合并** | 待办 | Turnip `tu_clear_blit` + Honeykrisp `merge_control_streams` | 减少 Copy/Clear 抢占图形 Tiler，以及减少频繁切分 Render Pass 造成的 Tile Buffer 反复写回/重载。 | 中（数天） |
+| **P3** | **原生 Gallium Panfrost 轻量扩展补齐（可选）** | 待办 | 上游 Panfrost | 仅补百行级小扩展（如 `GL_EXT_YUV_target`、`ARB_draw_buffers_blend`、`ARB_sample_shading`）；不做 1,500–2,500 行的 Compute GS/Tess。 | 短（按需单项） |
 
 > **已核实排除（不列入计划）**：① 骁龙 Turnip 的 `GMEM ↔ Sysmem` 动态切换（Mali-G925 为纯硬件 TBDR，硅片无 Sysmem 立即渲染模式；Mali 侧对应项 Tile CRC / Preload skip 均已落地）；② Turnip `VPC` 缓存组（Adreno 专属硬件）；③ “补着色器缓存 / 修复 Zink 间接绘制退化 CPU”（本 fork 基于 Mesa 26.3+，两者均已具备且硬件原生支持 `multiDrawIndirect` / `VK_KHR_draw_indirect_count`）；④ 骁龙 Freedreno 的硬件 GS/Tess（硅片自带硬件单元，无 Compute 模拟代码可借）。
 

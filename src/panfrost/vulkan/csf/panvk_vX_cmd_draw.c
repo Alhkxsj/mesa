@@ -828,32 +828,14 @@ static VkResult
 prepare_descs(struct panvk_cmd_buffer *cmdbuf,
               const struct panvk_draw_info *draw)
 {
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
    const struct panvk_shader *tcs = cmdbuf->state.gfx.tcs.shader;
    const struct panvk_shader *tes = cmdbuf->state.gfx.tes.shader;
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_shader *fs = get_fs(cmdbuf);
    struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    VkResult result;
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) ||
-       gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, TCS) ||
-       gfx_state_dirty(cmdbuf, TES) ||
-       gfx_state_dirty(cmdbuf, GS) ||
-       fs_user_dirty(cmdbuf)) {
-      uint32_t used_set_mask = vs->desc_info.used_set_mask;
-      used_set_mask |= tcs ? tcs->desc_info.used_set_mask : 0;
-      used_set_mask |= tes ? tes->desc_info.used_set_mask : 0;
-      used_set_mask |= gs ? gs->desc_info.used_set_mask : 0;
-      used_set_mask |= fs ? fs->desc_info.used_set_mask : 0;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   desc_state->push_set.consumed = true;
 
    result = prepare_vs_desc(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -2631,15 +2613,9 @@ panvk_per_arch(cmd_emit_fau_push_ubos)(
       const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[u];
       uint64_t desc_gpu = 0;
 
-      const struct panvk_descriptor_set *set = desc_state->sets[pu->set];
-      if (set && set->descs.dev) {
-         desc_gpu =
-            set->descs.dev + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
-      } else if (desc_state->active_model == PANVK_DESCRIPTOR_MODEL_BUFFERS) {
-         uint64_t base = desc_state->descriptor_buffers[pu->set].dev_addr;
-         if (base)
-            desc_gpu = base + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
-      }
+      uint64_t base = desc_state->user_descriptor_tables[pu->set].dev_addr;
+      if (base)
+         desc_gpu = base + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
 
       if (desc_gpu) {
          cs_move64_to(b, desc_addr, desc_gpu);
@@ -3236,14 +3212,14 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
 
          /* HSR can_be_culled
             * - FUTURE: We could allow write-only side effects.
-            * - FUTURE: we could allow any LD_TILE that's not used in CLPER or
-            *   tex_lod operations. */
+            * - Allow LD_TILE unless the shader also performs quad-wide
+            *   CLPER / derivative / implicit-LOD texture ops. */
          bool late_zs = out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE;
          cfg.hsr_can_be_culled =
             !fs->info.fs.sidefx &&
             !fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit &&
             !fs->info.fs.hsr.rasterizer_coverage_read &&
-            !fs->info.fs.hsr.ld_tile &&
+            !fs->info.fs.hsr.ld_tile_quad_op &&
             !fs->info.fs.hsr.centroid_interpolation &&
             (!shader_modifies_coverage || !cfg.z_write_or_stencil ||
                late_zs);
@@ -10915,10 +10891,6 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
    const struct panvk_shader_variant *vs =
       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
    const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
-   const struct panvk_shader_desc_info *vs_desc_info =
-      &cmdbuf->state.gfx.vs.shader->desc_info;
-   const struct panvk_shader_desc_info *fs_desc_info =
-      fs ? &cmdbuf->state.gfx.fs.shader->desc_info : 0;
    const bool depth_write_enable =
       cmdbuf->vk.dynamic_graphics_state.ds.depth.write_enable;
    const bool fixed_func_depth_write =
@@ -10937,17 +10909,8 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
          return;
    }
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, FS)) {
-      uint32_t used_set_mask =
-         vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
-      struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+   desc_state->push_set.consumed = true;
 
    result = prepare_fs_desc(cmdbuf);
    if (result != VK_SUCCESS)

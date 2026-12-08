@@ -1708,8 +1708,6 @@ panvk_physical_device_can_use_afbc(const struct panvk_physical_device *pdev,
                                    VkImageTiling tiling,
                                    VkImageCompressionFlagsEXT compr_flags)
 {
-   enum pipe_format pfmt = vk_format_to_pipe_format(format);
-
    /* The application asked for an uncompressed image. */
    if (compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT)
       return false;
@@ -1718,11 +1716,38 @@ panvk_physical_device_can_use_afbc(const struct panvk_physical_device *pdev,
        type == VK_IMAGE_TYPE_1D || !pan_query_afbc(&pdev->kmod.dev->props))
       return false;
 
+   const unsigned arch = pan_arch(pdev->kmod.dev->props.gpu_id);
+   enum pipe_format pfmts[2];
+   unsigned plane_count = 1;
+
+   if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      pfmts[0] = PIPE_FORMAT_Z32_FLOAT;
+      pfmts[1] = PIPE_FORMAT_S8_UINT;
+      plane_count = 2;
+   } else if (format == VK_FORMAT_D24_UNORM_S8_UINT && arch >= 9) {
+      pfmts[0] = PIPE_FORMAT_Z24_UNORM_PACKED;
+      pfmts[1] = PIPE_FORMAT_S8_UINT;
+      plane_count = 2;
+   } else if (format == VK_FORMAT_X8_D24_UNORM_PACK32 && arch >= 9) {
+      pfmts[0] = PIPE_FORMAT_Z24_UNORM_PACKED;
+   } else {
+      pfmts[0] = vk_format_to_pipe_format(format);
+   }
+
    PAN_SUPPORTED_MODIFIERS(supported);
    for (unsigned i = 0; i < ARRAY_SIZE(supported); i++) {
-      if (drm_is_afbc(supported[i]) &&
-          pan_image_test_modifier_with_format(&pdev->kmod.dev->props,
-                                              supported[i], pfmt))
+      if (!drm_is_afbc(supported[i]))
+         continue;
+
+      bool all_supported = true;
+      for (unsigned p = 0; p < plane_count; p++) {
+         if (!pan_image_test_modifier_with_format(&pdev->kmod.dev->props,
+                                                  supported[i], pfmts[p])) {
+            all_supported = false;
+            break;
+         }
+      }
+      if (all_supported)
          return true;
    }
 
@@ -1851,10 +1876,17 @@ panvk_GetPhysicalDeviceImageFormatProperties2(
    if (hic_props) {
       /* We don't support AFBC for images used for host transfer. So, if an
        * image could have been tiled as AFBC if it weren't for host transfer,
-       * report suboptimal access. */
-      hic_props->optimalDeviceAccess = !panvk_physical_device_can_use_afbc(
-         physical_device, base_info->format, base_info->type,
-         base_info->tiling, compr_flags);
+       * report suboptimal access. If usage already disables AFBC (e.g.
+       * STORAGE_BIT or VRS attachment), host transfer causes no extra loss. */
+      const bool usage_forbids_afbc =
+         (base_info->usage &
+          (VK_IMAGE_USAGE_STORAGE_BIT |
+           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)) != 0;
+      hic_props->optimalDeviceAccess =
+         usage_forbids_afbc ||
+         !panvk_physical_device_can_use_afbc(
+            physical_device, base_info->format, base_info->type,
+            base_info->tiling, compr_flags);
 
       /* FIXME: we only support host transfer with certain modifiers and for now
        * there's no easy way to know whether the presence of HOST_TRANSFER will

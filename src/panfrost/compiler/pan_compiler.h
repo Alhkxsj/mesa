@@ -455,6 +455,7 @@ struct pan_shader_info {
          bool untyped_color_outputs;
          struct {
             bool ld_tile;
+            bool ld_tile_quad_op;
             bool wait_or_tile_access_before_atest_zsemit;
             bool rasterizer_coverage_read;
             bool centroid_interpolation;
