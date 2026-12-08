@@ -3609,6 +3609,30 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       }
    }
 
+   /* On PanVK UMA (e.g. Mali kbase without global IO coherency), memoryTypes
+    * intentionally lists HOST_COHERENT (uncached WC) before HOST_CACHED (WB)
+    * for buggy Vulkan apps that omit flush/invalidate calls. Zink tracks
+    * obj->coherent accurately and always issues scoped Flush/Invalidate ranges,
+    * while coherent/persistent buffers route to ZINK_HEAP_HOST_VISIBLE_COHERENT.
+    * Prefer HOST_CACHED first in ZINK_HEAP_DEVICE_LOCAL_VISIBLE to avoid slow
+    * ARM64 CPU reads from WC memory during buffer shadowing and readbacks. */
+   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK &&
+       !debug_get_bool_option("ZINK_NO_PANVK_CACHED_VRAM", false)) {
+      uint8_t *vis = screen->heap_map[ZINK_HEAP_DEVICE_LOCAL_VISIBLE];
+      unsigned n = screen->heap_count[ZINK_HEAP_DEVICE_LOCAL_VISIBLE];
+      uint8_t ordered[VK_MAX_MEMORY_TYPES];
+      unsigned out = 0;
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned k = 0; k < n; k++) {
+            bool cached = (screen->info.mem_props.memoryTypes[vis[k]].propertyFlags &
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            if ((pass == 0) == cached)
+               ordered[out++] = vis[k];
+         }
+      }
+      memcpy(vis, ordered, out);
+   }
+
    bool maybe_has_rebar = true;
    /* iterate again to check for missing heaps */
    for (enum zink_heap i = 0; i < ZINK_HEAP_MAX; i++) {

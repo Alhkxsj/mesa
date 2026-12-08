@@ -1075,7 +1075,8 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
    mai.pNext = NULL;
    mai.allocationSize = reqs->size;
    enum zink_heap heap = zink_heap_from_domain_flags(alloc_info->flags, alloc_info->aflags);
-   if (templ->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) {
+   if ((templ->flags & (PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_PERSISTENT)) ||
+       (templ->bind & ZINK_BIND_DESCRIPTOR)) {
       if (!(vk_domain_from_heap(heap) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
          heap = zink_heap_from_domain_flags(alloc_info->flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc_info->aflags);
    }
@@ -2717,8 +2718,8 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
       return false;
 
    if (dst->base.b.target != PIPE_BUFFER || src->base.b.target != PIPE_BUFFER ||
-       !dst->obj->host_visible || !dst->obj->coherent || !dst->obj->bo ||
-       !src->obj->host_visible || !src->obj->coherent || !src->obj->bo)
+       !dst->obj->host_visible || !dst->obj->bo ||
+       !src->obj->host_visible || !src->obj->bo)
       return false;
 
    /* Never CPU-read from uncached Write-Combined (WC) memory on ARM64. */
@@ -2774,6 +2775,13 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
    }
 
    memcpy(dst_ptr, src_base + src_offset, size);
+   if (!dst->obj->coherent) {
+      VkMappedMemoryRange fl =
+         zink_resource_init_mem_range(screen, dst->obj,
+                                      dst->obj->offset + dst_offset, size);
+      if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &fl) != VK_SUCCESS)
+         mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
+   }
    zink_bo_unmap(screen, src->obj->bo);
    zink_bo_unmap(screen, dst->obj->bo);
 
@@ -3682,10 +3690,26 @@ static void
 do_unmap_clientptr_resource(struct zink_screen *screen, struct zink_transfer *trans);
 
 static void
-transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
+do_transfer_unmap(struct zink_screen *screen, struct zink_transfer *trans)
+{
+   struct zink_resource *res = zink_resource(trans->staging_res);
+   if (!res)
+      res = zink_resource(trans->base.b.resource);
+
+   if (res->base.b.clientptr_heap) {
+      /* unmap_clientptr_range must be called before unmap */
+      assert(!trans->clientptr);
+      return;
+   }
+
+   unmap_resource(screen, res);
+}
+
+static void
+transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans, bool unmap)
 {
    struct zink_context *ctx = zink_context(pctx);
-   struct zink_screen *screen = zink_screen(pctx->screen);
+   struct zink_screen *screen = zink_screen(pctx ? pctx->screen : ptrans->resource->screen);
    struct zink_transfer *trans = (struct zink_transfer *)ptrans;
    struct zink_clientptr_heap *clientptr_heap = zink_clientptr_heap(trans->base.b.resource->clientptr_heap);
 
@@ -3710,6 +3734,11 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       zink_transfer_flush_region(pctx, ptrans, &box);
    }
 
+   /* Unmap AFTER flushing non-coherent ranges (Vulkan requires memory to be
+    * mapped during vkFlushMappedMemoryRanges). */
+   if (unmap)
+      do_transfer_unmap(screen, trans);
+
    if (trans->staging_res)
       pipe_resource_reference(&trans->staging_res, NULL);
    pipe_resource_reference(&trans->base.b.resource, NULL);
@@ -3717,50 +3746,26 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
    destroy_transfer(ctx, trans);
 }
 
-static void
-do_transfer_unmap(struct zink_screen *screen, struct zink_transfer *trans)
-{
-   struct zink_resource *res = zink_resource(trans->staging_res);
-   if (!res)
-      res = zink_resource(trans->base.b.resource);
-
-   if (res->base.b.clientptr_heap) {
-      /* unmap_clientptr_range must be called before unmap */
-      assert(!trans->clientptr);
-      return;
-   }
-
-   unmap_resource(screen, res);
-}
-
 void
 zink_screen_buffer_unmap(struct pipe_screen *pscreen, struct pipe_transfer *ptrans)
 {
-   struct zink_screen *screen = zink_screen(pscreen);
    struct zink_transfer *trans = (struct zink_transfer *)ptrans;
-   if (trans->base.b.usage & PIPE_MAP_ONCE && !trans->staging_res)
-      do_transfer_unmap(screen, trans);
-   transfer_unmap(NULL, ptrans);
+   bool unmap = (trans->base.b.usage & PIPE_MAP_ONCE) && !trans->staging_res;
+   transfer_unmap(NULL, ptrans, unmap);
 }
 
 static void
 zink_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
 {
-   struct zink_screen *screen = zink_screen(pctx->screen);
    struct zink_transfer *trans = (struct zink_transfer *)ptrans;
-   if (trans->base.b.usage & PIPE_MAP_ONCE && !trans->staging_res)
-      do_transfer_unmap(screen, trans);
-   transfer_unmap(pctx, ptrans);
+   bool unmap = (trans->base.b.usage & PIPE_MAP_ONCE) && !trans->staging_res;
+   transfer_unmap(pctx, ptrans, unmap);
 }
 
 static void
 zink_image_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
 {
-   struct zink_screen *screen = zink_screen(pctx->screen);
-   struct zink_transfer *trans = (struct zink_transfer *)ptrans;
-   if (sizeof(void*) == 4)
-      do_transfer_unmap(screen, trans);
-   transfer_unmap(pctx, ptrans);
+   transfer_unmap(pctx, ptrans, sizeof(void*) == 4);
 }
 
 static void

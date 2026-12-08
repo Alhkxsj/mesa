@@ -898,18 +898,34 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
       bool gpu_bound_spike =
          frame_spike && (loading >= 60 || c->util_ema >= 60.0);
       if (loading >= sat_thr || gpu_bound_spike) {
-         double boost = cur_f * (loading >= 95 ? 1.32 : 1.22);
-         if (boost > next_f)
-            next_f = boost;
-         c->hold_ticks = 6;
+         if (paced_steady && c->req_khz <= g.min_khz && !c->req_all_cores &&
+             !gpu_bound_spike) {
+            /* True core-first scaling: when 6 cores (DCS) at floor OPP saturate,
+             * bring all 12 cores online FIRST while holding minimum voltage
+             * (e.g. 338 MHz @ 485 mV) instead of immediately climbing frequency. */
+            c->req_all_cores = true;
+            c->hold_ticks = 4;
+         } else {
+            double boost = cur_f * (loading >= 95 ? 1.32 : 1.22);
+            if (boost > next_f)
+               next_f = boost;
+            c->hold_ticks = 6;
+         }
       } else {
          double eff_u = (double)loading > c->util_ema ? (double)loading : c->util_ema;
          if (eff_u > u_target + 4.0) {
-            /* Proportional scale-up (Linux schedutil / panthor_devfreq law). */
-            double prop = cur_f * (eff_u / u_target);
-            double max_step = next_f * 1.28;
-            next_f = prop < max_step ? prop : max_step;
-            c->hold_ticks = 4;
+            if (paced_steady && c->req_khz <= g.min_khz && !c->req_all_cores) {
+               /* Core-first: double shader cores at floor voltage before
+                * raising clock frequency (higher FPS/W at minimum MHz). */
+               c->req_all_cores = true;
+               c->hold_ticks = 4;
+            } else {
+               /* Proportional scale-up (Linux schedutil / panthor_devfreq law). */
+               double prop = cur_f * (eff_u / u_target);
+               double max_step = next_f * 1.28;
+               next_f = prop < max_step ? prop : max_step;
+               c->hold_ticks = 4;
+            }
          } else if (c->util_ema < u_target - 10.0) {
             /* Deadband + damped smooth ramp-down (avoids ping-pong). */
             if (sub_delta > 0 && loading == 0 && c->hold_ticks > 0) {
@@ -949,9 +965,9 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
    if (!presenting || c->req_khz >= g.dcs_off_khz) {
       c->req_all_cores = true;
    } else if (paced_steady && c->req_khz <= g.min_khz) {
-      if (c->util_ema >= 88.0 || (loading >= 92))
+      if (c->util_ema >= 88.0 || loading >= 90)
          c->req_all_cores = true;
-      else if (c->util_ema < 84.0)
+      else if (c->req_all_cores && c->hold_ticks == 0 && c->util_ema < 40.0)
          c->req_all_cores = false;
    } else {
       if (c->util_ema >= 55.0)

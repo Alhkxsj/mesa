@@ -460,13 +460,27 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       return VK_TIMEOUT;
    }
 
-   /* Short lock-free spin-poll when the target signal is already submitted
-    * to the GPU: avoids sleeping on condvar + waking the watcher thread when
-    * the frame retires within ~150 us. */
+   /* Low-power wait when the target signal is already submitted to the GPU:
+    * on AArch64 with ACE-Lite IO_COHERENT payload BOs, arm the exclusive
+    * monitor with ldaxr+wfe for up to 2 ms so the CPU sleeps at near-zero
+    * power and wakes in < 1 us on the GPU's SYNC_ADD64 cache snoop, avoiding
+    * the ~1 ms condvar/timer-slack cliff of the background watcher. */
    if (!pending && timeline->pending_value >= value) {
+      static int wfe_disabled_cached = -1;
+      int wfe_disabled = p_atomic_read_relaxed(&wfe_disabled_cached);
+      if (wfe_disabled < 0) {
+         const char *env = getenv("PANVK_KBASE_NO_WFE");
+         wfe_disabled = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
+         p_atomic_set(&wfe_disabled_cached, wfe_disabled);
+      }
+      const bool use_wfe =
+         !wfe_disabled && timeline->payload_bo && timeline->payload_bo->bo &&
+         (timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT);
+      const void *payload_host = timeline->payload_bo ? timeline->payload_bo->addr.host : NULL;
       mtx_unlock(&timeline->mutex);
       uint64_t spin_start = os_time_get_nano();
-      uint64_t spin_limit = spin_start + 150000ull;
+      uint64_t spin_budget_ns = use_wfe ? 2000000ull : 150000ull;
+      uint64_t spin_limit = spin_start + spin_budget_ns;
       if (abs_timeout_ns < spin_limit)
          spin_limit = abs_timeout_ns;
       uint32_t spin_iter = 0;
@@ -475,6 +489,7 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
          uint64_t rem_ns = spin_limit - spin_start;
          uint64_t frq = kbase_arch_cntfrq();
          uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+         uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
          uint64_t cur_ticks = kbase_arch_cntvct();
          uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
          while (cur_ticks < deadline_ticks) {
@@ -492,9 +507,30 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
                mtx_unlock(&timeline->mutex);
                return res;
             }
-            kbase_spin_backoff(spin_iter);
-            if ((++spin_iter & 7u) == 0)
+            if (use_wfe && payload_host &&
+                (deadline_ticks - cur_ticks) >= wfe_min_ticks) {
+               uint64_t observed;
+               __asm__ volatile(
+                  "sevl\n"
+                  "wfe\n"
+                  "ldaxr %0, [%1]\n"
+                  : "=&r"(observed)
+                  : "r"(payload_host)
+                  : "memory");
+               if (observed < value &&
+                   !__atomic_load_n(
+                      (const uint32_t *)((const uint8_t *)payload_host + 8),
+                      __ATOMIC_RELAXED)) {
+                  __asm__ volatile("wfe" ::: "memory");
+               } else {
+                  __asm__ volatile("clrex" ::: "memory");
+               }
                cur_ticks = kbase_arch_cntvct();
+            } else {
+               kbase_spin_backoff(spin_iter);
+               if ((++spin_iter & 7u) == 0)
+                  cur_ticks = kbase_arch_cntvct();
+            }
          }
       }
 #else
@@ -858,8 +894,8 @@ timeline_watcher_main(void *data)
          timespec_from_nsec(&abs_ts, wakeup_ns);
          u_cnd_monotonic_timedwait(&dev->kbase.timeline_watch_cond,
                                    &dev->kbase.timeline_watch_lock, &abs_ts);
-         if (needs_fast_spin && sleep_ns < 500000ull)
-            sleep_ns = MIN2(sleep_ns * 2, 500000ull);
+         if (needs_fast_spin && sleep_ns < 100000ull)
+            sleep_ns = MIN2(sleep_ns * 2, 100000ull);
          now = os_time_get_nano();
       }
       mtx_unlock(&dev->kbase.timeline_watch_lock);
