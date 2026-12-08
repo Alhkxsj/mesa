@@ -576,6 +576,7 @@ if [ -e /dev/mali0 ]; then
     export PAN_KMOD_RESTRICT_TO_BACKENDS="${PAN_KMOD_RESTRICT_TO_BACKENDS:-kbase}"
     export PANVK_KBASE_WSI_NATIVE="${PANVK_KBASE_WSI_NATIVE:-1}"
     export PANVK_KBASE_DRI3="${PANVK_KBASE_DRI3:-raw}"
+    export PAN_USE_KRAID="${PAN_USE_KRAID:-all}"
 fi
 EOF
     chmod 0644 "$stage/etc/profile.d/panvk-kbase.sh"
