@@ -444,10 +444,12 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
 }
 
 static struct spirv_to_nir_options
-panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+panvk_get_spirv_options(struct vk_physical_device *vk_pdev,
                         UNUSED mesa_shader_stage stage,
                         const struct vk_pipeline_robustness_state *rs)
 {
+   const struct panvk_instance *instance =
+      to_panvk_instance(vk_pdev->instance);
    return (struct spirv_to_nir_options){
       .ubo_addr_format = panvk_buffer_ubo_addr_format(rs->uniform_buffers),
       .ssbo_addr_format = panvk_buffer_ssbo_addr_format(rs->storage_buffers),
@@ -456,6 +458,10 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = 16,
       .min_ssbo_alignment = 16,
       .debug_info = pan_want_debug_info(PAN_ARCH),
+      .workarounds = {
+         .lower_terminate_to_discard =
+            instance->drirc.debug.lower_terminate_to_discard,
+      },
    };
 }
 

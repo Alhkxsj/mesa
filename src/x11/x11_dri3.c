@@ -92,10 +92,6 @@ x11_dri3_open_kbase_device(xcb_connection_t *conn)
    if (!kbase_dev || !*kbase_dev)
       return -1;
 
-   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
-   if (!override || strcmp(override, "panfrost") != 0)
-      return -1;
-
    const char *opt = getenv("PANFROST_KBASE_X11_DRI3");
    if (opt && strcmp(opt, "0") == 0)
       return -1;

@@ -3665,21 +3665,40 @@ update_prims_generated_query(struct panvk_cmd_buffer *cmdbuf,
    if (!state->ptr)
       return;
 
-   assert(!draw->index.index_size || !ia->primitive_restart_enable);
-
    uint32_t view_count = cmdbuf->state.gfx.render.view_mask ?
       util_bitcount(cmdbuf->state.gfx.render.view_mask) : 1;
 
    if (draw->index.index_size && ia->primitive_restart_enable) {
       struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      uint64_t cmd_addr = draw->indirect.buffer_dev_addr;
+      uint32_t cmd_stride = draw->indirect.stride;
+      uint32_t draw_count = draw->indirect.draw_count;
+
+      if (!cmd_addr) {
+         struct pan_ptr tmp = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+         if (!tmp.gpu)
+            return;
+         VkDrawIndexedIndirectCommand direct_cmd = {
+            .indexCount = draw->vertex.count,
+            .instanceCount = draw->instance.count,
+            .firstIndex = draw->index.offset,
+            .vertexOffset = draw->vertex.base,
+            .firstInstance = draw->instance.base,
+         };
+         memcpy(tmp.cpu, &direct_cmd, sizeof(direct_cmd));
+         cmd_addr = tmp.gpu;
+         cmd_stride = 0;
+         draw_count = 1;
+      }
 
       struct panlib_update_prims_generated_query_restart_args args = {
          .prims_generated = state->ptr,
          .index_buffer = cmdbuf->state.gfx.ib.dev_addr,
          .index_buffer_size_el = cmdbuf->state.gfx.ib.size /
                                  draw->index.index_size,
-         .cmd_stride = draw->indirect.stride,
-         .cmd = draw->indirect.buffer_dev_addr,
+         .cmd_stride = cmd_stride,
+         .cmd = cmd_addr,
          .view_count = view_count,
       };
 
@@ -3695,14 +3714,14 @@ update_prims_generated_query(struct panvk_cmd_buffer *cmdbuf,
             cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), 1);
             cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), 1);
 
-            cs_move32_to(b, max_draw_count, draw->indirect.draw_count);
+            cs_move32_to(b, max_draw_count, draw_count);
             cs_umin32(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X),
                       cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), max_draw_count);
          }
 
          grid = panlib_dynamic_csf();
       } else {
-         grid = panlib_1d(draw->indirect.draw_count);
+         grid = panlib_1d(draw_count);
       }
 
       /* We need to WAIT in order to avoid overlapping the (non-atomic) direct

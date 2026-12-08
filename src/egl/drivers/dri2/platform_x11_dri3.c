@@ -513,7 +513,8 @@ dri3_x11_connect(struct dri2_egl_display *dri2_dpy, bool swrast)
       x11_dri3_open(dri2_dpy->conn, dri2_dpy->screen->root, 0);
    if (dri2_dpy->fd_render_gpu < 0) {
       if (!swrast) {
-         int kfd = x11_dri3_open_kbase_device(dri2_dpy->conn);
+         int kfd = loader_kbase_prefer_panfrost() ?
+                   x11_dri3_open_kbase_device(dri2_dpy->conn) : -1;
          if (kfd >= 0) {
             char *drv = strdup("panfrost");
             if (!drv) {

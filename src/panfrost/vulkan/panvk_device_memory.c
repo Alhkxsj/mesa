@@ -124,8 +124,13 @@ panvk_AllocateMemory(VkDevice _device,
          goto err_destroy_mem;
       }
 
-      if (panvk_device_uses_kbase(device) &&
-          (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)) {
+      const struct panvk_instance *instance =
+         to_panvk_instance(device->vk.physical->instance);
+      const bool zero_init =
+         (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) ||
+         (instance && instance->drirc.debug.zero_vram);
+
+      if (panvk_device_uses_kbase(device) && zero_init) {
          size_t bo_size = pan_kmod_bo_size(mem->bo);
          void *cpu = pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE,
                                       MAP_SHARED, NULL);

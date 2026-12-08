@@ -389,12 +389,12 @@ dri2_initialize_surfaceless(_EGLDisplay *disp)
     */
    driver_loaded = surfaceless_probe_device(disp, disp->Options.ForceSoftware,
                                             disp->Options.Zink);
-   if (!driver_loaded && !disp->Options.ForceSoftware) {
+   if (!driver_loaded && !disp->Options.ForceSoftware &&
+       loader_kbase_prefer_panfrost()) {
       const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
-      if (!kbase_dev)
+      if (!kbase_dev || !*kbase_dev)
          kbase_dev = getenv("PANVK_KBASE_DEVICE");
-      const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
-      if (kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost")) {
+      if (kbase_dev && *kbase_dev) {
          dri2_dpy->fd_render_gpu = open(kbase_dev, O_RDWR | O_CLOEXEC);
          if (dri2_dpy->fd_render_gpu >= 0) {
             dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;

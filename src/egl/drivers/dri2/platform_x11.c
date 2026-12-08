@@ -1247,11 +1247,7 @@ dri2_initialize_x11(_EGLDisplay *disp)
        * otherwise return whatever error/fallback status as failure
        */
       if (!status && !dri2_dpy->kopper && !disp->Options.ForceSoftware) {
-         const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
-         if (!kbase_dev)
-            kbase_dev = getenv("PANVK_KBASE_DEVICE");
-         const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
-         if (kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost")) {
+         if (loader_kbase_prefer_panfrost()) {
             char *drv = strdup("panfrost");
             if (!drv)
                return EGL_FALSE;

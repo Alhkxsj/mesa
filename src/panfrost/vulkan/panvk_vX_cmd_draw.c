@@ -19,15 +19,19 @@
 #include "vk_render_pass.h"
 
 static enum pan_fb_load_op
-get_att_fb_load_op(const VkRenderingAttachmentInfo *att, bool will_store)
+get_att_fb_load_op(const VkRenderingAttachmentInfo *att, bool will_store,
+                   bool dont_care_as_load)
 {
    switch (att->loadOp) {
    case VK_ATTACHMENT_LOAD_OP_CLEAR:
       return PAN_FB_LOAD_CLEAR;
    case VK_ATTACHMENT_LOAD_OP_LOAD:
       return PAN_FB_LOAD_IMAGE;
-   case VK_ATTACHMENT_LOAD_OP_NONE:
    case VK_ATTACHMENT_LOAD_OP_DONT_CARE:
+      if (dont_care_as_load)
+         return PAN_FB_LOAD_IMAGE;
+      FALLTHROUGH;
+   case VK_ATTACHMENT_LOAD_OP_NONE:
       /* This is a very frustrating corner case. From the spec:
        *
        *     VK_ATTACHMENT_STORE_OP_NONE specifies the contents within the
@@ -190,6 +194,9 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
            pan_image_view_get_nr_samples(&iview->pview));
 
    const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_instance *instance =
+      to_panvk_instance(dev->vk.physical->instance);
+   const bool dont_care_as_load = instance->drirc.debug.dont_care_as_load;
    const bool no_ir_spill = PAN_ARCH >= 10 && panvk_device_uses_kbase(dev);
    const bool color_will_store =
       !no_ir_spill ||
@@ -197,7 +204,7 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       att->resolveMode != VK_RESOLVE_MODE_NONE;
 
    render->fb.load.rts[index] = (struct pan_fb_load_target) {
-      .in_bounds_load = get_att_fb_load_op(att, color_will_store),
+      .in_bounds_load = get_att_fb_load_op(att, color_will_store, dont_care_as_load),
       .border_load = color_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
       .always = att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
       .msaa = ms2ss ? PAN_FB_MSAA_COPY_SINGLE
@@ -436,12 +443,16 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    const bool s_will_store =
       !no_ir_spill || (interleaved_zs ? interleaved_zs_needs_store : s_needs_store);
 
+   const struct panvk_instance *instance =
+      to_panvk_instance(dev->vk.physical->instance);
+   const bool dont_care_as_load = instance->drirc.debug.dont_care_as_load;
+
    if (z_att) {
       render->fb.layout.z_format = panvk_image_depth_only_pfmt(z_img);
       render->z_pview.load =
          get_z_pan_image_view(z_ms2ss ? z_iview_ss : z_iview);
       render->fb.load.z = (struct pan_fb_load_target) {
-         .in_bounds_load = get_att_fb_load_op(z_att, z_will_store),
+         .in_bounds_load = get_att_fb_load_op(z_att, z_will_store, dont_care_as_load),
          .border_load = z_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
          .always = z_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
          .msaa = z_ms2ss ? PAN_FB_MSAA_COPY_SINGLE
@@ -463,7 +474,7 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
       render->s_pview.load =
          get_s_pan_image_view(s_ms2ss ? s_iview_ss : s_iview);
       render->fb.load.s = (struct pan_fb_load_target) {
-         .in_bounds_load = get_att_fb_load_op(s_att, s_will_store),
+         .in_bounds_load = get_att_fb_load_op(s_att, s_will_store, dont_care_as_load),
          .border_load = s_will_store ? PAN_FB_LOAD_IMAGE : PAN_FB_LOAD_NONE,
          .always = s_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
          .msaa = s_ms2ss ? PAN_FB_MSAA_COPY_SINGLE

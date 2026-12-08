@@ -581,6 +581,12 @@ fi
 EOF
     chmod 0644 "$stage/etc/profile.d/panvk-kbase.sh"
 
+    if [ -f "$SCRIPT_DIR/src/panfrost/vulkan/10-panvk-kbase-defaults.conf" ]; then
+        mkdir -p "$stage/usr/share/drirc.d"
+        install -m 0644 "$SCRIPT_DIR/src/panfrost/vulkan/10-panvk-kbase-defaults.conf" \
+            "$stage/usr/share/drirc.d/"
+    fi
+
     if [ -d "$SCRIPT_DIR/docs/panvk-kbase" ]; then
         for doc in "$SCRIPT_DIR/docs/panvk-kbase"/*.md; do
             if [ -f "$doc" ]; then
@@ -683,6 +689,12 @@ package_deb_full_gl() {
     ln -s libdril_dri.so "$dst_lib/dri/panfrost_dri.so"
     ln -s libdril_dri.so "$dst_lib/dri/zink_dri.so"
 
+    if [ -f "$SCRIPT_DIR/src/gallium/drivers/panfrost/10-panvk-kbase-gl.conf" ]; then
+        mkdir -p "$stage/usr/share/drirc.d"
+        install -m 0644 "$SCRIPT_DIR/src/gallium/drivers/panfrost/10-panvk-kbase-gl.conf" \
+            "$stage/usr/share/drirc.d/"
+    fi
+
     if command -v strip >/dev/null 2>&1; then
         for f in \
             "$dst_lib/libgallium-${MESA_VERSION}.so" \
@@ -728,6 +740,8 @@ EOF
 #!/bin/sh
 set -e
 if [ "\$1" = "install" ] || [ "\$1" = "upgrade" ]; then
+    divert_dir="/usr/lib/${MULTIARCH}/mesa-debian-divert"
+    mkdir -p "\$divert_dir"
     for f in \
         /usr/lib/${MULTIARCH}/dri/libdril_dri.so \
         /usr/lib/${MULTIARCH}/dri/panfrost_dri.so \
@@ -736,8 +750,19 @@ if [ "\$1" = "install" ] || [ "\$1" = "upgrade" ]; then
         /usr/lib/${MULTIARCH}/libGLX_mesa.so.0.0.0 \
         /usr/lib/${MULTIARCH}/libgbm.so.1.0.0 \
         /usr/lib/${MULTIARCH}/gbm/dri_gbm.so; do
-        dpkg-divert --package mesa-panfrost-gl-kbase --add --rename \
-            --divert "\${f}.debian-mesa" "\${f}" >/dev/null
+        target="\${divert_dir}/\$(basename "\$f")"
+        old="\${f}.debian-mesa"
+        if dpkg-divert --list "\$f" | grep -Fq "\$old"; then
+            if [ -e "\$old" ] || [ -L "\$old" ]; then
+                mv -f "\$old" "\$target"
+            fi
+            dpkg-divert --package mesa-panfrost-gl-kbase --remove --no-rename "\$f" >/dev/null
+            dpkg-divert --package mesa-panfrost-gl-kbase --add --no-rename \
+                --divert "\$target" "\$f" >/dev/null
+        elif ! dpkg-divert --list "\$f" | grep -Fq "\$target"; then
+            dpkg-divert --package mesa-panfrost-gl-kbase --add --rename \
+                --divert "\$target" "\$f" >/dev/null
+        fi
     done
 fi
 EOF
@@ -756,6 +781,7 @@ EOF
 #!/bin/sh
 set -e
 if [ "\$1" = "remove" ] || [ "\$1" = "abort-install" ] || [ "\$1" = "disappear" ]; then
+    divert_dir="/usr/lib/${MULTIARCH}/mesa-debian-divert"
     for f in \
         /usr/lib/${MULTIARCH}/dri/libdril_dri.so \
         /usr/lib/${MULTIARCH}/dri/panfrost_dri.so \
@@ -764,9 +790,16 @@ if [ "\$1" = "remove" ] || [ "\$1" = "abort-install" ] || [ "\$1" = "disappear" 
         /usr/lib/${MULTIARCH}/libGLX_mesa.so.0.0.0 \
         /usr/lib/${MULTIARCH}/libgbm.so.1.0.0 \
         /usr/lib/${MULTIARCH}/gbm/dri_gbm.so; do
-        dpkg-divert --package mesa-panfrost-gl-kbase --remove --rename \
-            --divert "\${f}.debian-mesa" "\${f}" >/dev/null
+        target="\${divert_dir}/\$(basename "\$f")"
+        if dpkg-divert --list "\$f" | grep -Fq "\$target"; then
+            dpkg-divert --package mesa-panfrost-gl-kbase --remove --rename \
+                --divert "\$target" "\$f" >/dev/null
+        elif dpkg-divert --list "\$f" | grep -Fq "\${f}.debian-mesa"; then
+            dpkg-divert --package mesa-panfrost-gl-kbase --remove --rename \
+                --divert "\${f}.debian-mesa" "\$f" >/dev/null
+        fi
     done
+    rmdir "\$divert_dir" 2>/dev/null || true
     ldconfig
 fi
 EOF

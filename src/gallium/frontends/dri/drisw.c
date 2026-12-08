@@ -44,6 +44,7 @@
 #include "dri_drawable.h"
 #include "dri_helpers.h"
 #include "dri_query_renderer.h"
+#include "loader.h"
 
 #include "util/libsync.h"
 
@@ -538,12 +539,11 @@ drisw_init_screen(struct dri_screen *screen, bool driver_name_is_inferred)
    bool success = false;
 #ifdef HAVE_LIBDRM
    {
-      const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
-      if (!kbase_dev)
-         kbase_dev = getenv("PANVK_KBASE_DEVICE");
-      const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
-      if (kbase_dev && *kbase_dev && override && !strcmp(override, "panfrost")) {
-         int kfd = open(kbase_dev, O_RDWR | O_CLOEXEC);
+      if (loader_kbase_prefer_panfrost()) {
+         const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+         if (!kbase_dev || !*kbase_dev)
+            kbase_dev = getenv("PANVK_KBASE_DEVICE");
+         int kfd = (kbase_dev && *kbase_dev) ? open(kbase_dev, O_RDWR | O_CLOEXEC) : -1;
          if (kfd >= 0) {
             success = pipe_loader_drm_probe_fd(&screen->dev, kfd, false);
             close(kfd);
