@@ -106,12 +106,16 @@ jobs:
             PANVK_DEB_REVISION="${{ inputs.deb_revision || github.run_number }}" \
               ./build.sh --build-dir build-o3 --deb-only out
           elif [ "${{ matrix.profile }}" = "full-o3" ]; then
+            PANVK_DEB_DATE="${{ inputs.deb_date }}" \
+            PANVK_DEB_REVISION="${{ inputs.deb_revision || github.run_number }}" \
+              ./build.sh --build-dir build-full-o3 --deb-full-only out
             MESA_VER="$(tr -d '[:space:]' < VERSION)"
             mkdir -p out/gl-stack
             cp build-full-o3/src/gallium/targets/dri/libgallium-${MESA_VER}.so out/gl-stack/
             cp build-full-o3/src/gallium/targets/dril/libdril_dri.so out/gl-stack/
             cp build-full-o3/src/egl/libEGL_mesa.so.0.0.0 out/gl-stack/
             cp build-full-o3/src/glx/libGLX_mesa.so.0.0.0 out/gl-stack/
+            cp build-full-o3/src/gbm/libgbm.so.1.0.0 out/gl-stack/
             cp build-full-o3/src/panfrost/vulkan/libvulkan_panfrost.so out/gl-stack/
             cp build-full-o3/src/panfrost/vulkan/panvk-kbase-powerd out/gl-stack/
             readelf -d out/gl-stack/libgallium-${MESA_VER}.so | grep NEEDED
