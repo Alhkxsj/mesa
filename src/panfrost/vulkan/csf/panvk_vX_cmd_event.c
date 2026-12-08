@@ -426,4 +426,7 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
 
       cmd_wait_event(cmdbuf, event, info);
    }
+
+   if (eventCount)
+      panvk_cs_barrier_state_reset_dirty(cmdbuf);
 }

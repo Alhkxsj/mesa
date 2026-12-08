@@ -268,6 +268,12 @@ panvk_per_arch(device_init_poly_heap)(struct panvk_device *dev)
 }
 
 void
+panvk_per_arch(cmd_fb_barrier)(struct panvk_cmd_buffer *cmdbuf)
+{
+   (void)cmdbuf;
+}
+
+void
 panvk_per_arch(utrace_copy_buffer)(struct u_trace_context *utctx, void *cmdstream,
                                    void *ts_from, uint64_t from_offset,
                                    void *ts_to, uint64_t to_offset,
@@ -345,6 +351,7 @@ recorded_init(struct recorded_cmd *recorded, VkCommandBufferLevel level,
       };
       cs_builder_init(&recorded->cmd.state.cs[i].builder, &conf, buffer);
    }
+   panvk_cs_barrier_state_reset_dirty(&recorded->cmd);
 }
 
 static void
@@ -719,6 +726,161 @@ test_device_set_does_not_notify_host(void)
    destroy_event(event);
 }
 
+static void
+test_barrier_back_to_back_all_commands_pruned(void)
+{
+   fixture_init(true);
+   struct recorded_cmd recorded;
+   recorded_init(&recorded, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 9);
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(&recorded.cmd);
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &info);
+   uint32_t pos_after_first[PANVK_SUBQUEUE_COUNT];
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      pos_after_first[i] = recorded.cmd.state.cs[i].builder.cur_chunk.pos;
+
+   /* Back-to-back identical ALL_COMMANDS barrier with no intervening work
+    * must be a complete no-op on every subqueue. */
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &info);
+   for (unsigned i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      assert(recorded.cmd.state.cs[i].builder.cur_chunk.pos ==
+             pos_after_first[i]);
+
+   recorded_finish(&recorded);
+   /* First barrier omits redundant RO L1 flush on read-only VERTEX_TILER. */
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_VERTEX_TILER,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 0);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_FRAGMENT,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 1);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_COMPUTE,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 1);
+   recorded_fini(&recorded);
+}
+
+static void
+test_barrier_compute_only_activity_skips_idle_vt_frag(void)
+{
+   fixture_init(true);
+   struct recorded_cmd recorded;
+   recorded_init(&recorded, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 10);
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(&recorded.cmd);
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &info);
+
+   /* Emit work on COMPUTE only, leaving VT and FRAG idle. */
+   struct cs_builder *comp_b = &recorded.cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder;
+   cs_move32_to(comp_b, cs_scratch_reg32(comp_b, 0), 1);
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &info);
+
+   recorded_finish(&recorded);
+   /* Barrier 1: VT=0, FRAG=1, COMP=1 FLUSH_CACHE2; VT=1, FRAG=1, COMP=1 SYNC_ADD64.
+    * Barrier 2 (COMPUTE-only activity): only COMPUTE flushes and signals! */
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_VERTEX_TILER,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 0);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_FRAGMENT,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 1);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_COMPUTE,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 2);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_VERTEX_TILER,
+                       MALI_CS_OPCODE_SYNC_ADD64) == 1);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_FRAGMENT,
+                       MALI_CS_OPCODE_SYNC_ADD64) == 1);
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_COMPUTE,
+                       MALI_CS_OPCODE_SYNC_ADD64) == 2);
+   recorded_fini(&recorded);
+}
+
+static void
+test_barrier_split_exec_then_ro_l1_preserves_flush(void)
+{
+   fixture_init(true);
+   struct recorded_cmd recorded;
+   recorded_init(&recorded, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 11);
+   VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(&recorded.cmd);
+
+   const VkMemoryBarrier2 drain = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo drain_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &drain,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &drain_info);
+
+   /* Emit work on COMPUTE, then synchronize execution-only (no RO L1 access)
+    * with VERTEX_SHADER, then immediately issue an RO L1 visibility barrier. */
+   struct cs_builder *comp_b = &recorded.cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder;
+   cs_move32_to(comp_b, cs_scratch_reg32(comp_b, 0), 1);
+
+   const VkMemoryBarrier2 exec_only = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+   };
+   const VkDependencyInfo exec_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &exec_only,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &exec_info);
+
+   const VkMemoryBarrier2 ro_vis = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo ro_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ro_vis,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(cmd, &ro_info);
+
+   recorded_finish(&recorded);
+   /* Even though COMPUTE->VT execution was already synced by exec_only,
+    * ro_vis MUST still flush RO L1 on VERTEX_TILER! */
+   assert(count_opcode(&recorded, PANVK_SUBQUEUE_VERTEX_TILER,
+                       MALI_CS_OPCODE_FLUSH_CACHE2) == 1);
+   recorded_fini(&recorded);
+}
+
 int
 main(void)
 {
@@ -750,5 +912,8 @@ main(void)
    test_two_events_are_all_waited();
    test_secondary_propagation_without_hoisting();
    test_device_set_does_not_notify_host();
+   test_barrier_back_to_back_all_commands_pruned();
+   test_barrier_compute_only_activity_skips_idle_vt_frag();
+   test_barrier_split_exec_then_ro_l1_preserves_flush();
    return 0;
 }

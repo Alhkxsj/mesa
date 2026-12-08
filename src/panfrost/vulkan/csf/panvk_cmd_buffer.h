@@ -472,6 +472,13 @@ struct panvk_cs_state {
     * Needs to be offset with the subqueue sync point. */
    int32_t relative_sync_point;
 
+   /* Barrier activity tracking (primary command buffers only):
+    * Snapshot of cs_builder cursor immediately after the last barrier. Any
+    * non-barrier CS emission advances (cur_chunk, pos), marking this subqueue
+    * as having new unwaited work. */
+   void *last_barrier_chunk;
+   uint32_t last_barrier_pos;
+
    struct cs_tracing_ctx tracing;
 };
 
@@ -635,6 +642,9 @@ struct panvk_cmd_buffer {
       bool uses_poly_heap;
       bool contains_event_waits;
       uint8_t work_subqueues;
+      uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
+      uint8_t barrier_ro_l1_dirty;
+      uint8_t barrier_push_ubo_dirty;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;
@@ -1131,6 +1141,21 @@ vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
 
 void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                                   struct panvk_cs_deps deps);
+
+static inline void
+panvk_cs_barrier_state_reset_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint8_t all = BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
+      cmdbuf->state.barrier_unsynced_src[i] = all;
+      cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
+      cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+   }
+   cmdbuf->state.barrier_ro_l1_dirty = all;
+   cmdbuf->state.barrier_push_ubo_dirty = all;
+}
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
 
