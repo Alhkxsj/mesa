@@ -188,10 +188,9 @@ impl Arena {
         RegRef::from_byte_range(bytes.clone()).unwrap()
     }
 
-    /// Maps a [RegRef] for a byte range
-    pub fn reg_to_bytes(&self, reg: &RegRef) -> Range<u16> {
+    /// Maps a physical register byte range to a virtual arena byte range
+    pub fn phys_to_virt(&self, mut bytes: Range<u16>) -> Range<u16> {
         debug_assert!(!self.is_mem);
-        let mut bytes = reg.byte_range();
         if self.is_v9_32reg {
             if bytes.start < (16 * 4) {
                 assert!(bytes.end <= 16 * 4);
@@ -202,6 +201,12 @@ impl Arena {
                 bytes.end -= 32 * 4;
             }
         }
+        bytes
+    }
+
+    /// Maps a [RegRef] for a byte range
+    pub fn reg_to_bytes(&self, reg: &RegRef) -> Range<u16> {
+        let bytes = self.phys_to_virt(reg.byte_range());
         self.mark_used(bytes.clone());
         bytes
     }
@@ -1272,9 +1277,14 @@ impl LocalRegAlloc<'_> {
         b..(b + u16::from(bytes))
     }
 
-    fn choose_aligned_bytes(&self, p: &PinnedByteSet, bytes: u8) -> Range<u16> {
+    fn choose_aligned_bytes(
+        &self,
+        p: &PinnedByteSet,
+        bytes: u8,
+        cost_fn: impl Fn(u16) -> u8,
+    ) -> Range<u16> {
         let align = RegAlignConstraint::for_align(bytes, 0);
-        self.choose_bytes(p, bytes, align, |_| 0)
+        self.choose_bytes(p, bytes, align, cost_fn)
     }
 
     fn choose_ssa_ref_bytes(
@@ -1495,6 +1505,7 @@ impl LocalRegAlloc<'_> {
         }
 
         let mut src_bytes = BitSet::new();
+        let mut dst_bytes = BitSet::new();
         let mut evicted = VecDeque::new();
         let mut srcs_dsts: Vec<SrcDst> = Vec::new();
         for (i, src) in instr.srcs().iter().enumerate() {
@@ -1743,14 +1754,7 @@ impl LocalRegAlloc<'_> {
                         src.swizzle = swz
                             .swizzle(src.swizzle)
                             .expect("8 and 16-bit sources have to swizzle");
-
-                        // If all the SSA values read by this source are killed,
-                        // mark this as the last use.  Only do this if the SSA
-                        // values in question consume whole registers because
-                        // the hardware's last-use concept is per-register, not
-                        // per-byte.
-                        let whole_regs = src_dst.vec[0].bits() == 32;
-                        src.last_use = src_dst.is_killed && whole_regs;
+                        src.last_use = false;
                     } else {
                         assert_eq!(src.swizzle, ra_src.swizzle);
                         instr.srcs_mut()[i].src_ref = ra_src.src_ref;
@@ -1759,6 +1763,8 @@ impl LocalRegAlloc<'_> {
             } else {
                 debug_assert!(src_dst.mask.is_power_of_two());
                 let i = usize::try_from(src_dst.mask.trailing_zeros()).unwrap();
+
+                dst_bytes.set_range(ra_bytes.start.into()..ra_bytes.end.into());
 
                 if self.model.op_dst_is_staging_reg(&instr.op) {
                     // Staging registers respect lanes.  We just widened the
@@ -1783,8 +1789,15 @@ impl LocalRegAlloc<'_> {
                 idx_bytes
             } else {
                 let nr_bytes = e.bytes.len().try_into().unwrap();
-                let bytes =
-                    self.choose_aligned_bytes(&self.pinned_in_out, nr_bytes);
+                let cost_fn = |b| {
+                    let range = (b as usize)..(b as usize + nr_bytes as usize);
+                    self.used.count_set_in_range(range) as u8
+                };
+                let bytes = self.choose_aligned_bytes(
+                    &self.pinned_in_out,
+                    nr_bytes,
+                    cost_fn,
+                );
 
                 // Evict anything that might happen to be in dst_bytes
                 for b in bytes.clone() {
@@ -1812,6 +1825,32 @@ impl LocalRegAlloc<'_> {
                 self.arena.dst_for_bytes(dst_bytes),
                 self.arena.src_for_bytes(e.bytes),
             );
+        }
+
+        // Set last_use on killed srcs that share no other values within their
+        // registers, dsts don't count as their regs must already be free.
+        for src_dst in srcs_dsts.iter() {
+            if !src_dst.is_src || !src_dst.is_killed {
+                continue;
+            }
+
+            let mut mask = src_dst.mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros();
+                mask &= !(1 << i);
+
+                let src = &mut instr.srcs_mut()[i as usize];
+                let SrcRef::Reg(reg) = &src.src_ref else {
+                    continue;
+                };
+                let regs = reg.reg_range();
+                let bytes =
+                    self.arena.phys_to_virt(regs.start * 4..regs.end * 4);
+                let other_uses = bytes
+                    .map(usize::from)
+                    .any(|b| self.used.contains(b) && !dst_bytes.contains(b));
+                src.last_use = !other_uses;
+            }
         }
 
         // Clean up by unpinning everything

@@ -429,7 +429,8 @@ collect_subqueue_cache_flushes(struct panvk_cs_deps *deps,
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
 
    /* host-to-device domain op: only consuming GPU subqueues need invalidation */
    if ((src.access & VK_ACCESS_2_HOST_WRITE_BIT) && dst_subqueues) {

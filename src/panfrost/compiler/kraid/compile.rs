@@ -35,6 +35,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_bitfield_extract8: true,
         lower_bitfield_extract16: true,
         has_bitfield_select: true,
+        has_uclz: true,
 
         lower_pack_64_4x16: true,
         lower_pack_half_2x16: true,
@@ -103,6 +104,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         },
         lower_mediump_io: Some(pan_nir_lower_mediump_io),
         io_options: nir_io_has_intrinsics | nir_io_non_interpolated_as_uint,
+        has_store_global_bounded: arch >= 12,
         ..Default::default()
     }
 }
@@ -285,9 +287,12 @@ pub extern "C" fn kraid_compile_nir(
     pass!(s.remat_constants());
     pass!(s.widen_alu_ops());
     pass!(s.legalize_src_swizzles());
-    pass!(s.opt_copy_prop());
-    while pass!(s.opt_dst_mod_prop()) {
+    let mut progress = true;
+    while progress {
+        progress = false;
         pass!(s.opt_copy_prop());
+        progress |= pass!(s.opt_dst_mod_prop());
+        progress |= pass!(s.opt_fuse());
     }
     pass!(s.lower_mkvec_swz());
     pass!(s.opt_var());
@@ -298,8 +303,9 @@ pub extern "C" fn kraid_compile_nir(
         pass!(s.opt_promote_consts(&mut info.fau));
     }
     pass!(s.opt_exec_units());
+    pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
-    pass!(s.legalize());
+    pass!(s.legalize_late());
     // Shader::assign_registers() uses pass!() internally
     s.assign_registers();
     pass!(s.lower_copy());

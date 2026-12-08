@@ -343,6 +343,7 @@ bool pan_nir_lower_tex(nir_shader *nir, unsigned arch);
 bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
 
 bool pan_nir_lower_mem_to_global(nir_shader *nir);
+bool pan_nir_lower_global_base(nir_shader *nir);
 
 nir_alu_type
 pan_unpacked_type_for_format(const struct util_format_description *desc);
@@ -371,5 +372,7 @@ bool pan_nir_opt_push_ubo(nir_shader *nir,
                           uint32_t pushable_ubos,
                           struct pan_fau_layout *fau,
                           uint32_t *ubo_mask_out);
+
+bool pan_nir_lower_subgroups(nir_shader *nir, unsigned arch);
 
 #endif /* __PAN_NIR_H__ */
