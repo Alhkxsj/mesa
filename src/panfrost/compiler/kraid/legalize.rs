@@ -445,10 +445,39 @@ impl LegalizeFAU<'_> {
             fau.page != FAUPage::Special3 && !is_warp_id
         });
 
-        // No limit on the number of FAU indices
-        // We can use as many constants as we want
-        // The only legalization required is that there must be one page
+        // Message instructions have no small-constant restrictions and can
+        // encode both a uniform FAU and a special FAU, but still share the
+        // single-page, single-uniform-slot (arch < 14), single-special, and
+        // 64-bit combined non-constant FAU bandwidth limits.
+        self.sort_bandwidth();
         self.just_one_page();
+
+        let mut uniform_taken = false;
+        let mut special_taken = false;
+        let mut used_words = 0;
+        self.slots.retain(|fau| {
+            if fau.page.is_small_const() {
+                return true;
+            }
+            let words = fau.words_used.count_ones();
+            if used_words + words > 2 {
+                return false;
+            }
+            if fau.page == FAUPage::User && self.fau_model.single_fau_ram_index
+            {
+                if uniform_taken {
+                    return false;
+                }
+                uniform_taken = true;
+            } else if fau.page.is_special() {
+                if special_taken {
+                    return false;
+                }
+                special_taken = true;
+            }
+            used_words += words;
+            true
+        });
     }
 
     fn is_trivial(&self) -> bool {
