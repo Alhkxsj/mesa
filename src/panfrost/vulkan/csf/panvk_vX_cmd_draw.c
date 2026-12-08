@@ -4742,11 +4742,38 @@ launch_xfb_draw_one(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static void
+emit_vt_to_cs_barrier(struct panvk_cmd_buffer *cmdbuf)
+{
+   /* Compute-emulated VS/XFB/GS/Tess draws run on PANVK_SUBQUEUE_COMPUTE,
+    * whereas standard barriers targeting VERTEX_SHADER_BIT / VERTEX_INPUT
+    * synchronize PANVK_SUBQUEUE_VERTEX_TILER. Bridge VT -> COMPUTE so prior
+    * FRAGMENT/COPY/VT barriers and RO L1 invalidations complete before the
+    * compute-emulated vertex stages read resources.
+    */
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+}
+
+static void
 launch_xfb_draw(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_draw_info *draw)
 {
    if (!cmdbuf->state.gfx.xfb.active)
       return;
+
+   emit_vt_to_cs_barrier(cmdbuf);
 
    uint32_t vs_res_table_size =
       panvk_shader_res_table_count(&cmdbuf->state.gfx.vs.desc) *
@@ -9105,11 +9132,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 
    if (cmdbuf->state.gfx.tcs.shader != NULL &&
        cmdbuf->state.gfx.tes.shader != NULL) {
+      emit_vt_to_cs_barrier(cmdbuf);
       launch_tess_draw(cmdbuf, &draw);
       return;
    }
 
    if (cmdbuf->state.gfx.gs.shader != NULL) {
+      emit_vt_to_cs_barrier(cmdbuf);
       launch_gs_draw(cmdbuf, &draw);
       return;
    }
@@ -9140,6 +9169,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       cmdbuf->state.gfx.vs.shader->writes_viewport &&
       cmdbuf->vk.dynamic_graphics_state.vp.viewport_count > 1;
    if (non_solid_tri || has_cull_dist || has_multi_vp) {
+      emit_vt_to_cs_barrier(cmdbuf);
       launch_non_solid_poly_draw(cmdbuf, &draw, non_solid_tri, has_cull_dist,
                                  has_multi_vp);
       return;
