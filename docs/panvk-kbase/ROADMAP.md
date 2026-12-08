@@ -21,17 +21,23 @@ Tracks current work items and major differences from upstream Mesa.
 | 9 | **Batch 3** (Compute RT: `AS` + `ray_query` + `position_fetch` + BVH4/HPLOC/Refit) | Done (`20261205-5`, `050ab38` v2) | Initial LBVH + `ray_query`; `050ab38` upgraded to 4-wide AoS BVH4 + HPLOC + 64-bit Morton + cull flags + bottom-up BLAS Refit (`panvk-bvh-v2`, RT CTS 882/882 PASS) | Evaluate `VK_KHR_ray_tracing_pipeline` if needed; HW RTU blocked on Arm publishing ISA |
 | 10 | **Cross-SoC & branch sync** | Todo | `main` runtime-compatible with G720 + r44; `panfrost-9300` active for native GL 4.6 | Run Batch 1–3 / BVH4 RT validation on Dimensity 9300+ (G720); rebase `termux` (`6ef838e`) onto `main` |
 
-### 1.1 Short-Cycle High-ROI Plan (2026-12-08 Audit)
+### 1.1 Short-Cycle High-ROI Plan (2026-12-08 Cross-Driver Audit)
 
-| Priority | Item | Rationale (Verified Feasible) | Effort |
-|---:|---|---|---|
-| **P1** | **AFBC hit-rate audit + AFRC evaluation** | AFBC is on by default in PanVK, but Zink `STORAGE`/`MUTABLE`/`HOST_TRANSFER` usage or WSI swapchains can silently fall back to uncompressed `U_INTERLEAVED`; audit real AFBC hit rate on Zink FBOs/swapchains and evaluate Mali-G925 v13 AFRC ([pan_afrc.h](../../src/panfrost/lib/pan_afrc.h)) for read-only textures. | Short (hours) |
-| **P1** | **Backport upstream `!47040` (`panvk: simplify push sets`) + descriptor CPU audit** | Reduce CPU overhead on high-draw-call descriptor updates (Zink / DXVK / games). | Short (1–2h) |
-| **P2** | **Disk shader cache & GPL warm-start measurement** | `disk_cache` is already wired on kbase (`panvk_physical_device.c`, hashed per KRAID/Bifrost); measure real cold vs warm hit rates on Zink `glmark2` / Godot / games to verify compile stutter drops to near-zero. | Short (1h) |
-| **P2** | **CPU-GPU sync bubble & Zink overhead isolation** | Audit residual `vkDeviceWaitIdle`, Zink `flush_batch(wait=true)`, unnecessary Render Pass splits, and heavy barriers by comparing native Vulkan vs Zink vs native Panfrost frame timelines. | Short (half-day) |
-| **P3** | **Native Gallium Panfrost lightweight extensions (optional)** | Skip 1,500–2,500 LOC compute GS/Tess in Gallium Panfrost (desktop GL 4.6 is covered by default Zink); optionally port small ~100-LOC extensions (`GL_EXT_YUV_target`, `ARB_draw_buffers_blend`, `ARB_sample_shading`). | Short (per-ext) |
+Based on a source-level audit of Qualcomm **Turnip** (`freedreno/vulkan`), Apple **Honeykrisp** (`asahi/vulkan`), Broadcom **V3DV** (`broadcom/vulkan`), **PowerVR** (`imagination/vulkan`), and **NVK/NAK** for techniques applicable to Mali-G925 (pure TBDR + CSF 3-subqueue + KRAID):
 
-> **Rejected / Not Applicable**: (1) Turnip `GMEM ↔ Sysmem` autotuner (Mali-G925 is pure hardware TBDR with no Sysmem immediate-mode pipeline; Mali equivalents Tile CRC & preload-skip are already implemented); (2) Turnip VPC cache groups (Adreno-only hardware); (3) adding pre-26.0 shader cache or fixing CPU-fallback indirect draw in Zink (already present on Mesa 26.3+ with hardware `multiDrawIndirect` and `VK_KHR_draw_indirect_count`).
+| Priority | Item | Reference Driver | Rationale (Code-Verified) | Effort |
+|---:|---|---|---|---|
+| **P1** | **AFBC preservation & hit-rate audit (`EXT_host_image_copy` / Zink `STORAGE_BIT`) + AFRC eval** | Qualcomm Turnip (UBWC preservation) | [panvk_image.c](../../src/panfrost/vulkan/panvk_image.c) disables AFBC on `STORAGE_BIT` / `HOST_TRANSFER_BIT`; audit whether Zink & `optimalDeviceAccess` silently drop AFBC on FBOs/textures, and evaluate G925 v13 AFRC ([pan_afrc.h](../../src/panfrost/lib/pan_afrc.h)) for read-only textures. | Short (hours) |
+| **P1** | **Backport `!47040` (`simplify push sets`) + `CmdBindDescriptorSets2` dirty-state dedup** | Qualcomm Turnip (draw-state groups) | [panvk_vX_cmd_desc_state.c](../../src/panfrost/vulkan/panvk_vX_cmd_desc_state.c) still has `TODO: Invalidate only if the shader tables are disturbed`; combine with `!47040` to cut high-draw-call CPU overhead. | Short (1–2h) |
+| **P1** | **Disk shader cache & GPL warm-start measurement** | Turnip / Honeykrisp | `disk_cache` is already wired on kbase (`panvk_physical_device.c`, hashed per KRAID/Bifrost); measure real cold vs warm hit rates on Zink `glmark2` / Godot. | Short (1h) |
+| **P2** | **CSF 3-subqueue overlap & CPU-GPU sync bubble audit** | Turnip (concurrent binning / non-blocking queues) | Audit residual `vkDeviceWaitIdle`, Zink `flush_batch(wait=true)`, and barriers unnecessarily serializing `COMPUTE` against `VT`/`FRAGMENT`; isolate native Vulkan vs Zink vs native Panfrost frame times. | Short (half-day) |
+| **P2** | **KRAID compiler follow-ups: `reswizzle` + `VAR_TEX` (`opt_var.rs`) coverage** | NVK/NAK + Turnip `tex_prefetch` | Evaluate `jekstrand/kraid/reswizzle` (eliminate fp16 vector `MOV`s) and expand `LD_VAR + TEX -> VAR_TEX` fusion coverage in `opt_var.rs`. | Short (half-day) |
+| **P2** | **Relax `LD_TILE` HSR/Early-ZS restriction & verify clear-only RP tiler skip** | V3DV / Honeykrisp (pure TBDR) | [panvk_vX_cmd_draw.c](../../src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c) conservatively restricts HSR/Early-ZS on `LD_TILE` (existing `FUTURE` note); also confirm 0-draw clear-only render passes incur zero tiler overhead. | Short (hours) |
+| **P3** | **Inline blend shaders into FS** | Honeykrisp + PanVK upstream WIP | Eliminate external blend-shader branch/return overhead on non-fixed-function blend modes. | Medium (1–2d) |
+| **P3** | **Async Compute Clear/Copy & consecutive same-FBO Dynamic Rendering merge** | Turnip `tu_clear_blit` + Honeykrisp `merge_control_streams` | Keep copies/clears off graphics tiler and avoid unnecessary tile-buffer writeback+reload on split render passes. | Medium (days) |
+| **P3** | **Native Gallium Panfrost lightweight extensions (optional)** | Upstream Panfrost | Optionally port ~100-LOC extensions (`GL_EXT_YUV_target`, `ARB_draw_buffers_blend`, `ARB_sample_shading`); skip 1,500–2,500 LOC compute GS/Tess (desktop GL 4.6 is covered by default Zink). | Short (per-ext) |
+
+> **Rejected / Not Applicable**: (1) Turnip `GMEM ↔ Sysmem` autotuner (Mali-G925 is pure hardware TBDR with no Sysmem immediate-mode pipeline; Mali equivalents Tile CRC & preload-skip are already implemented); (2) Turnip VPC cache groups (Adreno-only hardware); (3) adding pre-26.0 shader cache or fixing CPU-fallback indirect draw in Zink (already present on Mesa 26.3+ with hardware `multiDrawIndirect` and `VK_KHR_draw_indirect_count`); (4) Freedreno HW GS/Tess (fixed silicon stages, no compute-emulation code to port).
 
 ---
 
