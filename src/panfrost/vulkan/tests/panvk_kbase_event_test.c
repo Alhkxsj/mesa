@@ -231,22 +231,22 @@ kbase_csf_event_signal(struct kbase_csf_context *ctx)
 }
 
 void
-panvk_per_arch(panvk_instr_begin_work)(enum panvk_subqueue_id id,
-                                       struct panvk_cmd_buffer *cmdbuf,
-                                       enum panvk_instr_work_type work_type)
+panvk_per_arch(panvk_instr_begin_work_slow)(enum panvk_subqueue_id id,
+                                            struct panvk_cmd_buffer *cmdbuf,
+                                            enum panvk_instr_work_type work_type)
 {
 }
 
 void
-panvk_per_arch(panvk_instr_end_work)(enum panvk_subqueue_id id,
-                                     struct panvk_cmd_buffer *cmdbuf,
-                                     enum panvk_instr_work_type work_type,
-                                     const struct panvk_instr_end_args *const args)
+panvk_per_arch(panvk_instr_end_work_slow)(
+   enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
+   enum panvk_instr_work_type work_type,
+   const struct panvk_instr_end_args *const args)
 {
 }
 
 void
-panvk_per_arch(panvk_instr_end_work_async)(enum panvk_subqueue_id id,
+panvk_per_arch(panvk_instr_end_work_async_slow)(enum panvk_subqueue_id id,
                                            struct panvk_cmd_buffer *cmdbuf,
                                            enum panvk_instr_work_type work_type,
                                            const struct panvk_instr_end_args *const args,

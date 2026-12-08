@@ -730,12 +730,25 @@ refresh_if_clobbered(void)
 
 static uint64_t
 compute_client_ddr_hz(struct client *c, uint32_t req_khz, int loading,
-                      int block_pct)
+                      int block_pct, bool paced_steady)
 {
    if (!g.have_ddr || !(c->flags & PANVK_POWER_FLAG_DDR))
       return 0;
    if (c->profile == PANVK_POWER_PROFILE_MAX)
       return g.ddr_max_hz;
+
+   /* Steady frame-paced workload running in the low-voltage GPU band with low
+    * memory-stall pressure: release the userspace DVFSRC floor (0) so kernel
+    * DVFSRC can drop DDR freely during light frames (matching Android GED). */
+   if (paced_steady && req_khz <= g.dcs_off_khz &&
+       c->block_ema < 10.0 && block_pct < 15) {
+      if (c->req_ddr_hz == 0)
+         return 0;
+      if (++c->ddr_cool_ticks < 6)
+         return c->req_ddr_hz;
+      c->ddr_cool_ticks = 0;
+      return 0;
+   }
 
    /* Continuous DDR target from GPU frequency ratio + memory-stall pressure. */
    double span = (double)(g.max_khz > g.min_khz ? g.max_khz - g.min_khz : 1u);
@@ -828,7 +841,7 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
       c->block_ema = block_pct >= 0 ? (double)block_pct : 0.0;
       c->prev_frame_us = s->frame_us_ema;
       c->hold_ticks = 8; /* ~200 ms startup hold */
-      c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct);
+      c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct, false);
       return;
    }
 
@@ -869,20 +882,22 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
    c->prev_frame_us = ema;
 
    /* Target utilization:
-    * - Frame-paced steady app: U_target = 78% (22% headroom, minimal power)
+    * - Frame-paced steady app (FPSGO/GED-style): U_target = 84% so locked
+    *   60/120/144 Hz apps ride the lowest voltage OPP without premature boost.
     * - Uncapped / compute / ray-tracing / frame-time spike: U_target = 70%
-    *   (schedutil-style 1.4x headroom for maximum throughput) */
-   double u_target = (presenting && frame_stable && !frame_spike) ? 78.0 : 70.0;
+    *   (schedutil-style 1.4x headroom for maximum throughput). */
+   bool paced_steady = presenting && frame_stable && !frame_spike;
+   double u_target = paced_steady ? 84.0 : 70.0;
    double cur_f = (double)(g.cur_khz ? g.cur_khz : c->req_khz);
    double next_f = (double)c->req_khz;
 
    if (loading >= 0) {
-      /* Instantaneous saturation boost (simple_ondemand upthreshold = 90%).
-       * Only let a frame-time spike boost GPU frequency when GPU is genuinely
-       * loaded (>= 60%), ignoring benign CPU/VSync jitter at low GPU load. */
+      /* Instantaneous saturation boost: 94% when steady-frame paced (avoids
+       * bumping off floor OPP on benign 85-90% steady load), 90% otherwise. */
+      int sat_thr = paced_steady ? 94 : 90;
       bool gpu_bound_spike =
          frame_spike && (loading >= 60 || c->util_ema >= 60.0);
-      if (loading >= 90 || gpu_bound_spike) {
+      if (loading >= sat_thr || gpu_bound_spike) {
          double boost = cur_f * (loading >= 95 ? 1.32 : 1.22);
          if (boost > next_f)
             next_f = boost;
@@ -925,14 +940,28 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
 
    c->req_khz = clamp_u32((uint32_t)next_f, g.min_khz, profile_cap);
 
-   /* Core-first DCS policy with hysteresis: keep all 12 cores online once
-    * frequency crosses the low-voltage knee or loading exceeds 50%. */
-   if (c->req_khz >= g.dcs_off_khz || c->util_ema >= 50.0 || !presenting)
+   /* Core-first DCS policy with floor-OPP steady-frame exception:
+    * - At floor OPP (min_khz, minimum voltage) with rock-solid frame pacing,
+    *   keep DCS active (e.g. 6 cores / virtual half-clock) up to ~86% load
+    *   for lowest static leakage, matching MTK Android GED behavior.
+    * - Above floor OPP or when uncapped/spiking, bring all 12 cores online
+    *   first before climbing the steeper voltage curve. */
+   if (!presenting || c->req_khz >= g.dcs_off_khz) {
       c->req_all_cores = true;
-   else if (c->req_khz < g.dcs_off_khz * 85u / 100u && c->util_ema < 35.0)
-      c->req_all_cores = false;
+   } else if (paced_steady && c->req_khz <= g.min_khz) {
+      if (c->util_ema >= 88.0 || (loading >= 92))
+         c->req_all_cores = true;
+      else if (c->util_ema < 84.0)
+         c->req_all_cores = false;
+   } else {
+      if (c->util_ema >= 55.0)
+         c->req_all_cores = true;
+      else if (c->req_khz < g.dcs_off_khz * 85u / 100u && c->util_ema < 35.0)
+         c->req_all_cores = false;
+   }
 
-   c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct);
+   c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct,
+                                         paced_steady);
 }
 
 static void

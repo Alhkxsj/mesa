@@ -5546,10 +5546,12 @@ zink_resource_copy_region(struct pipe_context *pctx,
                                VK_IMAGE_LAYOUT_GENERAL,
                                VK_ACCESS_TRANSFER_READ_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT);
-         screen->image_barrier(ctx, src,
-                               VK_IMAGE_LAYOUT_GENERAL,
-                               VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+         if (src == dst) {
+            screen->image_barrier(ctx, src,
+                                  VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+         }
       } else {
          zink_resource_setup_transfer_layouts(ctx, src, dst);
       }

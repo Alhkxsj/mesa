@@ -82,10 +82,12 @@ blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool *
                               VK_IMAGE_LAYOUT_GENERAL,
                               VK_ACCESS_TRANSFER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, use_src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+      if (use_src == dst) {
+         screen->image_barrier(ctx, use_src,
+                                 VK_IMAGE_LAYOUT_GENERAL,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT);
+      }
    } else {
       zink_resource_setup_transfer_layouts(ctx, use_src, dst);
    }
@@ -321,10 +323,12 @@ blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool *n
                               VK_IMAGE_LAYOUT_GENERAL,
                               VK_ACCESS_TRANSFER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, use_src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+      if (use_src == dst) {
+         screen->image_barrier(ctx, use_src,
+                                 VK_IMAGE_LAYOUT_GENERAL,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT);
+      }
    } else {
       zink_resource_setup_transfer_layouts(ctx, use_src, dst);
    }
