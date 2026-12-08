@@ -68,6 +68,54 @@ create_instance(VkInstance *instance, const char *extension)
    return panvk_CreateInstance(&info, NULL, instance);
 }
 
+static void
+test_instance_versions(void)
+{
+   const struct {
+      const char *experiment;
+      uint32_t version;
+   } cases[] = {
+      {NULL, VK_API_VERSION_1_4},
+      {"", VK_API_VERSION_1_4},
+      {"xapiVersion1.0", VK_API_VERSION_1_4},
+      {"apiVersion1.0foo", VK_API_VERSION_1_4},
+      {"apiVersion1.1foo,apiVersion1.2foo,apiVersion1.3foo", VK_API_VERSION_1_4},
+      {"apiVersion1.0", VK_API_VERSION_1_0},
+      {"apiVersion1.1", VK_API_VERSION_1_1},
+      {"apiVersion1.2", VK_API_VERSION_1_2},
+      {"apiVersion1.3", VK_API_VERSION_1_3},
+      {"unknown,apiVersion1.0,unknown", VK_API_VERSION_1_0},
+      {"apiVersion1.3,apiVersion1.2,apiVersion1.1", VK_API_VERSION_1_1},
+      {"apiVersion1.1,apiVersion1.2,apiVersion1.3", VK_API_VERSION_1_1},
+      {"apiVersion1.3,apiVersion1.0,apiVersion1.1", VK_API_VERSION_1_0},
+      {"apiVersion1.0,apiVersion1.3", VK_API_VERSION_1_0},
+      {",apiVersion1.2,,", VK_API_VERSION_1_2},
+      {"xapiVersion1.0,apiVersion1.3", VK_API_VERSION_1_3},
+   };
+
+   PFN_vkEnumerateInstanceVersion enumerate_version =
+      (PFN_vkEnumerateInstanceVersion)panvk_GetInstanceProcAddr(
+         VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+   assert(enumerate_version);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      if (cases[i].experiment)
+         assert(setenv("PANVK_KBASE_EXPERIMENT", cases[i].experiment, 1) == 0);
+      else
+         assert(unsetenv("PANVK_KBASE_EXPERIMENT") == 0);
+
+      uint32_t version = 0;
+      assert(enumerate_version(&version) == VK_SUCCESS);
+      assert(version == cases[i].version);
+
+      struct vk_properties properties = {0};
+      panvk_kbase_physical_device_properties(&properties);
+      assert(properties.apiVersion == version);
+   }
+
+   assert(unsetenv("PANVK_KBASE_EXPERIMENT") == 0);
+}
+
 int
 main(void)
 {
@@ -85,6 +133,7 @@ main(void)
    assert(create_instance(&invalid, NULL) == VK_ERROR_INITIALIZATION_FAILED);
    assert(!kbase_initializations && !drm_initializations);
    setenv("PAN_KMOD_RESTRICT_TO_BACKENDS", "kbase", 1);
+   test_instance_versions();
    /* Surface extensions are declared so the software presentation path can
     * create a swapchain; without the opt-in nothing else claims them yet. */
    assert(create_instance(&invalid, VK_KHR_SURFACE_EXTENSION_NAME) == VK_SUCCESS);

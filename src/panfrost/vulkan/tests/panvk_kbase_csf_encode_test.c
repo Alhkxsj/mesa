@@ -12,6 +12,127 @@
 #define ENCODE_NAME_(arch) panvk_v##arch##_kbase_csf_encode
 #define ENCODE_NAME(arch) ENCODE_NAME_(arch)
 
+static uint64_t
+test_reg64(const uint32_t *registers, unsigned index, unsigned count)
+{
+   assert(!(index & 1) && index + 1 < count);
+   return registers[index] | ((uint64_t)registers[index + 1] << 32);
+}
+
+static void
+test_timeline_u64(struct panvk_kbase_csf_encode_info info)
+{
+   static const struct {
+      uint64_t previous;
+      uint64_t value;
+   } cases[] = {
+      {UINT32_MAX - 1, (uint64_t)UINT32_MAX + 1},
+      {0, UINT64_C(1) << 32},
+      {UINT64_C(1) << 32, (UINT64_C(1) << 48) + 3},
+      {(UINT64_C(1) << 63) - 1, (UINT64_C(1) << 63) + 1},
+      {0, UINT64_MAX},
+      {UINT64_MAX - 1, UINT64_MAX},
+   };
+   static const unsigned register_counts[] = {8, 96, 254};
+
+   for (unsigned r = 0; r < sizeof(register_counts) / sizeof(register_counts[0]); r++) {
+      info.register_count = register_counts[r];
+      for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+         struct panvk_kbase_timeline_wait wait = {
+            .address = 0x900000,
+            .value = cases[c].value,
+         };
+         struct panvk_kbase_timeline_signal signal = {
+            .address = 0xa00000,
+            .previous_value = cases[c].previous,
+            .value = cases[c].value,
+            .add_value = cases[c].value - cases[c].previous,
+         };
+         info.timeline_waits = &wait;
+         info.timeline_wait_count = 1;
+         info.timeline_signals = &signal;
+         info.timeline_signal_count = 1;
+
+         uint64_t commands[256] = {0};
+         uint32_t size = 0;
+         assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+         uint32_t registers[256] = {0};
+         unsigned waits = 0, signals = 0;
+         unsigned wait_index = UINT32_MAX, call_index = UINT32_MAX;
+         unsigned signal_index = UINT32_MAX;
+         for (unsigned i = 0; i < size / 8; i++) {
+            uint8_t opcode = commands[i] >> 56;
+            if (opcode == MALI_CS_OPCODE_MOVE32) {
+               struct MALI_CS_MOVE32 packet;
+               MALI_CS_MOVE32_unpack(
+                  (const struct mali_cs_move32_packed *)&commands[i], &packet);
+               assert(packet.destination < info.register_count);
+               registers[packet.destination] = packet.immediate;
+            } else if (opcode == MALI_CS_OPCODE_MOVE48) {
+               struct MALI_CS_MOVE48 packet;
+               MALI_CS_MOVE48_unpack(
+                  (const struct mali_cs_move48_packed *)&commands[i], &packet);
+               assert(!(packet.destination & 1));
+               assert(packet.destination + 1 < info.register_count);
+               registers[packet.destination] = packet.immediate;
+               registers[packet.destination + 1] = packet.immediate >> 32;
+            } else if (opcode == MALI_CS_OPCODE_CALL) {
+               call_index = i;
+            } else if (opcode == MALI_CS_OPCODE_SYNC_WAIT64) {
+               struct MALI_CS_SYNC_WAIT64 packet;
+               MALI_CS_SYNC_WAIT64_unpack(
+                  (const struct mali_cs_sync_wait64_packed *)&commands[i], &packet);
+               assert(!packet.error_reject);
+               assert(packet.condition == MALI_CS_CONDITION_GREATER);
+               assert(test_reg64(registers, packet.address, info.register_count) ==
+                      wait.address);
+               uint64_t threshold = test_reg64(registers, packet.data,
+                                                info.register_count);
+               assert(threshold == wait.value - 1);
+               assert(!(cases[c].previous > threshold));
+               assert(wait.value > threshold);
+               wait_index = i;
+               waits++;
+            } else if (opcode == MALI_CS_OPCODE_SYNC_ADD64) {
+               struct MALI_CS_SYNC_ADD64 packet;
+               MALI_CS_SYNC_ADD64_unpack(
+                  (const struct mali_cs_sync_add64_packed *)&commands[i], &packet);
+               uint64_t address = test_reg64(registers, packet.address,
+                                              info.register_count);
+               if (address != signal.address)
+                  continue;
+               assert(packet.error_propagate);
+               assert(packet.scope == MALI_CS_SYNC_SCOPE_SYSTEM);
+               uint64_t add = test_reg64(registers, packet.data,
+                                          info.register_count);
+               assert(add == signal.add_value);
+               assert(signal.previous_value + add == signal.value);
+               signal_index = i;
+               signals++;
+            } else {
+               assert(opcode != MALI_CS_OPCODE_SYNC_ADD32);
+            }
+         }
+         assert(waits == 1 && signals == 1);
+         assert(wait_index < call_index && call_index < signal_index);
+
+         uint32_t exact_size = size;
+         assert(ENCODE_NAME(PAN_ARCH)(&info, commands, exact_size, &size));
+         assert(size == exact_size);
+         uint64_t before[256];
+         memcpy(before, commands, sizeof(before));
+         assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, exact_size - 8, &size));
+         assert(size == 0 && memcmp(before, commands, sizeof(before)) == 0);
+
+         wait.address += 4;
+         assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+         wait.address -= 4;
+         signal.address += 4;
+         assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -37,6 +158,7 @@ main(void)
    uint32_t size = 0;
    assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
    assert(size > 0 && size <= sizeof(commands) && !(size & 7));
+   test_timeline_u64(info);
    unsigned flush_index = UINT32_MAX, call_index = UINT32_MAX;
    unsigned all_wait_index = UINT32_MAX, sync_index = UINT32_MAX;
    unsigned flush_wait_index = UINT32_MAX;
@@ -154,7 +276,7 @@ main(void)
    info.timeline_signal_count = 1;
    assert(ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size));
    unsigned completion_wait_count = 0;
-   unsigned timeline_add32_count = 0;
+   unsigned timeline_add64_count = 0;
    unsigned timeline_call_index = UINT32_MAX;
    unsigned completion_wait_index = UINT32_MAX;
    for (unsigned i = 0; i < size / 8; i++) {
@@ -163,14 +285,14 @@ main(void)
          timeline_call_index = i;
       if (opcode == MALI_CS_OPCODE_SYNC_WAIT64)
          completion_wait_count++;
-      if (opcode == MALI_CS_OPCODE_SYNC_ADD32)
-         timeline_add32_count++;
+      if (opcode == MALI_CS_OPCODE_SYNC_ADD64)
+         timeline_add64_count++;
       if (opcode == MALI_CS_OPCODE_SYNC_WAIT64 &&
           timeline_call_index != UINT32_MAX)
          completion_wait_index = i;
    }
    assert(completion_wait_count == 1);
-   assert(timeline_add32_count == 1);
+   assert(timeline_add64_count == 2);
    assert(timeline_call_index < completion_wait_index);
 
    /* GPU-side timeline waits: the wait is emitted before the call into the gated
@@ -233,8 +355,6 @@ main(void)
    assert(gating_flush_index < gating_wait_index);
    assert(gating_wait_index < gating_call_index);
 
-   /* A wait description with no address, or one that is not 4-byte aligned, is
-    * refused rather than encoded. */
    info.timeline_waits = NULL;
    assert(!ENCODE_NAME(PAN_ARCH)(&info, commands, sizeof(commands), &size) && size == 0);
    struct panvk_kbase_timeline_wait bad_wait = {

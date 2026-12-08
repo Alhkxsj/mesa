@@ -23,7 +23,7 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size,
       free(bo);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
-   bo->addr.dev = 0x100000;
+   bo->addr.dev = (uintptr_t)bo->addr.host;
    bo->dev = dev;
    bo->refcnt = 1;
    *out = bo;

@@ -814,12 +814,7 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
       properties->timestampPeriod = 1.0f;
    }
 
-   /* kbase timeline values live in a 32-bit payload word inside a
-    * BASE_MEM_CSF_EVENT BO: the GPU signal is a SYNC_ADD32, the host path
-    * stores a uint32, and init/signal/wait all reject anything above
-    * UINT32_MAX.  The generic INT64_MAX advertisement is only truthful for a
-    * 64-bit payload, so scope the limit to the width kbase actually has. */
-   properties->maxTimelineSemaphoreValueDifference = UINT32_MAX;
+   properties->maxTimelineSemaphoreValueDifference = UINT64_MAX;
 
    if (properties->apiVersion < VK_API_VERSION_1_4) {
       properties->polygonModePointSize = false;

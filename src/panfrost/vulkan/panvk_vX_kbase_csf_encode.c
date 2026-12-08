@@ -32,15 +32,6 @@ kbase_move64_to(struct cs_builder *b, struct cs_index dest, uint64_t value)
    cs_move32_to(b, high, value >> 32);
 }
 
-/* Emit "block until *address > value - 1", i.e. until the 64-bit counter at
- * address is at least value.  The captured vendor ring wait for the same
- * condition is MOVE48 addr; MOVE32 lo; MOVE32 hi; SYNC_WAIT64, with the
- * threshold in the low 48 bits and Condition=GREATER, so the threshold is
- * written as two explicit MOVE32s: that also zeroes the high half of the
- * register pair instead of leaving it undefined.  The two halves are addressed
- * as plain single-register indices rather than through cs_extract32(), because
- * the scratch pair sits at the top of the register file reserved for the
- * kernel, which the builder's tuple helper refuses to hand out. */
 static void
 kbase_sync64_wait(struct cs_builder *b, struct cs_index addr64,
                   struct cs_index value64, uint64_t address, uint64_t value)
@@ -142,14 +133,14 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
    }
    for (uint32_t i = 0; i < info->timeline_wait_count; i++) {
       const struct panvk_kbase_timeline_wait *wait = &info->timeline_waits[i];
-      if (!wait->address || (wait->address & 3))
+      if (!wait->address || (wait->address & 0xf))
          return false;
    }
    for (uint32_t i = 0; i < info->timeline_signal_count; i++) {
       const struct panvk_kbase_timeline_signal *signal =
          &info->timeline_signals[i];
-      if (!signal->address || (signal->address & 3) ||
-          !signal->add_value || signal->add_value > UINT32_MAX ||
+      if (!signal->address || (signal->address & 0xf) ||
+          !signal->add_value ||
           signal->value <= signal->previous_value ||
           signal->add_value != signal->value - signal->previous_value)
          return false;
@@ -169,9 +160,6 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
    cs_builder_init(&b, &conf, buffer);
 
 #if PAN_ARCH >= 11
-   /* These endpoints are local to the CS group.  A cross-group timeline wait
-    * is emitted in the stream itself (see the timeline_waits loop below), and
-    * the signal payload is emitted by a system-scope SYNC_ADD32. */
    cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT,
                       info->iterator_slot);
    cs_set_state_imm32(&b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT,
@@ -261,8 +249,8 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
          const struct panvk_kbase_timeline_signal *signal =
             &info->timeline_signals[i];
          kbase_move64_to(&b, addr64, signal->address);
-         cs_move32_to(&b, val32, signal->add_value);
-         cs_sync32_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val32, addr64,
+         kbase_move64_to(&b, val64, signal->add_value);
+         cs_sync64_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val64, addr64,
                        cs_defer(0, info->deferred_slot));
          cs_wait_slot(&b, info->deferred_slot);
       }
