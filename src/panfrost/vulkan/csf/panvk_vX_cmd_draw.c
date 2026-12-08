@@ -279,8 +279,8 @@ panvk_per_arch(device_draw_context_init)(struct panvk_device *dev)
          assert(idx == 0 ||
                 fn_length == dev->draw_ctx->fn_set_fbds_provoking_vertex_stride);
          dev->draw_ctx->fn_set_fbds_provoking_vertex_stride = fn_length;
-         dev->dump_region_size[PANVK_SUBQUEUE_VERTEX_TILER] =
-            MAX2(dev->dump_region_size[PANVK_SUBQUEUE_VERTEX_TILER],
+         dev->dump_region_size[PANVK_SUBQUEUE_FRAGMENT] =
+            MAX2(dev->dump_region_size[PANVK_SUBQUEUE_FRAGMENT],
                  dump_region_size);
       }
    }
