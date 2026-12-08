@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <linux/dma-heap.h>
@@ -408,20 +409,25 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       if (access("/sys/devices/platform/mgm", F_OK) == 0) {
          dev->gpu_mem_group = 6;
       } else {
-         union kbase_ioctl_mem_alloc probe = {
-            .in = {
-               .va_pages = 1,
-               .commit_pages = 1,
-               .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                        BASE_MEM_COHERENT_LOCAL | (6ull << 22),
-            },
-         };
-         if (ioctl(fd, KBASE_IOCTL_MEM_ALLOC, &probe) == 0) {
-            struct kbase_ioctl_mem_free free_req = {
-               .gpu_addr = probe.out.gpu_va,
+         struct stat st;
+         if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+            union kbase_ioctl_mem_alloc probe = {
+               .in = {
+                  .va_pages = 1,
+                  .commit_pages = 1,
+                  .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+                           BASE_MEM_COHERENT_LOCAL | (6ull << 22),
+               },
             };
-            ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
-            dev->gpu_mem_group = 6;
+            if (ioctl(fd, KBASE_IOCTL_MEM_ALLOC, &probe) == 0) {
+               struct kbase_ioctl_mem_free free_req = {
+                  .gpu_addr = probe.out.gpu_va,
+               };
+               ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
+               dev->gpu_mem_group = 6;
+            } else {
+               dev->gpu_mem_group = 0;
+            }
          } else {
             dev->gpu_mem_group = 0;
          }
