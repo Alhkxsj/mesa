@@ -8491,7 +8491,8 @@ launch_tess_draw_one(struct panvk_cmd_buffer *cmdbuf,
       dyns->vp.viewport_count > 1;
    const bool need_compact = non_solid_tri || has_cull || has_multi_vp;
    const bool use_tes_cs =
-      (has_gs || has_tes_xfb_writes || need_compact) &&
+      (has_gs || has_tes_xfb_writes || need_compact ||
+       (tes_rast_discard && tes_hw->info.writes_global)) &&
       tes_cs != NULL && panvk_priv_mem_check_alloc(tes_cs->spd);
 
    const uint32_t vs_out_stride_B =
