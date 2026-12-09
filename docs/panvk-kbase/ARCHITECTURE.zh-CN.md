@@ -47,7 +47,7 @@
   - 单次 `vkQueueSubmit` 内最多 32 个 Command Buffer 合并为每个活跃子队列单条 ring entry / 单次 doorbell（`PANVK_KBASE_SUBMIT_BATCH=1`）；Secondary Command Buffer 结尾不做全芯片 `L2+LSC` 清理；提交尾清与纯图形 Timeline Semaphore 信号融合进尾批，省去空队列多余 doorbell。
   - 屏障刷新按子队列归属细化（`collect_subqueue_cache_flushes()`）：`HOST_WRITE` 仅刷目标子队列，RO L1 `OTHERS=INVALIDATE` 按目标阶段过滤，避免纯图形 RTT 采样误唤醒空闲 `COMPUTE` 子队列。
 - **低开销同步等待**：
-  - `kbase_csf_wait()` 与 `panvk_kbase_timeline.c` 在 `IO_COHERENT` BO 上直接原子读 `seqno_map`，默认使用 AArch64 `sevl/wfe/ldaxr` 等待（`PANVK_KBASE_WAIT_WFE=1`，剩余超时 `< 100 µs` 或非一致 BO 回退忙等）；忙等路径使用 `CNTVCT_EL0` 计时与自适应 `1× / 4× / 8× ISB` 退避（避免 Cortex-X4/A720 上 NOP 的 `yield`）。
+  - `kbase_csf_wait()` 与 `panvk_kbase_timeline.c` 在 `IO_COHERENT` BO 上直接原子读 `seqno_map`，仅在显式设 `PANVK_KBASE_WAIT_WFE=1` 时使用 AArch64 `sevl/wfe/ldaxr` 等待（默认 `0` 忙等：`WFE` 的恢复依赖内核完成中断，会吃掉 `PANVK_KBASE_WAIT_SPIN_US` 用户态轮询窗口；剩余超时 `< 100 µs` 或非一致 BO 同样回退忙等）；忙等路径使用 `CNTVCT_EL0` 计时与自适应 `1× / 4× / 8× ISB` 退避（避免 Cortex-X4/A720 上 NOP 的 `yield`）。
 - **用户态 12 桶 BO 缓存与天玑 SLC**：
   - `kbase_kmod.c` 内置 12 档 2 的幂分桶 BO 缓存（`4 KiB`–`8 MiB`，按 `(vm, size, req_flags)` 精确匹配，桶内 LIFO 保热 TLB/SLC、全局 LRU 默认 64 MiB 上限 / 2 s TTL，`munmap`/`MEM_FREE` 在锁外执行，遇 OOM 自动清空重试）。
   - 通过 `kbase_kmod_dev_gpu_mem_group()` 统一探测 `/sys/devices/platform/mgm` 与 `prod_id`，在天玑 G720/G925 上自动对纯 GPU 显存和 Tiler Heap 绑定 MTK SLC `group 6`（失败退回 `group 0`）；驱动内部控制流/同步 BO（CSF ring、seqno、timeline、priv_bo）默认开启硬件 ACE-Lite `IO_COHERENT`。
@@ -133,7 +133,7 @@
 | `PANVK_KBASE_BO_CACHE_MB` | `64` | 用户态 BO 缓存容量上限（MiB，最大 `512`） |
 | `PANVK_KBASE_USER_CACHE_SYNC` | `1` | 在 ARM64 用户态执行 `dc civac` 缓存维护（`0` 强制走内核 ioctl） |
 | `PANVK_KBASE_DMA_HEAP` | `/dev/dma_heap/system` | 导出 dma-buf 时使用的 DMA-HEAP 路径 |
-| `PANVK_KBASE_WAIT_WFE` | `1` | `IO_COHERENT` 队列等待优先使用 `sevl/wfe/ldaxr`（`0` 改用 `CNTVCT_EL0` + 自适应 ISB 自旋） |
+| `PANVK_KBASE_WAIT_WFE` | `0`（opt-in） | 设 `1` 时 `IO_COHERENT` 队列等待使用 `sevl/wfe/ldaxr`；默认 `0` 走 `CNTVCT_EL0` + 自适应 ISB 自旋 |
 | `PANVK_KBASE_WAIT_SPIN_US` | `250` | 进 `ppoll` 睡眠前的用户态短自旋上限（微秒） |
 | `PANVK_KBASE_ASYNC_SUBMIT` | `1` | 异步提交门铃控制（`0` 退回同步等待每次提交） |
 

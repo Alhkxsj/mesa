@@ -1655,7 +1655,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    int use_wfe = atomic_load_explicit(&wait_wfe_state, memory_order_relaxed);
    if (use_wfe < 0) {
       const char *env = getenv("PANVK_KBASE_WAIT_WFE");
-      use_wfe = (!env || env[0] != '0') ? 1 : 0;
+      use_wfe = (env && env[0] == '1') ? 1 : 0;
       atomic_store_explicit(&wait_wfe_state, use_wfe, memory_order_relaxed);
    }
 

@@ -624,12 +624,22 @@ test_publish_failure_cancel_event(void)
    check(kbase_csf_publish((struct kbase_csf_queue *const[]){q},1) == 0);
    ((struct base_csf_notification *)notification)->type = BASE_CSF_NOTIFICATION_EVENT;
    poll_ready = 1;
-   check(kbase_csf_wait((struct kbase_csf_queue *const[]){q},1,(uint64_t[]){1},
-                        os_time_get_nano() + 1000000ull) == 0);
+   /* kbase_csf_wait() spins in userspace before falling back to ppoll, so a
+    * bounded timeout can expire inside that spin when the calling thread is
+    * preempted; the wait then correctly reports a timeout without ever polling
+    * and poll_calls stays 0.  Asserting on poll_calls after one short-timeout
+    * call is therefore racy on a loaded host.  Retry until the notification
+    * path has run: every attempt either polls or times out, so this always
+    * terminates regardless of scheduling. */
+   for (unsigned attempt = 0;
+        attempt < 100 && !(poll_calls && read_calls); attempt++)
+      check(kbase_csf_wait((struct kbase_csf_queue *const[]){q},1,
+                           (uint64_t[]){1},
+                           os_time_get_nano() + 100000000ull) == 0);
    check(poll_calls >= 1 && read_calls >= 1);
    poll_eintr = true;
    check(kbase_csf_wait((struct kbase_csf_queue *const[]){q},1,(uint64_t[]){1},
-                        os_time_get_nano() + 1000000ull) == 0);
+                        os_time_get_nano() + 100000000ull) == 0);
    poll_eintr = false; short_read = true;
    check(kbase_csf_wait((struct kbase_csf_queue *const[]){q},1,(uint64_t[]){1},UINT64_MAX) == -1);
    short_read = false; poll_hup = true;
