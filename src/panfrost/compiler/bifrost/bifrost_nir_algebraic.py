@@ -150,6 +150,8 @@ SHIFTS = [
     ('ishl', 'lshift'),
     ('ushr', 'rshift'),
     ('ishr', 'arshift'),
+    ('urol', 'lrot'),
+    ('uror', 'rrot'),
 ]
 
 for (ns, ps), lop in itertools.product(SHIFTS, LOPS):

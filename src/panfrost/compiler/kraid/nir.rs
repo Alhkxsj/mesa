@@ -2822,6 +2822,7 @@ impl<'a> ShaderFromNir<'a> {
         let bb = BasicBlock {
             label,
             instrs: b.into_vec(),
+            loop_depth: u32::MAX,
         };
         cfg.add_node(label, bb);
     }
@@ -2896,6 +2897,13 @@ impl<'a> ShaderFromNir<'a> {
         // starting block
         if !self.preload_map.is_empty() {
             blocks[0].instrs.splice(..0, self.create_preload_instrs());
+        }
+
+        // Gather loop depth early to avoid NIR rewrites, backend optimizations
+        // don't remove or unroll loops
+        for bi in 0..blocks.len() {
+            blocks[bi].loop_depth =
+                blocks.loop_depth(bi).try_into().unwrap_or(u32::MAX);
         }
 
         let constant_pool = self.constant_pool_used.then(|| ConstantPool {

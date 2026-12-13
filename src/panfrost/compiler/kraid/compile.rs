@@ -37,6 +37,12 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         has_bitfield_select: true,
         has_uclz: true,
 
+        has_rotate8: true,
+        has_rotate16: true,
+        // In v11 32-bit shift/lops are on the CVT, we're better off with the
+        // lowered version instead of using the SFU.
+        has_rotate32: arch <= 10,
+
         lower_pack_64_4x16: true,
         lower_pack_half_2x16: true,
         lower_pack_unorm_2x16: true,
@@ -94,7 +100,6 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         has_sdot_4x8_sat: true,
         has_sudot_4x8: true,
         has_sudot_4x8_sat: true,
-        has_rotate32: true,
 
         divergence_analysis_options: if merge_wg {
             nir_divergence_across_subgroups
@@ -318,6 +323,7 @@ pub extern "C" fn kraid_compile_nir(
     // These have to happen after register allocation because they may add
     // critical edges.
     pass!(s.opt_jump_thread());
+    pass!(s.opt_branch_over_jump());
     pass!(s.opt_fall_through());
 
     // These have to happen last since we can't remove any instructions after
