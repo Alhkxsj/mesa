@@ -2969,8 +2969,16 @@ glsl_float64_funcs_to_nir(struct gl_context *ctx,
    struct gl_shader *sh = _mesa_new_shader(-1, MESA_SHADER_VERTEX);
    sh->Source = float64_source;
    sh->CompileStatus = COMPILE_FAILURE;
+   unsigned saved_glsl = ctx->Const.GLSLVersion;
+   unsigned saved_glsl_compat = ctx->Const.GLSLVersionCompat;
+   if (ctx->Const.GLSLVersion < 400)
+      ctx->Const.GLSLVersion = 400;
+   if (ctx->Const.GLSLVersionCompat < 400)
+      ctx->Const.GLSLVersionCompat = 400;
    _mesa_glsl_compile_shader(ctx, sh, NULL, false, false, true);
-   nir_shader *nir = nir_shader_clone(NULL, sh->nir);
+   ctx->Const.GLSLVersion = saved_glsl;
+   ctx->Const.GLSLVersionCompat = saved_glsl_compat;
+   nir_shader *nir = sh->nir ? nir_shader_clone(NULL, sh->nir) : NULL;
 
    if (!sh->CompileStatus) {
       if (sh->InfoLog) {

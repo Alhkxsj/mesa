@@ -4118,6 +4118,8 @@ zink_flush_queue(struct zink_context *ctx)
 static void
 pre_sync_transfer_barrier(struct zink_context *ctx, struct zink_resource *res, bool unsync)
 {
+   if (res->queue == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkImageLayout layout = screen->driver_workarounds.general_layout ? VK_IMAGE_LAYOUT_GENERAL :
                            /* assume that all depth buffers which are not swapchain images will be used for sampling to avoid splitting renderpasses */
@@ -4177,7 +4179,7 @@ unbind_fb_surface(struct zink_context *ctx, const struct pipe_surface *surf, uns
       if (res->sampler_bind_count[0] || res->image_bind_count[0]) {
          /* force sync after unbind */
          if (general_layout) {
-            if (!ctx->blitting)
+            if (!ctx->blitting && res->queue != VK_QUEUE_FAMILY_FOREIGN_EXT)
                zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, res->barrier_access[0], res->gfx_barrier);
          } else {
             update_res_sampler_layouts(ctx, res);
@@ -5544,10 +5546,12 @@ zink_resource_copy_region(struct pipe_context *pctx,
                                VK_IMAGE_LAYOUT_GENERAL,
                                VK_ACCESS_TRANSFER_READ_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT);
-         screen->image_barrier(ctx, src,
-                               VK_IMAGE_LAYOUT_GENERAL,
-                               VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+         if (src == dst) {
+            screen->image_barrier(ctx, src,
+                                  VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+         }
       } else {
          zink_resource_setup_transfer_layouts(ctx, src, dst);
       }

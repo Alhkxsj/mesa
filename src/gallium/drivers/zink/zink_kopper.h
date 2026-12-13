@@ -67,6 +67,7 @@ struct kopper_swapchain {
    VkSwapchainCreateInfoKHR scci;
    unsigned num_acquires;
    unsigned max_acquires;
+   unsigned caps_min_image_count;
    unsigned async_presents;
    struct util_queue_fence present_fence;
    struct zink_batch_usage *batch_uses;

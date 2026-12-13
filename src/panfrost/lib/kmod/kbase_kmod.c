@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <linux/dma-heap.h>
@@ -321,8 +322,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    free(props_buf);
 
    props.timestamp_frequency = kbase_cntfrq();
-   if (props.timestamp_frequency)
+   if (props.timestamp_frequency) {
       props.timestamp_cycles_to_ns_factor = 1e9 / props.timestamp_frequency;
+      props.gpu_can_query_timestamp = true;
+      props.timestamp_device_coherent = true;
+   }
 
    struct kbase_kmod_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
    if (!dev) {
@@ -405,20 +409,25 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       if (access("/sys/devices/platform/mgm", F_OK) == 0) {
          dev->gpu_mem_group = 6;
       } else {
-         union kbase_ioctl_mem_alloc probe = {
-            .in = {
-               .va_pages = 1,
-               .commit_pages = 1,
-               .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                        BASE_MEM_COHERENT_LOCAL | (6ull << 22),
-            },
-         };
-         if (ioctl(fd, KBASE_IOCTL_MEM_ALLOC, &probe) == 0) {
-            struct kbase_ioctl_mem_free free_req = {
-               .gpu_addr = probe.out.gpu_va,
+         struct stat st;
+         if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+            union kbase_ioctl_mem_alloc probe = {
+               .in = {
+                  .va_pages = 1,
+                  .commit_pages = 1,
+                  .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+                           BASE_MEM_COHERENT_LOCAL | (6ull << 22),
+               },
             };
-            ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
-            dev->gpu_mem_group = 6;
+            if (ioctl(fd, KBASE_IOCTL_MEM_ALLOC, &probe) == 0) {
+               struct kbase_ioctl_mem_free free_req = {
+                  .gpu_addr = probe.out.gpu_va,
+               };
+               ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
+               dev->gpu_mem_group = 6;
+            } else {
+               dev->gpu_mem_group = 0;
+            }
          } else {
             dev->gpu_mem_group = 0;
          }
@@ -458,14 +467,18 @@ kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
       return fd;
    }
 
+   /* Prefer CPU-cached dma-heap on Gallium Panfrost: Termux:X11 DRI3 reads
+    * presented pixmaps on the CPU after DMA_BUF_IOCTL_SYNC, where ARM64 NC/WC
+    * uncached reads regress glmark2 by 8-19%. Fall back to uncached heaps only
+    * if cached heaps are unavailable (or explicitly selected via env). */
    static const struct {
       const char *path;
       bool uncached;
    } candidates[] = {
-      { "/dev/dma_heap/mtk_mm-uncached", true },
-      { "/dev/dma_heap/system-uncached", true },
-      { "/dev/dma_heap/mtk_mm", false },
       { "/dev/dma_heap/system", false },
+      { "/dev/dma_heap/mtk_mm", false },
+      { "/dev/dma_heap/system-uncached", true },
+      { "/dev/dma_heap/mtk_mm-uncached", true },
    };
    int last_errno = ENOENT;
    for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
@@ -1155,6 +1168,21 @@ kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
    return kdev->gpu_mem_group;
 }
 
+void
+kbase_kmod_dev_set_bo_cache_max_bytes(struct pan_kmod_dev *base,
+                                      uint64_t max_bytes)
+{
+   if (!base || base->ops != &kbase_kmod_ops)
+      return;
+   struct kbase_kmod_dev *dev =
+      container_of(base, struct kbase_kmod_dev, base);
+   simple_mtx_lock(&dev->bo_cache.lock);
+   dev->bo_cache.max_bytes = max_bytes;
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   if (max_bytes == 0)
+      kbase_bo_cache_purge(dev, NULL);
+}
+
 bool
 kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
 {
@@ -1687,8 +1715,14 @@ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
 static uint64_t
 kbase_kmod_query_timestamp(UNUSED const struct pan_kmod_dev *dev)
 {
+#if defined(__aarch64__)
+   uint64_t val = 0;
+   __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
+   return val;
+#else
    errno = ENOTSUP;
    return 0;
+#endif
 }
 
 static struct pan_kmod_perf_session *

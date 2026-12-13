@@ -952,14 +952,14 @@ zink_init_screen_caps(struct zink_screen *screen)
          quirk |= PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_NV50;
       caps->texture_border_color_quirk = quirk;
    }
-   /* TODO: 32K textures are broken */
+   /* TODO: 32K textures are broken; pipe_box::z/depth are int16_t (max 16K) */
    caps->max_texture_2d_size =
       MIN3(screen->info.props.limits.maxImageDimension1D,
            screen->info.props.limits.maxImageDimension2D, 16384);
    caps->max_texture_3d_levels =
-      1 + util_logbase2(screen->info.props.limits.maxImageDimension3D);
+      1 + util_logbase2(MIN2(screen->info.props.limits.maxImageDimension3D, 16384));
    caps->max_texture_cube_levels =
-      1 + util_logbase2(screen->info.props.limits.maxImageDimensionCube);
+      1 + util_logbase2(MIN2(screen->info.props.limits.maxImageDimensionCube, 16384));
 
    caps->fragment_shader_texture_lod = true;
    caps->fragment_shader_derivatives = true;
@@ -976,7 +976,9 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->stream_output_pause_resume =
    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
 
-   caps->max_texture_array_layers = screen->info.props.limits.maxImageArrayLayers;
+   /* pipe_resource::array_size is uint16_t and pipe_box::z/depth are int16_t (max 16K) */
+   caps->max_texture_array_layers =
+      MIN2(screen->info.props.limits.maxImageArrayLayers, 16384);
 
    caps->depth_clip_disable = screen->info.have_EXT_depth_clip_enable;
 
@@ -3231,6 +3233,7 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_RADV:
    case VK_DRIVER_ID_MESA_NVK:
    case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
+   case VK_DRIVER_ID_MESA_PANVK:
       screen->driver_workarounds.general_depth_layout = true;
       break;
    default:
@@ -3242,9 +3245,13 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_NVK:
    case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
    case VK_DRIVER_ID_MESA_TURNIP:
-   case VK_DRIVER_ID_MESA_PANVK:
    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
       screen->driver_workarounds.general_layout = true;
+      break;
+   case VK_DRIVER_ID_MESA_PANVK:
+      /* Deferred per-image barriers outperform eager general_layout memory
+       * barriers on multi-pass TBDR workloads (e.g. +21% terrain, +9% refract). */
+      screen->driver_workarounds.general_layout = false;
       break;
    default:
       screen->driver_workarounds.general_layout = screen->info.have_KHR_unified_image_layouts;
@@ -3600,6 +3607,30 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
             screen->heap_map[i][screen->heap_count[i]++] = j;
          }
       }
+   }
+
+   /* On PanVK UMA (e.g. Mali kbase without global IO coherency), memoryTypes
+    * intentionally lists HOST_COHERENT (uncached WC) before HOST_CACHED (WB)
+    * for buggy Vulkan apps that omit flush/invalidate calls. Zink tracks
+    * obj->coherent accurately and always issues scoped Flush/Invalidate ranges,
+    * while coherent/persistent buffers route to ZINK_HEAP_HOST_VISIBLE_COHERENT.
+    * Prefer HOST_CACHED first in ZINK_HEAP_DEVICE_LOCAL_VISIBLE to avoid slow
+    * ARM64 CPU reads from WC memory during buffer shadowing and readbacks. */
+   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK &&
+       !debug_get_bool_option("ZINK_NO_PANVK_CACHED_VRAM", false)) {
+      uint8_t *vis = screen->heap_map[ZINK_HEAP_DEVICE_LOCAL_VISIBLE];
+      unsigned n = screen->heap_count[ZINK_HEAP_DEVICE_LOCAL_VISIBLE];
+      uint8_t ordered[VK_MAX_MEMORY_TYPES];
+      unsigned out = 0;
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned k = 0; k < n; k++) {
+            bool cached = (screen->info.mem_props.memoryTypes[vis[k]].propertyFlags &
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            if ((pass == 0) == cached)
+               ordered[out++] = vis[k];
+         }
+      }
+      memcpy(vis, ordered, out);
    }
 
    bool maybe_has_rebar = true;

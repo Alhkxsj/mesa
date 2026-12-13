@@ -363,6 +363,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->EXT_border_color_swizzle = api14;
       extensions->EXT_provoking_vertex = api14;
       extensions->EXT_primitive_topology_list_restart = api14;
+      extensions->EXT_primitives_generated_query = api14;
       extensions->EXT_image_2d_view_of_3d = api14;
       extensions->EXT_image_sliced_view_of_3d = api14;
       extensions->EXT_image_view_min_lod = api14;
@@ -506,7 +507,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderResourceMinLod = api14;
       features->variableMultisampleRate = api14;
       /* Vendor ICD on G925 also keeps vertexPipelineStoresAndAtomics=false;
-       * CTS write_after_read.vert fails with it enabled. Keep opt-in only. */
+       * CTS write_after_read.vert fails with it enabled. Keep opt-in only
+       * (via driconf pan_enable_vertex_pipeline_stores_atomics or experiment). */
       features->vertexPipelineStoresAndAtomics =
          kbase_experiment("vertexPipelineStoresAndAtomics");
       features->privateData = !rollback_1_0 ||
@@ -670,6 +672,9 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->transformFeedbackPreservesProvokingVertex = api14;
       features->primitiveTopologyListRestart = api14;
       features->primitiveTopologyPatchListRestart = api14;
+      features->primitivesGeneratedQuery = api14;
+      features->primitivesGeneratedQueryWithRasterizerDiscard = api14;
+      features->primitivesGeneratedQueryWithNonZeroStreams = api14;
       features->image2DViewOf3D = api14;
       features->sampler2DViewOf3D = api14;
       features->imageSlicedViewOf3D = api14;
@@ -814,12 +819,7 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
       properties->timestampPeriod = 1.0f;
    }
 
-   /* kbase timeline values live in a 32-bit payload word inside a
-    * BASE_MEM_CSF_EVENT BO: the GPU signal is a SYNC_ADD32, the host path
-    * stores a uint32, and init/signal/wait all reject anything above
-    * UINT32_MAX.  The generic INT64_MAX advertisement is only truthful for a
-    * 64-bit payload, so scope the limit to the width kbase actually has. */
-   properties->maxTimelineSemaphoreValueDifference = UINT32_MAX;
+   properties->maxTimelineSemaphoreValueDifference = UINT64_MAX;
 
    if (properties->apiVersion < VK_API_VERSION_1_4) {
       properties->polygonModePointSize = false;

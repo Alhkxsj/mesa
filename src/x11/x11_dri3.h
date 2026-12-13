@@ -29,6 +29,7 @@
 #include <stdbool.h>
 
 int x11_dri3_open(xcb_connection_t *conn, xcb_window_t root, uint32_t provider);
+int x11_dri3_open_kbase_device(xcb_connection_t *conn);
 bool x11_dri3_has_multibuffer(xcb_connection_t *c);
 
 #endif

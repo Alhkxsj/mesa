@@ -32,6 +32,10 @@
 #include "compiler/pan_compiler.h"
 #include "compiler/nir/nir_serialize.h"
 #include "kmod/pan_kmod.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_csf.h"
+#include "panvk_kbase_dvfs.h"
+#endif
 #include "decode.h"
 #include "pan_blitter.h"
 #include "pan_device.h"
@@ -77,6 +81,13 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       u_trace_context_process(&ctx->trace_context,
                               !!(flags & PIPE_FLUSH_END_OF_FRAME));
    }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev) && dev->kmod.kbase_dvfs &&
+       (flags & PIPE_FLUSH_END_OF_FRAME)) {
+      panvk_kbase_dvfs_notify_present(dev->kmod.kbase_dvfs);
+   }
+#endif
 
    if (dev->debug & PAN_DBG_TRACE)
       pandecode_next_frame(dev->decode_ctx);
@@ -566,6 +577,9 @@ panfrost_trace_get_data(struct u_trace_context *utctx, void *buffer,
    if (panfrost_bo_mmap(rsrc->bo))
       return NULL;
 
+   panfrost_bo_kbase_cache_sync(rsrc->bo, offset_B, size_B,
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+
    return (const uint8_t *)rsrc->bo->ptr.cpu + offset_B;
 }
 
@@ -585,6 +599,9 @@ panfrost_trace_read_ts(struct u_trace_context *utctx, void *timestamps,
 
    if (panfrost_bo_mmap(rsrc->bo))
       return U_TRACE_NO_TIMESTAMP;
+
+   panfrost_bo_kbase_cache_sync(rsrc->bo, offset_B, sizeof(uint64_t),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
    const uint64_t *ts =
       (const uint64_t *)((const uint8_t *)rsrc->bo->ptr.cpu + offset_B);
@@ -632,13 +649,15 @@ panfrost_destroy(struct pipe_context *pipe)
 
    util_dynarray_fini(&panfrost->global_buffers);
 
-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->in_sync_obj);
+   if (!panfrost_is_kbase(dev))
+      pan_kmod_sync_destroy(dev->kmod.dev, panfrost->in_sync_obj);
    if (panfrost->in_sync_fd != -1) {
       close(panfrost->in_sync_fd);
       panfrost->in_sync_fd = -1;
    }
 
-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
+   if (!panfrost_is_kbase(dev))
+      pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
    ralloc_free(pipe);
 }
 
@@ -756,6 +775,12 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       query->start = ctx->tf_prims_generated;
       break;
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      query->start = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      query->start = ctx->tf_overflow_count;
+      break;
 
    case PAN_QUERY_DRAW_CALLS:
       query->start = ctx->draw_calls;
@@ -801,6 +826,12 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       query->end = ctx->tf_prims_generated;
       break;
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      query->end = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      query->end = ctx->tf_overflow_count;
+      break;
    case PAN_QUERY_DRAW_CALLS:
       query->end = ctx->draw_calls;
       break;
@@ -822,8 +853,16 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Occlusion query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, panfrost_bo_size(rsrc->bo),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
       /* Read back the query results */
       uint64_t *result = (uint64_t *)rsrc->bo->ptr.cpu;
@@ -838,14 +877,30 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
 
          vresult->u64 = passed;
       } else {
-         vresult->b = !!result[0];
+         bool passed = false;
+         for (int i = 0; i < dev->core_id_range; ++i) {
+            if (result[i]) {
+               passed = true;
+               break;
+            }
+         }
+         vresult->u64 = 0;
+         vresult->b = passed;
       }
 
       break;
 
    case PIPE_QUERY_TIMESTAMP: {
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Timestamp query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, sizeof(uint64_t),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
 
       vresult->u64 = pan_gpu_time_to_ns(dev, *timestamp);
@@ -860,8 +915,16 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    }
 
    case PIPE_QUERY_TIME_ELAPSED: {
+      if (!rsrc)
+         return false;
       panfrost_flush_writer(ctx, rsrc, "Time elapsed query");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+      if (!panfrost_resource_wait(rsrc, ctx, wait ? INT64_MAX : 0, false))
+         return false;
+      if (!rsrc->bo->ptr.cpu && panfrost_bo_mmap(rsrc->bo))
+         return false;
+      panfrost_bo_kbase_cache_sync(
+         rsrc->bo, 0, 2 * sizeof(uint64_t),
+         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
 
       vresult->u64 = pan_gpu_time_to_ns(dev, timestamp[1] - timestamp[0]);
@@ -874,6 +937,13 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
       vresult->u64 = query->end - query->start;
       break;
 
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+   case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+      panfrost_flush_all_batches(ctx, "SO overflow query");
+      vresult->u64 = 0;
+      vresult->b = (query->end != query->start);
+      break;
+
    case PAN_QUERY_DRAW_CALLS:
       vresult->u64 = query->end - query->start;
       break;
@@ -884,6 +954,96 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    }
 
    return true;
+}
+
+static void
+panfrost_get_query_result_resource(struct pipe_context *pipe,
+                                   struct pipe_query *q,
+                                   enum pipe_query_flags flags,
+                                   enum pipe_query_value_type result_type,
+                                   int index, struct pipe_resource *resource,
+                                   unsigned offset)
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+   struct panfrost_query *query = (struct panfrost_query *)q;
+   unsigned size = (result_type <= PIPE_QUERY_TYPE_U32) ? 4 : 8;
+
+   if (!resource || (uint64_t)offset + size > resource->width0)
+      return;
+
+   uint64_t val = 0;
+
+   if (index < 0) {
+      /* GL_QUERY_RESULT_AVAILABLE: non-blocking readiness check */
+      if (query->rsrc) {
+         struct panfrost_resource *rsrc = pan_resource(query->rsrc);
+         panfrost_flush_writer(ctx, rsrc, "Query availability");
+         val = panfrost_resource_wait(rsrc, ctx, 0, false) ? 1 : 0;
+      } else {
+         switch (query->type) {
+         case PIPE_QUERY_TIMESTAMP_DISJOINT:
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+         case PIPE_QUERY_PRIMITIVES_EMITTED:
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+         case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+         case PAN_QUERY_DRAW_CALLS:
+            val = 1;
+            break;
+         default:
+            val = 0;
+            break;
+         }
+      }
+   } else {
+      bool wait = (flags & PIPE_QUERY_WAIT) != 0;
+      union pipe_query_result res = {0};
+
+      if (!panfrost_get_query_result(pipe, q, wait, &res))
+         return;
+
+      switch (query->type) {
+      case PIPE_QUERY_OCCLUSION_PREDICATE:
+      case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+      case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+         val = res.b ? 1 : 0;
+         break;
+      case PIPE_QUERY_TIMESTAMP_DISJOINT:
+         val = (index == 0) ? res.timestamp_disjoint.frequency
+                            : (res.timestamp_disjoint.disjoint ? 1 : 0);
+         break;
+      default:
+         val = res.u64;
+         break;
+      }
+   }
+
+   uint64_t out = 0;
+   switch (result_type) {
+   case PIPE_QUERY_TYPE_I32: {
+      int32_t clamped = (val > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_U32: {
+      uint32_t clamped =
+         (val > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_I64: {
+      int64_t clamped = (val > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)val;
+      memcpy(&out, &clamped, sizeof(clamped));
+      break;
+   }
+   case PIPE_QUERY_TYPE_U64:
+      out = val;
+      break;
+   default:
+      UNREACHABLE("Invalid query result type");
+   }
+
+   pipe_buffer_write(pipe, resource, offset, size, &out);
 }
 
 /*
@@ -1038,6 +1198,18 @@ panfrost_fence_server_sync(struct pipe_context *pctx,
    int fd = -1;
    assert(!value);
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (f && f->kbase_queue && f->kbase_target) {
+         ret = kbase_csf_wait(&f->kbase_queue, 1, &f->kbase_target, UINT64_MAX);
+         if (ret <= 0)
+            mesa_loge("panfrost: kbase fence_server_sync wait failed (ret=%d, errno=%d)\n",
+                      ret, errno);
+      }
+      return;
+   }
+#endif
+
    ret = pan_kmod_sync_export_file(dev->kmod.dev, f->syncobj, &fd);
    assert(!ret);
 
@@ -1078,13 +1250,15 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    int ret;
 
-   /* Create a syncobj in a signaled state. Will be updated to point to the
-    * last queued job out_sync every time we submit a new job.
-    */
-   ret = pan_kmod_sync_create(dev->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx->syncobj);
-   if (ret) {
-      ralloc_free(ctx);
-      return NULL;
+   if (!panfrost_is_kbase(dev)) {
+      /* Create a syncobj in a signaled state. Will be updated to point to the
+       * last queued job out_sync every time we submit a new job.
+       */
+      ret = pan_kmod_sync_create(dev->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx->syncobj);
+      if (ret) {
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
 
    gallium->screen = screen;
@@ -1138,6 +1312,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    gallium->begin_query = panfrost_begin_query;
    gallium->end_query = panfrost_end_query;
    gallium->get_query_result = panfrost_get_query_result;
+   gallium->get_query_result_resource = panfrost_get_query_result_resource;
 
    gallium->create_stream_output_target = panfrost_create_stream_output_target;
    gallium->stream_output_target_destroy =
@@ -1187,8 +1362,10 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */
    ctx->in_sync_fd = -1;
-   ret = pan_kmod_sync_create(dev->kmod.dev, 0, &ctx->in_sync_obj);
-   assert(!ret);
+   if (!panfrost_is_kbase(dev)) {
+      ret = pan_kmod_sync_create(dev->kmod.dev, 0, &ctx->in_sync_obj);
+      assert(!ret);
+   }
 
    ctx->printf.bo =
       panfrost_bo_create(dev, PAN_PRINTF_BUFFER_SIZE, 0, "Printf Buffer");
@@ -1226,6 +1403,10 @@ void
 panfrost_context_reinit(struct panfrost_context *ctx)
 {
    pan_screen(ctx->base.screen)->vtbl.context_cleanup(ctx);
-   ASSERTED int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
-   assert(!ret);
+   int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
+   if (ret) {
+      mesa_loge("panfrost: context re-initialization failed (%d); "
+                "marking context noop", ret);
+      ctx->is_noop = true;
+   }
 }

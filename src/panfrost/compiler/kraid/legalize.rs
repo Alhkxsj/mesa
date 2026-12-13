@@ -76,6 +76,31 @@ impl SSAValueSet {
     }
 }
 
+fn legalize_fixed_non_ssa(
+    b: &mut impl SSABuilder,
+    op: &mut Op,
+    src_idx: usize,
+) {
+    let src = &op.srcs()[src_idx];
+
+    if matches!(src.src_ref, SrcRef::SSA(_)) {
+        return;
+    }
+
+    if b.model().op_fixed_src_reg(op, src).is_none() {
+        return;
+    };
+
+    let src_type = op.src_type(src);
+    let bytes = if src_type == DataType::SR {
+        assert!(src.src_ref != SrcRef::Zero);
+        src.src_ref.bytes_read()
+    } else {
+        src_type.total_bytes()
+    };
+    move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
+}
+
 /// Legalizes fixed-reg sources by ensuring the following:
 ///
 ///  1. For the given instruction, ensure that no SSAValue is used multiple
@@ -109,7 +134,6 @@ fn legalize_fixed_srcs(
 
     for src_idx in 0..instr.srcs().len() {
         let src = &instr.srcs()[src_idx];
-        let src_type = instr.src_type(src);
 
         let Some(reg) = b.model().op_fixed_src_reg(&instr.op, src) else {
             continue;
@@ -127,13 +151,7 @@ fn legalize_fixed_srcs(
                 }
             }
         } else {
-            let bytes = if src_type == DataType::SR {
-                assert!(src.src_ref != SrcRef::Zero);
-                src.src_ref.bytes_read()
-            } else {
-                src_type.total_bytes()
-            };
-            move_src_to_tmp(b, src, bytes);
+            panic!("Should be handled by legalize_fixed_non_ssa")
         }
     }
 
@@ -445,10 +463,39 @@ impl LegalizeFAU<'_> {
             fau.page != FAUPage::Special3 && !is_warp_id
         });
 
-        // No limit on the number of FAU indices
-        // We can use as many constants as we want
-        // The only legalization required is that there must be one page
+        // Message instructions have no small-constant restrictions and can
+        // encode both a uniform FAU and a special FAU, but still share the
+        // single-page, single-uniform-slot (arch < 14), single-special, and
+        // 64-bit combined non-constant FAU bandwidth limits.
+        self.sort_bandwidth();
         self.just_one_page();
+
+        let mut uniform_taken = false;
+        let mut special_taken = false;
+        let mut used_words = 0;
+        self.slots.retain(|fau| {
+            if fau.page.is_small_const() {
+                return true;
+            }
+            let words = fau.words_used.count_ones();
+            if used_words + words > 2 {
+                return false;
+            }
+            if fau.page == FAUPage::User && self.fau_model.single_fau_ram_index
+            {
+                if uniform_taken {
+                    return false;
+                }
+                uniform_taken = true;
+            } else if fau.page.is_special() {
+                if special_taken {
+                    return false;
+                }
+                special_taken = true;
+            }
+            used_words += words;
+            true
+        });
     }
 
     fn is_trivial(&self) -> bool {
@@ -504,11 +551,27 @@ fn legalize_fau_srcs(
 }
 
 impl Shader<'_> {
-    pub fn legalize(&mut self) {
+    pub fn legalize_early(&mut self) {
+        let model = self.model;
+        let fau = model.fau();
+        for block in self.blocks.iter_mut() {
+            block.map_instrs(|mut instr| {
+                let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
+                for src_idx in 0..instr.srcs().len() {
+                    legalize_imm_src(&mut b, &mut instr, src_idx);
+                    legalize_fixed_non_ssa(&mut b, &mut instr.op, src_idx);
+                }
+                legalize_fau_srcs(&mut b, fau, &mut instr);
+                b.push_instr(instr);
+                b.into_mapped()
+            });
+        }
+    }
+
+    pub fn legalize_late(&mut self) {
         let live = Liveness::for_shader(self);
 
         let model = self.model;
-        let fau = model.fau();
         let mut ssa_used = SSAValueSet::new();
         for (bi, block) in self.blocks.iter_mut().enumerate() {
             let bl = live.block(bi);
@@ -518,10 +581,6 @@ impl Shader<'_> {
                 let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
                 legalize_vec_srcs(&mut b, &mut instr, &mut ssa_used);
                 legalize_fixed_srcs(&mut b, bl, &mut instr, ip, &mut ssa_used);
-                for src_idx in 0..instr.srcs().len() {
-                    legalize_imm_src(&mut b, &mut instr, src_idx);
-                }
-                legalize_fau_srcs(&mut b, fau, &mut instr);
                 b.push_instr(instr);
                 b.into_mapped()
             });

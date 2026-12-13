@@ -319,6 +319,7 @@ test_policy(void)
       .EXT_border_color_swizzle = true,
       .EXT_provoking_vertex = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_sliced_view_of_3d = true,
       .EXT_image_view_min_lod = true,
@@ -587,6 +588,9 @@ test_policy(void)
       .transformFeedbackPreservesProvokingVertex = true,
       .primitiveTopologyListRestart = true,
       .primitiveTopologyPatchListRestart = true,
+      .primitivesGeneratedQuery = true,
+      .primitivesGeneratedQueryWithRasterizerDiscard = true,
+      .primitivesGeneratedQueryWithNonZeroStreams = true,
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
       .imageSlicedViewOf3D = true,
@@ -677,7 +681,7 @@ test_policy(void)
    panvk_kbase_physical_device_properties(&props);
    assert(props.apiVersion == VK_API_VERSION_1_4 && props.timestampComputeAndGraphics);
    assert(props.timestampPeriod == 10.0f && !props.conformanceVersion.major);
-   assert(props.maxTimelineSemaphoreValueDifference == UINT32_MAX);
+   assert(props.maxTimelineSemaphoreValueDifference == UINT64_MAX);
    assert(props.maxClipDistances == 8 && props.maxCombinedClipAndCullDistances == 8);
    assert(props.lineWidthRange[0] == (1.0f / 128.0f) &&
           props.lineWidthRange[1] == 7.9921875f &&
@@ -785,7 +789,7 @@ test_policy(void)
    struct vk_features features10;
    panvk_kbase_physical_device_capabilities(&ext10, &features10);
    assert(props.apiVersion == VK_API_VERSION_1_0);
-   assert(props.maxTimelineSemaphoreValueDifference == UINT32_MAX);
+   assert(props.maxTimelineSemaphoreValueDifference == UINT64_MAX);
    assert(ext10.KHR_external_memory_fd && !ext10.KHR_maintenance3 &&
           !ext10.EXT_private_data);
    assert(!ext10.KHR_shader_draw_parameters && !ext10.KHR_16bit_storage &&

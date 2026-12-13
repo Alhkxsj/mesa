@@ -6,6 +6,7 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_physical_device.h"
 #include "panvk_queue.h"
+#include "util/perf/u_trace.h"
 
 enum panvk_instr_work_type {
    PANVK_INSTR_WORK_TYPE_CMDBUF,
@@ -68,28 +69,66 @@ struct panvk_instr_end_args {
    };
 };
 
-void
-   panvk_per_arch(panvk_instr_begin_work)(enum panvk_subqueue_id id,
-                                          struct panvk_cmd_buffer *cmdbuf,
-                                          enum panvk_instr_work_type work_type);
+void panvk_per_arch(panvk_instr_begin_work_slow)(
+   enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
+   enum panvk_instr_work_type work_type);
+
+void panvk_per_arch(panvk_instr_end_work_slow)(
+   enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
+   enum panvk_instr_work_type work_type,
+   const struct panvk_instr_end_args *const args);
+
+void panvk_per_arch(panvk_instr_end_work_async_slow)(
+   enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
+   enum panvk_instr_work_type work_type,
+   const struct panvk_instr_end_args *const args,
+   struct cs_async_op ts_async_op);
+
+static ALWAYS_INLINE bool
+panvk_instr_subqueue_enabled(const struct panvk_cmd_buffer *cmdbuf,
+                             enum panvk_subqueue_id id)
+{
+   const struct u_trace *ut = &cmdbuf->utrace.uts[id];
+   return unlikely(ut->utctx && u_trace_enabled(ut->utctx));
+}
+
+static ALWAYS_INLINE void
+panvk_per_arch(panvk_instr_begin_work)(enum panvk_subqueue_id id,
+                                       struct panvk_cmd_buffer *cmdbuf,
+                                       enum panvk_instr_work_type work_type)
+{
+   if (panvk_instr_subqueue_enabled(cmdbuf, id))
+      panvk_per_arch(panvk_instr_begin_work_slow)(id, cmdbuf, work_type);
+}
 
 /**
  * Mark the end of synchronous work.
  */
-void panvk_per_arch(panvk_instr_end_work)(
+static ALWAYS_INLINE void
+panvk_per_arch(panvk_instr_end_work)(
    enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
    enum panvk_instr_work_type work_type,
-   const struct panvk_instr_end_args *const args);
+   const struct panvk_instr_end_args *const args)
+{
+   if (panvk_instr_subqueue_enabled(cmdbuf, id))
+      panvk_per_arch(panvk_instr_end_work_slow)(id, cmdbuf, work_type, args);
+}
 
 /**
  * Mark the end of async work with an async_op. Note that the signal_slot will
  * be overwritten and should therefore be left as 0.
  */
-void panvk_per_arch(panvk_instr_end_work_async)(
+static ALWAYS_INLINE void
+panvk_per_arch(panvk_instr_end_work_async)(
    enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
    enum panvk_instr_work_type work_type,
    const struct panvk_instr_end_args *const args,
-   struct cs_async_op ts_async_op);
+   struct cs_async_op ts_async_op)
+{
+   if (panvk_instr_subqueue_enabled(cmdbuf, id))
+      panvk_per_arch(panvk_instr_end_work_async_slow)(id, cmdbuf, work_type,
+                                                      args, ts_async_op);
+}
 
 /* kbase gives every subqueue its own CSG, so a CSG-scoped signal is not
  * visible to a sibling subqueue waiting on the same address. */

@@ -493,10 +493,12 @@ st_link_glsl_to_nir(struct gl_context *ctx,
           * build the support code.  The support code depends on higher versions of
           * desktop GLSL, so it will fail to compile (below) anyway.
           */
-         if (_mesa_is_desktop_gl(st->ctx) && st->ctx->Const.GLSLVersion >= 400)
+         if (_mesa_is_desktop_gl(st->ctx) &&
+             (st->ctx->Const.GLSLVersion >= 400 ||
+              st->ctx->Extensions.ARB_gpu_shader_fp64))
             st->ctx->SoftFP64 = glsl_float64_funcs_to_nir(st->ctx, options);
          else
-            _mesa_warning(NULL, "Mesa full software implementation of FP64 requires OpenGL >= 4.0\n");
+            _mesa_warning(NULL, "Mesa full software implementation of FP64 requires OpenGL >= 4.0 or ARB_gpu_shader_fp64\n");
       }
    }
 

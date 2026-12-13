@@ -219,6 +219,7 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = PAN_ARCH >= 10,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
@@ -333,6 +334,10 @@ panvk_per_arch(get_physical_device_features)(
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panvk_physical_device_uses_kbase(device)) {
       panvk_kbase_physical_device_capabilities(NULL, features);
+      if ((PAN_ARCH >= 13 &&
+           instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
+          instance->drirc.misc.force_enable_shader_atomics)
+         features->vertexPipelineStoresAndAtomics = true;
       return;
    }
 #endif
@@ -657,6 +662,11 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
       .primitiveTopologyPatchListRestart = PAN_ARCH >= 10,
+
+      /* VK_EXT_primitives_generated_query */
+      .primitivesGeneratedQuery = PAN_ARCH >= 10,
+      .primitivesGeneratedQueryWithRasterizerDiscard = PAN_ARCH >= 10,
+      .primitivesGeneratedQueryWithNonZeroStreams = PAN_ARCH >= 10,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,

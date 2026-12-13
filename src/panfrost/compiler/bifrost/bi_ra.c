@@ -1282,8 +1282,10 @@ bi_register_allocate(bi_context *ctx)
     * so the closer we get to having enough registers free, the better
     */
    if (!(bifrost_debug & BIFROST_DBG_NOSSARA)) {
+      assert(!ctx->inputs->force_half_regs || ctx->arch >= 7);
+      unsigned max_regs = ctx->inputs->force_half_regs ? 32 : BI_MAX_REGS;
       unsigned regs_to_use =
-         ((bifrost_debug & BIFROST_DBG_SPILL) && !ctx->inputs->is_blend) ? 16 : BI_MAX_REGS;
+         ((bifrost_debug & BIFROST_DBG_SPILL) && !ctx->inputs->is_blend) ? 16 : max_regs;
       bool verbose = bifrost_debug & BIFROST_DBG_VERBOSE;
 
       bi_compute_liveness_ssa(ctx);
@@ -1320,7 +1322,7 @@ bi_register_allocate(bi_context *ctx)
    squeeze_index(ctx);
 
    /* Try with reduced register pressure to improve thread count */
-   if (ctx->arch >= 7) {
+   if (ctx->arch >= 7 && !ctx->inputs->force_half_regs) {
       l = bi_allocate_registers(ctx, &success, false);
 
       if (success) {
@@ -1331,12 +1333,13 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   /* Otherwise, use the register file and spill until we succeed */
+   /* Otherwise, use the allowed register file and spill until we succeed */
+   bool full_regs = !ctx->inputs->force_half_regs;
    while (!success && ((iter_count++) < max_iters)) {
-      l = bi_allocate_registers(ctx, &success, true);
+      l = bi_allocate_registers(ctx, &success, full_regs);
 
       if (success) {
-         ctx->info.work_reg_count = BI_MAX_REGS;
+         ctx->info.work_reg_count = full_regs ? BI_MAX_REGS : 32;
       } else {
          signed spill_node = bi_choose_spill_node(ctx, l);
 

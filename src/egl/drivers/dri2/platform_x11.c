@@ -1093,7 +1093,8 @@ platform_x11_finalize(_EGLDisplay *disp, bool force_zink)
       return false;
 
    if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink ||
-                                dri2_dpy->fd_render_gpu < 0)) {
+                                dri2_dpy->fd_render_gpu < 0 ||
+                                dri2_dpy->is_kbase_dri3)) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       return false;
    }
@@ -1235,6 +1236,7 @@ dri2_initialize_x11(_EGLDisplay *disp)
 
    dri2_detect_swrast_kopper(disp);
 
+   bool kbase_panfrost = false;
 #ifdef HAVE_LIBDRM
    /* If LIBGL_KOPPER_DRI2 is enabled, skip the X11 render device checks.
     * We're going to enable Zink anyway.
@@ -1244,20 +1246,64 @@ dri2_initialize_x11(_EGLDisplay *disp)
       /* the status here is ignored for zink-with-kopper and swrast,
        * otherwise return whatever error/fallback status as failure
        */
-      if (!status && !dri2_dpy->kopper && !disp->Options.ForceSoftware)
-         return EGL_FALSE;
+      if (!status && !dri2_dpy->kopper && !disp->Options.ForceSoftware) {
+         if (loader_kbase_prefer_panfrost()) {
+            char *drv = strdup("panfrost");
+            if (!drv)
+               return EGL_FALSE;
+            free(dri2_dpy->driver_name);
+            dri2_dpy->driver_name = drv;
+            dri2_dpy->swrast_not_kms = true;
+            dri2_dpy->fd_render_gpu = -1;
+            dri2_dpy->fd_display_gpu = -1;
+            kbase_panfrost = true;
+         } else {
+            return EGL_FALSE;
+         }
+      }
    }
 #endif
 
    if (dri2_dpy->kopper)
       return dri2_initialize_x11_kopper(disp, force_zink);
 
-   if (disp->Options.ForceSoftware)
+   if (disp->Options.ForceSoftware || kbase_panfrost)
       return dri2_initialize_x11_swrast(disp);
 
 #ifdef HAVE_LIBDRM
    if (dri2_initialize_x11_dri3(disp))
       return EGL_TRUE;
+
+   if (dri2_dpy->is_kbase_dri3) {
+      if (dri2_dpy->own_dri_screen && dri2_dpy->dri_screen_render_gpu) {
+         driDestroyScreen(dri2_dpy->dri_screen_render_gpu);
+         dri2_dpy->dri_screen_render_gpu = NULL;
+         dri2_dpy->dri_screen_display_gpu = NULL;
+         dri2_dpy->own_dri_screen = false;
+      }
+      if (dri2_dpy->driver_configs) {
+         for (unsigned i = 0; dri2_dpy->driver_configs[i]; i++)
+            free((struct dri_config *)dri2_dpy->driver_configs[i]);
+         free(dri2_dpy->driver_configs);
+         dri2_dpy->driver_configs = NULL;
+      }
+      if (dri2_dpy->fd_display_gpu >= 0 &&
+          dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu)
+         close(dri2_dpy->fd_display_gpu);
+      if (dri2_dpy->fd_render_gpu >= 0)
+         close(dri2_dpy->fd_render_gpu);
+      dri2_dpy->fd_render_gpu = -1;
+      dri2_dpy->fd_display_gpu = -1;
+      dri2_dpy->is_kbase_dri3 = false;
+      dri2_dpy->swrast_not_kms = true;
+      dri2_dpy->swrast = true;
+      dri2_dpy->swap_available = false;
+      free(dri2_dpy->driver_name);
+      dri2_dpy->driver_name = strdup("panfrost");
+      if (!dri2_dpy->driver_name)
+         return EGL_FALSE;
+      return dri2_initialize_x11_swrast(disp);
+   }
 #endif
 
    return EGL_FALSE;

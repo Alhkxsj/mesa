@@ -14,6 +14,11 @@
 
 struct cs_builder;
 struct cs_load_store_tracker;
+#ifdef HAVE_PAN_KMOD_KBASE
+struct kbase_csf_group;
+struct kbase_csf_queue;
+struct kbase_kmod_heap;
+#endif
 
 enum pan_rendering_pass {
    PAN_INCREMENTAL_RENDERING_FIRST_PASS,
@@ -88,6 +93,11 @@ struct panfrost_csf_batch {
    struct pan_ptr tiler_oom_ctx;
 
    struct mali_tiler_context_packed *pending_tiler_desc;
+
+   uint32_t vertex_count;
+   bool has_indirect;
+   bool ir_fbds_emitted;
+   bool has_lsc_writes;
 };
 
 struct panfrost_csf_context {
@@ -109,6 +119,16 @@ struct panfrost_csf_context {
       struct panfrost_bo *save_bo;
       uint32_t length;
    } tiler_oom_handler;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct kbase_csf_group *kbase_group;
+   struct kbase_csf_queue *kbase_queue;
+   struct kbase_kmod_heap *kbase_heap;
+   struct panfrost_bo *kbase_dvs_bo;
+   bool kbase_dvs_enabled;
+   uint64_t kbase_last_target;
+   uint32_t kbase_last_flush_id;
+#endif
 };
 
 #if defined(PAN_ARCH) && PAN_ARCH >= 10

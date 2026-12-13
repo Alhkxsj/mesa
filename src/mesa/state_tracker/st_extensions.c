@@ -1888,6 +1888,11 @@ void st_init_extensions(struct pipe_screen *screen,
          extensions->ARB_shader_ballot;
       consts->SpirVExtensions->supported[SPV_KHR_subgroup_vote] =
          extensions->ARB_shader_group_vote;
+      consts->SpirVExtensions->count = 0;
+      for (unsigned i = 0; i < SPV_EXTENSIONS_COUNT; i++) {
+         if (consts->SpirVExtensions->supported[i])
+            consts->SpirVExtensions->count++;
+      }
    }
 
    consts->AllowDrawOutOfOrder =

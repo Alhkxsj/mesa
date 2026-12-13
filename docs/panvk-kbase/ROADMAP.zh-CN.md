@@ -11,7 +11,7 @@
 | # | 事项 | 状态 | 已完成内容 | 后续 / 遗留 |
 |---:|---|---|---|---|
 | 1 | **Anland Wayland 零拷贝闭环** | 已点亮，暂缓桌面合成器 | 驱动侧 `VK_KHR_wayland_surface` + DRM format modifiers + DRM-less `kopper` + KCPU `sync_file` 全通；`Alhkxsj/anland@feat/mtk-mali-kbase`（`f18ba72`）在真机跑通 122.1 FPS 零拷贝链路 | 向上游 Anland 提 PR；后续启用桌面合成器时补测 KWin 缩放与旋转重连 |
-| 2 | **PanVK / CSF / Zink / KRAID 性能持续优化** | 持续推进 | 已落地：上游 58 笔性能补丁、MTK SLC（含 Tiler Heap）、12 桶 BO 缓存、52 档能量模型 `panvk-kbase-powerd`、CSF 子队列精细屏障 + Timeline 融合、VS/FS/Compute FAU Push-UBO（16 KiB + 64B 突发）、DVS + HSR + FS 懒编译 + `U_INTERLEAVED` 压缩块、Draw/Dispatch 热路径 + WLS 复用（`6a49367`）、KRAID Valhall NIR + 全局 CFG scoreboard + 32-reg 重算（`2b229dd`）、Zink 板块 A/B（`068d491` + `97e027a`） | 针对具体重负载（Godot、DXVK/Wine、模拟器、Vulkan 推理）按需继续剖析瓶颈 |
+| 2 | **PanVK / CSF / Zink / KRAID 性能持续优化** | 持续推进 | 已落地：上游 58 笔 + 2026-12 回迁（`20e4585`：v12+ `ST_CHECKED`、`nir_opt_offsets`、`opt_fuse`、`MKVEC.v2i16`、`has_uclz`、Spill 循环优化、`wild-life-mediump`、`pan_nir_lower_subgroups`、`DEFERRED_SYNC` timestamp 屏障）、MTK SLC（含 Tiler Heap）、12 桶 BO 缓存、52 档能量模型 `panvk-kbase-powerd`、CSF 子队列精细屏障 + Timeline 融合、VS/FS/Compute FAU Push-UBO（16 KiB + 64B 突发）、DVS + HSR + FS 懒编译 + `U_INTERLEAVED` 压缩块、Draw/Dispatch 热路径 + WLS 复用（`6a49367`）、KRAID Valhall NIR + 全局 CFG scoreboard + 32-reg 重算（`2b229dd`）、Zink 板块 A/B（`068d491` + `97e027a`） | 见下方「§1.1 短平快高回报计划清单」 |
 | 3 | **GPU Compute BC1–BC7 解码 & 重负载兼容** | BC1–BC7 完成 | `20261203-4` 完成双平面 GPU Compute BC1–BC7 解码（CTS 898/898 PASS），解锁 Zink S3TC/RGTC/BPTC | 补充 DXVK / Box64+Wine / 模拟器实际应用兼容测试 |
 | 4 | **光栅化剩余项（`smoothLines`、`stippled*Lines`）** | 跳过（硬件缺失） | 非实心多边形、`rectangularLines`、`bresenhamLines`、`shaderClipDistance`/`shaderCullDistance`、`multiViewport`、GS/TES 已完成 | `v13.xml` 确认 Mali-G925 无硬件点画与平滑线光栅器 |
 | 5 | **固定 GPU VA（`captureReplay` / `EXT_map_memory_placed`）** | 跳过（内核不支持） | — | MTK kbase 1.30 `MEM_ALLOC_EX` 拒绝 `BASE_MEM_FIXED` / `BASE_MEM_FIXABLE` |
@@ -20,6 +20,27 @@
 | 8 | **Batch 2（原生 ASTC 3D、原生 HW VRS、robustImageAccess2、4 流 GS/XFB）** | 完成（`20261205-4`） | 全部 5 项在 `-O0`/`-O3`/KRAID CTS 0 Fail | — |
 | 9 | **Batch 3（纯 GPU 光追：`AS` + `ray_query` + `position_fetch` + BVH4/HPLOC/Refit）** | 完成（`20261205-5` 首版，`050ab38` v2） | 首版 LBVH + `ray_query`（`20261205-5`）；`050ab38` 升级至 4 叉 AoS BVH4 + HPLOC + 64-bit Morton + cull flags + 自底向上 BLAS Refit（`panvk-bvh-v2`，RT CTS 882/882 PASS） | 如后续需要可评估 `VK_KHR_ray_tracing_pipeline`；Valhall 硬件 RTU 需等待 Arm 公开 ISA 后再议 |
 | 10 | **跨平台与分支同步** | 待办 | `main` 已运行时兼容 G720 + r44 | 在天玑 9300+（G720）补跑 Batch 1–3 与光追回归；将 `termux` 分支的 Bionic 补丁（`6ef838e`）rebase 到最新 `main` |
+
+### 1.1 下一阶段短平快高回报计划清单（2026-12-08 跨驱动审计定稿）
+
+综合审计了骁龙 **Turnip**（`freedreno/vulkan`）、苹果 **Honeykrisp**（`asahi/vulkan`）、树莓派 **V3DV**（`broadcom/vulkan`）、**PowerVR**（`imagination/vulkan`）与 **NVK/NAK** 中适用于 Mali-G925（纯硬件 TBDR + CSF 三子队列 + KRAID）的优化项，按优先级与周期排序如下：
+
+| 优先级 | 计划项 | 状态 | 借鉴来源 | 结果 / 源码核实 | 预估周期 |
+|---:|---|---|---|---|---|
+| **P1** | **磁盘着色器缓存命中率与 GPL 热启动实测** | **已完成** | Turnip / Honeykrisp | 实测原生 PanVK（`vkmark`）首轮热启动 **100%**（28/28）；Zink GL 4.6（已开 GPL）热启动下 PanVK 缓存 **100%**（`gpu_shader5` 98/98，-26.2%；`geometry_shader` 556/556，-43.7%）。 | 已完结 |
+| **P1** | **回迁 `!47040`（`simplify push sets`）+ 描述符脏位去重** | **已完成** | 骁龙 Turnip（Draw-State 去重） | 回迁 `bd1ca50`+`d584545`（14 文件净减 ~200 行，Push Descriptor 直写 GPU 池，零 CPU 暂存拷贝），并将 `CmdSetDescriptorBufferOffsets2EXT` / 嵌入式采样器 / FAU Push-UBO 统一接入按 Set 粒度的 `CSF_DESC_DIRTY`（CTS 194/194 PASS）。 | 已完结 |
+| **P1** | **AFBC 保活与命中率审计（含 `EXT_host_image_copy`）+ AFRC 评估** | **已完成** | 骁龙 Turnip（UBWC 保活） | 实机探针揪出双平面 `VK_FORMAT_D32_SFLOAT_S8_UINT` 误用单平面检查导致 `optimalDeviceAccess=TRUE`，使 Zink 给所有 `D32S8` FBO 附带 `HOST_TRANSFER_BIT` 而静默丢掉 AFBC；已修复 [panvk_physical_device.c](../../src/panfrost/vulkan/panvk_physical_device.c) 并为 `STORAGE_BIT`/VRS 保留高速主机拷贝（CTS 456/456 PASS）。AFRC 属有损固定压缩率，需应用显式申请，不静默启用。 | 已完结 |
+| **P2** | **`LD_TILE` 下放宽 HSR/Early-ZS 限制 & 空 Render Pass 核查** | **已完成** | V3DV / Honeykrisp（纯 TBDR） | 确认 0 Draw 纯 Clear Render Pass 在 CSF 已零 Tiler 开销；在 Bifrost/KRAID 新增 `ld_tile_quad_op` 精确判定，放宽 [panvk_vX_cmd_draw.c](../../src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c) 中无 `CLPER`/隐式导数纹理的 `LD_TILE` 对 `hsr_can_be_culled` 的限制（KRAID+Bifrost `local_read` + `input_output` 144/144 PASS）。 | 已完结 |
+| **P1** | **修复 Zink `general_layout` 过度屏障与只读源写屏障 Bug** | **已完成** | RADV（`general_depth_layout`）+ `glmark2` 热点排查 | 修复 [zink_blit.c](../../src/gallium/drivers/zink/zink_blit.c) 与 [zink_context.c](../../src/gallium/drivers/zink/zink_context.c) 对只读 `src` 误插 `TRANSFER_WRITE` 屏障，并对 PanVK 改为 `general_depth_layout=true` / `general_layout=false` 启用延迟精准 Image Barrier；实测 `glmark2` `terrain` **+20.0%**、`refract` **+13.7%**、`shadow` **+4.0%**、`build:vbo` **+3.8%**、`texture` **+3.4%**（Zink GL 4.6 CTS 183/183 PASS）。 | 已完结 |
+| **P1** | **`panvk_instr` 内联 `u_trace` 快速逃逸** | **已完成** | 稳态 `perf` 热点定位 | 在 [panvk_instr.h](../../src/panfrost/vulkan/csf/panvk_instr.h) 为 `panvk_instr_begin_work` / `end_work` / `end_work_async` 增加 `likely(!u_trace_enabled(...))` 内联短路，`glmark2 ideas` 稳态 `perf` 中 `panvk_instr` 占比由 **4.21% → 0.00%**。 | 已完结 |
+| **P1** | **`panvk-kbase-powerd` 稳帧低频 / DCS / DDR 调优** | **已完成** | 安卓 MTK FPSGO+GED（CODM 146 FPS 遥测） | 借鉴 CODM 真机遥测（169/338 MHz 83% 负载稳跑 146.4 FPS），在 [panvk_kbase_powerd.c](../../src/panfrost/vulkan/panvk_kbase_powerd.c) 将稳帧目标利用率提升至 **84%**（突升阈值 94%），最低电压档允许稳帧保持 DCS 6 核（最高 ~86% 负载），并在低频低阻塞时释放 DVFSRC DDR 地板交还内核按需调频；不限帧/满载路径保持 100% 满速。 | 已完结 |
+| **P2** | **CSF 三子队列并行度 & CPU-GPU 同步气泡审计** | 待办 | Turnip（并发 Binning / 非阻塞队列） | 排查真实负载里残留的同步等待（`vkDeviceWaitIdle`、Zink `flush_batch(wait=true)`）及把 `COMPUTE` 与 `VT`/`FRAGMENT` 强行串行化的多余 Barrier。 | 短（半天） |
+| **P2** | **KRAID 编译器深挖：`reswizzle` + `VAR_TEX`（`opt_var.rs`）覆盖扩展** | 待办 | NVK/NAK + Turnip `tex_prefetch` | 核查 `jekstrand/kraid/reswizzle`（消减半精度向量 `MOV`）及 `opt_var.rs` 融合 `LD_VAR + TEX → VAR_TEX` 的命中率。 | 短（半天） |
+| **P3** | **非固定功能混合内联（Inline Blend Shader）** | 待办 | Honeykrisp + PanVK 上游实验 | 将常用软件混合逻辑内联进 FS，消除独立 Blend Shader 跳转与寄存器保存开销。 | 中（1–2 天） |
+| **P3** | **Compute 路径 Clear/Copy 异步化 & 同 FBO 连续 Render Pass 合并** | 待办 | Turnip `tu_clear_blit` + Honeykrisp `merge_control_streams` | 减少 Copy/Clear 抢占图形 Tiler，以及减少频繁切分 Render Pass 造成的 Tile Buffer 反复写回/重载。 | 中（数天） |
+| **P3** | **原生 Gallium Panfrost 轻量扩展补齐（可选）** | 待办 | 上游 Panfrost | 仅补百行级小扩展（如 `GL_EXT_YUV_target`、`ARB_draw_buffers_blend`、`ARB_sample_shading`）；不做 1,500–2,500 行的 Compute GS/Tess。 | 短（按需单项） |
+
+> **已核实排除（不列入计划）**：① 骁龙 Turnip 的 `GMEM ↔ Sysmem` 动态切换（Mali-G925 为纯硬件 TBDR，硅片无 Sysmem 立即渲染模式；Mali 侧对应项 Tile CRC / Preload skip 均已落地）；② Turnip `VPC` 缓存组（Adreno 专属硬件）；③ “补着色器缓存 / 修复 Zink 间接绘制退化 CPU”（本 fork 基于 Mesa 26.3+，两者均已具备且硬件原生支持 `multiDrawIndirect` / `VK_KHR_draw_indirect_count`）；④ 骁龙 Freedreno 的硬件 GS/Tess（硅片自带硬件单元，无 Compute 模拟代码可借）。
 
 ---
 

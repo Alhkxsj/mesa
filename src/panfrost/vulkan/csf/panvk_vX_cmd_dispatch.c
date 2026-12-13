@@ -547,13 +547,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (!tsd)
       return;
 
-   if (compute_state_dirty(cmdbuf, CS) ||
-       compute_sets_dirty(cmdbuf, cs_desc_info->used_set_mask)) {
-      result = panvk_per_arch(cmd_prepare_push_descs)(
-         cmdbuf, desc_state, cs_desc_info->used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   desc_state->push_set.consumed = true;
 
    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
 

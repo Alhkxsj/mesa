@@ -623,25 +623,32 @@ notify_before_flush_cb(void* _args)
 }
 
 /**
- * DRI2 flush extension, the flush_with_flags function.
+ * DRI2 flush extension, the flush_with_flags function, with optional fence output.
  *
- * \param context           the context
+ * \param ctx               the context
  * \param drawable          the drawable to flush
  * \param flags             a combination of _DRI2_FLUSH_xxx flags
- * \param throttle_reason   the reason for throttling, 0 = no throttling
+ * \param reason            the reason for throttling, 0 = no throttling
+ * \param out_fence         optional output pointer to receive the flush fence;
+ *                          when non-NULL, skips drawable->throttle_fence wait/swap
  */
 void
-dri_flush(struct dri_context *ctx,
-          struct dri_drawable *drawable,
-          unsigned flags,
-          enum __DRI2throttleReason reason)
+dri_flush_with_fence(struct dri_context *ctx,
+                     struct dri_drawable *drawable,
+                     unsigned flags,
+                     enum __DRI2throttleReason reason,
+                     struct pipe_fence_handle **out_fence)
 {
    struct st_context *st;
    unsigned flush_flags;
    struct notify_before_flush_cb_args args = { 0 };
 
+   if (out_fence)
+      *out_fence = NULL;
+
    if (!ctx) {
-      assert(0);
+      if (!out_fence)
+         assert(0);
       return;
    }
 
@@ -681,10 +688,16 @@ dri_flush(struct dri_context *ctx,
       flush_flags |= ST_FLUSH_END_OF_FRAME;
 
    /* Flush the context and throttle if needed. */
-   if (ctx->screen->throttle &&
-       drawable &&
-       (reason == __DRI2_THROTTLE_SWAPBUFFER ||
-        reason == __DRI2_THROTTLE_FLUSHFRONT)) {
+   if (out_fence) {
+      if (flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) {
+         st_context_flush(st, flush_flags, out_fence,
+                          args.ctx ? notify_before_flush_cb : NULL, &args);
+      }
+   }
+   else if (ctx->screen->throttle &&
+            drawable &&
+            (reason == __DRI2_THROTTLE_SWAPBUFFER ||
+             reason == __DRI2_THROTTLE_FLUSHFRONT)) {
 
       struct pipe_screen *screen = drawable->screen->base.screen;
       struct pipe_fence_handle *new_fence = NULL;
@@ -725,6 +738,15 @@ dri_flush(struct dri_context *ctx,
    }
 
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
+}
+
+void
+dri_flush(struct dri_context *ctx,
+          struct dri_drawable *drawable,
+          unsigned flags,
+          enum __DRI2throttleReason reason)
+{
+   dri_flush_with_fence(ctx, drawable, flags, reason, NULL);
 }
 
 /**

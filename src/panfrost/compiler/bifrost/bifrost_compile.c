@@ -1457,14 +1457,79 @@ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
 }
 
 static enum bi_subgroup
-bi_subgroup_from_cluster_size(unsigned cluster_size)
+bi_subgroup_from_cluster_size(unsigned arch, unsigned cluster_size)
 {
    switch (cluster_size) {
-   case 2: return BI_SUBGROUP_SUBGROUP2;
-   case 4: return BI_SUBGROUP_SUBGROUP4;
-   case 8: return BI_SUBGROUP_SUBGROUP8;
-   case 16: return BI_SUBGROUP_SUBGROUP16;
-   default: UNREACHABLE("Unsupported cluster size");
+   case 2:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP2;
+   case 4:
+      return BI_SUBGROUP_SUBGROUP4;
+   case 8:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP8;
+   case 16:
+      assert(arch >= 9);
+      return BI_SUBGROUP_SUBGROUP16;
+   default:
+      UNREACHABLE("Unsupported cluster size");
+   }
+}
+
+static enum bi_inactive_result
+bi_inactive_result_from_src(nir_src src)
+{
+   if (nir_src_is_undef(src))
+      return BI_INACTIVE_RESULT_ZERO;
+
+   assert(nir_src_is_const(src));
+   switch (nir_src_as_uint(src)) {
+   case 0x00000000: return BI_INACTIVE_RESULT_ZERO;
+   case 0x80808080: return BI_INACTIVE_RESULT_V4SMIN;
+   case 0x7F7F7F7F: return BI_INACTIVE_RESULT_V4SMAX;
+   case 0x00010001: return BI_INACTIVE_RESULT_V2I1;
+   case 0x80008000: return BI_INACTIVE_RESULT_V2SMIN;
+   case 0x7FFF7FFF: return BI_INACTIVE_RESULT_V2SMAX;
+   case 0x3C003C00: return BI_INACTIVE_RESULT_V2F1;
+   case 0xFC00FC00: return BI_INACTIVE_RESULT_V2INFN;
+   case 0x7C007C00: return BI_INACTIVE_RESULT_V2INF;
+   case 0x00000001: return BI_INACTIVE_RESULT_I1;
+   case 0x80000000: return BI_INACTIVE_RESULT_SMIN;
+   case 0x7FFFFFFF: return BI_INACTIVE_RESULT_SMAX;
+   case 0xFFFFFFFF: return BI_INACTIVE_RESULT_UMAX;
+   case 0x3F800000: return BI_INACTIVE_RESULT_F1;
+   case 0xFF800000: return BI_INACTIVE_RESULT_INFN;
+   case 0x7F800000: return BI_INACTIVE_RESULT_INF;
+   default:
+      UNREACHABLE("Invalid inactive value for CLPER");
+   }
+}
+
+/* Introduced in Valhall, and we don't have a proper enum
+ * auto-generated for it. This should go away once we've
+ * ripped off Valhall support from the bifrost code base. */
+#define BI_LANE_OP_ROTATE 4
+
+static enum bi_lane_op
+bi_lane_op_from_intrinsic(unsigned arch, nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_clper_pan:
+      return BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_xor_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_XOR;
+   case nir_intrinsic_clper_accum_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_ACCUMULATE;
+   case nir_intrinsic_clper_shift_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_SHIFT;
+   case nir_intrinsic_clper_rotate_pan:
+      assert(arch >= 9);
+      return BI_LANE_OP_ROTATE;
+   default:
+      UNREACHABLE("Invalid lane op");
    }
 }
 
@@ -1637,6 +1702,7 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_global_psiz_pan: {
+      assert(!nir_intrinsic_has_base(instr) || nir_intrinsic_base(instr) == 0);
       bi_instr *I = bi_emit_store(b, instr, BI_SEG_NONE,
                                   va_memory_access_from_nir(instr));
       I->is_psiz_write = instr->intrinsic == nir_intrinsic_store_global_psiz_pan;
@@ -1850,10 +1916,12 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_load_cvt(b, dst, instr, va_memory_access_from_nir(instr));
       break;
 
    case nir_intrinsic_store_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_store_cvt(b, instr, va_memory_access_from_nir(instr));
       break;
 
@@ -2001,22 +2069,44 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed: {
       assert(instr->src[0].ssa->bit_size == 32);
-      enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
+      enum bi_subgroup subgroup = bi_subgroup_from_cluster_size(
+         b->shader->arch, pan_subgroup_size(b->shader->arch));
       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
       break;
    }
 
-   case nir_intrinsic_read_invocation: {
-      assert(instr->src[0].ssa->bit_size <= 32);
-      enum bi_inactive_result inactive_result = BI_INACTIVE_RESULT_ZERO;
-      enum bi_lane_op lane_op = BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_rotate_pan: {
+      assert(instr->def.bit_size == 32 && instr->def.num_components == 1);
+      assert(instr->src[0].ssa->bit_size == 32 &&
+             instr->src[0].ssa->num_components == 1);
+      assert(instr->src[1].ssa->bit_size == 8 &&
+             instr->src[1].ssa->num_components == 1);
+      assert(instr->src[2].ssa->bit_size == 32 &&
+             instr->src[2].ssa->num_components == 1);
+
+      enum bi_inactive_result inactive_result =
+         bi_inactive_result_from_src(instr->src[2]);
+      enum bi_lane_op lane_op =
+         bi_lane_op_from_intrinsic(b->shader->arch, instr->intrinsic);
+      unsigned cluster_size = nir_intrinsic_cluster_size(instr)
+                                 ?: pan_subgroup_size(b->shader->arch);
       enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
-      bi_clper_i32_to(b, dst,
-                      bi_src_index(&instr->src[0]),
-                      bi_byte(bi_src_index(&instr->src[1]), 0),
-                      inactive_result, lane_op, subgroup);
+         bi_subgroup_from_cluster_size(b->shader->arch, cluster_size);
+      bi_index val = bi_src_index(&instr->src[0]);
+
+      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+         assert(subgroup == BI_SUBGROUP_SUBGROUP4);
+         assert(lane_op == BI_LANE_OP_NONE);
+         bi_clper_old_i32_to(b, dst, val,
+                             bi_byte(bi_src_index(&instr->src[1]), 0));
+      } else {
+         bi_clper_i32_to(b, dst, val, bi_byte(bi_src_index(&instr->src[1]), 0),
+                         inactive_result, lane_op, subgroup);
+      }
       break;
    }
 
@@ -3647,16 +3737,94 @@ emit_block(bi_context *ctx, nir_block *block)
    return ctx->current_block;
 }
 
+static bool
+bi_is_canonical_bool(nir_def *def, unsigned depth)
+{
+   if (depth > 8 || def->num_components != 1 ||
+       (def->bit_size != 16 && def->bit_size != 32))
+      return false;
+
+   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
+      uint64_t val = nir_src_as_uint(nir_src_for_ssa(def));
+      return val == 0 || val == BITFIELD64_MASK(def->bit_size);
+   }
+
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   switch (alu->op) {
+   case nir_op_flt_pan:
+   case nir_op_fge_pan:
+   case nir_op_feq_pan:
+   case nir_op_fneu_pan:
+   case nir_op_ilt_pan:
+   case nir_op_ige_pan:
+   case nir_op_ieq_pan:
+   case nir_op_ine_pan:
+   case nir_op_ult_pan:
+   case nir_op_uge_pan:
+      return true;
+
+   case nir_op_inot:
+   case nir_op_mov:
+      return nir_src_num_components(alu->src[0].src) == 1 &&
+             nir_src_bit_size(alu->src[0].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[0].src.ssa, depth + 1);
+
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+      return nir_src_num_components(alu->src[0].src) == 1 &&
+             nir_src_num_components(alu->src[1].src) == 1 &&
+             nir_src_bit_size(alu->src[0].src) == def->bit_size &&
+             nir_src_bit_size(alu->src[1].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[0].src.ssa, depth + 1) &&
+             bi_is_canonical_bool(alu->src[1].src.ssa, depth + 1);
+
+   case nir_op_bcsel_pan:
+      return nir_src_num_components(alu->src[1].src) == 1 &&
+             nir_src_num_components(alu->src[2].src) == 1 &&
+             nir_src_bit_size(alu->src[1].src) == def->bit_size &&
+             nir_src_bit_size(alu->src[2].src) == def->bit_size &&
+             bi_is_canonical_bool(alu->src[1].src.ssa, depth + 1) &&
+             bi_is_canonical_bool(alu->src[2].src.ssa, depth + 1);
+
+   default:
+      return false;
+   }
+}
+
 static void
 emit_if(bi_context *ctx, nir_if *nif)
 {
    bi_block *before_block = ctx->current_block;
 
+   /* If the branch condition is a bitwise NOT of a canonical all-0 / all-1
+    * boolean, invert the BRANCHZ polarity instead of emitting LSHIFT_OR .not.
+    */
+   nir_src *cond_src = &nif->condition;
+   enum bi_cmpf cmpf = BI_CMPF_EQ;
+   while (nir_src_num_components(*cond_src) == 1 &&
+          (nir_src_bit_size(*cond_src) == 16 ||
+           nir_src_bit_size(*cond_src) == 32)) {
+      nir_alu_instr *alu = nir_src_as_alu(*cond_src);
+      if (!alu || alu->op != nir_op_inot ||
+          nir_src_is_const(alu->src[0].src) ||
+          nir_src_num_components(alu->src[0].src) != 1 ||
+          nir_src_bit_size(alu->src[0].src) != alu->def.bit_size ||
+          !bi_is_canonical_bool(alu->src[0].src.ssa, 0))
+         break;
+
+      cond_src = &alu->src[0].src;
+      cmpf = (cmpf == BI_CMPF_EQ) ? BI_CMPF_NE : BI_CMPF_EQ;
+   }
+
    /* Speculatively emit the branch, but we can't fill it in until later */
    bi_builder _b = bi_init_builder(ctx, bi_after_block(ctx->current_block));
    bi_instr *then_branch =
-      bi_branchz_i16(&_b, bi_half(bi_src_index(&nif->condition), false),
-                     bi_zero(), BI_CMPF_EQ);
+      bi_branchz_i16(&_b, bi_half(bi_src_index(cond_src), false),
+                     bi_zero(), cmpf);
 
    /* Emit the two subblocks. */
    bi_block *then_block = emit_cf_list(ctx, &nif->then_list);

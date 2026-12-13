@@ -42,6 +42,7 @@
 #include "util/u_debug.h"
 #include "util/log.h"
 #include "kopper_interface.h"
+#include "loader.h"
 #include "loader_dri_helper.h"
 #include "dri_util.h"
 #include "mesa/glapi/glapi/glapi.h"
@@ -620,7 +621,10 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
 
    /* this is only relevant if zink bits are set */
    glx_driver &= (GLX_DRIVER_ZINK_INFER | GLX_DRIVER_ZINK_YES);
-   const char *driver = glx_driver && !kopper_disable ? "zink" : "swrast";
+   const bool use_zink = glx_driver && !kopper_disable;
+   const bool kbase_panfrost = !use_zink && loader_kbase_prefer_panfrost();
+   const char *driver = use_zink ? "zink" :
+                        kbase_panfrost ? "panfrost" : "swrast";
 
    psc = calloc(1, sizeof *psc);
    if (psc == NULL)

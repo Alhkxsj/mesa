@@ -13,8 +13,23 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1)
 ```
+
+---
+
+## `20261208-1`（`857c8d7b…` · `panfrost-g925-gl` 全栈合并回 `main` · `b3f0e42..18bb4a0`）
+
+- **全栈合并回 `main`**：将 `panfrost-g925-gl`（含 `panfrost-9300`）快进合入 `main`，统一交付 PanVK Vulkan 1.4、Zink OpenGL 4.6 / GLES 3.2（默认）以及按需启用的原生 Gallium Panfrost OpenGL/GLES（`MESA_LOADER_DRIVER_OVERRIDE=panfrost`、`PAN_MESA_DEBUG=gl3`），同步接入 `./build.sh --profile full` 与 CI `full-o3` 打包。
+- **原生 Panfrost + KRAID + OpenGL 4.6 能力补齐（`b01f76a..74e460e`）**：KRAID RA 强制 `force_half_regs`（1024-thread CS 32 寄存器上限）、`ARB_cull_distance` / `ARB_transform_feedback_overflow_query`、KRAID multi-DISCARD 调度、EDS3 `attachment_count` 与 Zink/TC `storeOp` 黑屏修复、`point_size_mov` 输出基址、Valhall 邻接图元、CSF 重初始化崩溃、TES `point_mode` 位置丢失、非分层 FBO `gl_Layer` 与 v11+ `flush_tiling` 排空。
+- **6 项 CTS 驱动硬件故障与编译器修复（`eb1a07b..18bb4a0`）**：
+  - `eb1a07b`：`gs_compact` v1/v2 全局加载改用 `nir_push_if` 保护（修复 `KHR-GL46.geometry_shader.*` 越界读 GPU 故障，133/133 PASS）。
+  - `47dd195`：`fn_set_fbds_provoking_vertex` 的 `dump_region_size` 归属修正为 `PANVK_SUBQUEUE_FRAGMENT`（修复 `KHR-GL46.blend_equation_advanced.*` 空指针写 CSF 故障，88/88 PASS）。
+  - `71d19c8`：`kraid/legalize.rs` `legalize_message()` 补齐 Valhall FAU 单槽位与带宽约束（修复 `KHR-GL46.texture_view.view_sampling` 非法双 uniform 槽 `LD_PKA`）。
+  - `a11dc92`：`rasterizerDiscardEnable` 且 TES 写全局内存时启用 TES compute 路径（修复 `KHR-GL46.shader_image_load_store.basic-allTargets-loadStoreTES`）。
+  - `8efdb83`：补齐 `VERTEX_SHADER -> COMPUTE_SHADER` 跨子队列屏障与 TCS/TES/GS stage 映射（修复 `KHR-GL46.gpu_shader5.*` 22/22 PASS 与 `KHR-GL46.texture_view.*` 7/7 PASS）。
+  - `18bb4a0`：Zink 将 3D/Cube/Array 纹理上限钳制到 16K，防止溢出 `pipe_resource::array_size`（`uint16_t`）和 `pipe_box::z/depth`（`int16_t`）（修复 `KHR-GL46.direct_state_access.framebuffers_texture_layer_attachment` 的 `tb0`/`tb1` 写回缺页）。
+- **系统安装态直跑验证（`-O3 + KRAID` 全栈，无 `LD_LIBRARY_PATH` 覆盖）**：`pan-kmod-host` + `panfrost` 单元测试 99/99 PASS；`dEQP-VK.subgroups.basic.*` 21/21 PASS；`KHR-GL46.geometry_shader.*` 133/133、`blend_equation_advanced.*` 88/88、`gpu_shader5.*` 22/22、`texture_view.*` 7/7 PASS；原生 Panfrost `dEQP-GLES31.functional.ssbo.atomic.*` 48/48 PASS；0 硬件故障。
 
 ---
 

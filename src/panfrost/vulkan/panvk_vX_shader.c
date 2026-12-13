@@ -445,10 +445,12 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
 }
 
 static struct spirv_to_nir_options
-panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+panvk_get_spirv_options(struct vk_physical_device *vk_pdev,
                         UNUSED mesa_shader_stage stage,
                         const struct vk_pipeline_robustness_state *rs)
 {
+   const struct panvk_instance *instance =
+      to_panvk_instance(vk_pdev->instance);
    return (struct spirv_to_nir_options){
       .ubo_addr_format = panvk_buffer_ubo_addr_format(rs->uniform_buffers),
       .ssbo_addr_format = panvk_buffer_ssbo_addr_format(rs->storage_buffers),
@@ -457,6 +459,10 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = 16,
       .min_ssbo_alignment = 16,
       .debug_info = pan_want_debug_info(PAN_ARCH),
+      .workarounds = {
+         .lower_terminate_to_discard =
+            instance->drirc.debug.lower_terminate_to_discard,
+      },
    };
 }
 
@@ -466,6 +472,17 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      UNUSED const struct vk_pipeline_robustness_state *rs)
 {
    struct panvk_physical_device *pdev = to_panvk_physical_device(vk_pdev);
+
+   /* Lower mediump temporary vars before NIR has the chance to screw it up
+    * and delete the mediump information.  On the old back-end, this might be
+    * a performance regression because of all the extra f2f it may insert but
+    * Kraid is good enough at fusing float conversions into other ALU ops that
+    * it doesn't really matter.
+    */
+   if (pan_use_kraid(PAN_ARCH, nir->info.stage, nir->info.internal)) {
+      NIR_PASS(_, nir, nir_lower_mediump_vars,
+               nir_var_shader_temp | nir_var_function_temp);
+   }
 
    /* Ensure to regroup output variables at the same location */
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -563,6 +580,11 @@ panvk_fs_live_color_output_mask(const struct vk_graphics_pipeline_state *state)
       if (loc != MESA_VK_ATTACHMENT_UNUSED && loc < 8)
          live_mask |= BITFIELD_BIT(loc);
    }
+   /* Alpha-to-coverage reads location 0 alpha even when attachment 0 is
+    * unused or VK_FORMAT_UNDEFINED. */
+   if (!state->ms || state->ms->alpha_to_coverage_enable ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+      live_mask |= BITFIELD_BIT(0);
    return live_mask;
 }
 
@@ -696,6 +718,47 @@ valhall_lower_get_ssbo_size(struct nir_builder *b,
       .align_mul = PANVK_DESCRIPTOR_SIZE, .align_offset = 4);
 
    nir_def_replace(&intr->def, size);
+   return true;
+}
+
+static bool
+valhall_lower_robust_store_ssbo(struct nir_builder *b,
+                                nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_ssbo)
+      return false;
+
+   const VkPipelineRobustnessBufferBehaviorEXT *storage_buffers = data;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *value = intr->src[0].ssa;
+   nir_def *index = intr->src[1].ssa;
+   nir_def *offset = intr->src[2].ssa;
+
+   nir_def *size = nir_get_ssbo_size(b, 32, index);
+   nir_def *bound = size;
+
+   if (*storage_buffers ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
+      unsigned bytes = value->num_components * value->bit_size / 8;
+      nir_def *valid = nir_ult(b, nir_iadd_imm(b, offset, bytes - 1), size);
+
+      bound = nir_bcsel(b, valid, size, nir_imm_int(b, 0));
+   }
+
+   nir_def *packed_index =
+      nir_iadd(b, nir_channel(b, index, 0), nir_channel(b, index, 1));
+   nir_def *base =
+      nir_load_ssbo_address(b, 1, 64, packed_index, nir_imm_int(b, 0));
+
+   nir_store_global_bounded(b, value, base, offset, bound,
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+
+   nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -1185,8 +1248,17 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
     * descriptor-level bounds check Mali HW does for native buffer
     * loads/stores is bypassed. Insert software bounds checks here for SSBO
-    * accesses when robust storage buffer access is requested. */
+    * accesses when robust storage buffer access is requested.
+    *
+    * If the backend has store_global_bounded, stores are turned into that
+    * first. The bounds check is then part of the instruction, and only
+    * atomics are left for the software checks. */
    if (rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
+      if (nir->options->has_store_global_bounded)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  valhall_lower_robust_store_ssbo, nir_metadata_control_flow,
+                  (void *)&rs->storage_buffers);
+
       NIR_PASS(_, nir, nir_lower_robust_access, is_robust_ssbo_intr, NULL);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -4380,13 +4452,21 @@ tes_rewrite_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 static bool
 panvk_nir_lower_tes(nir_shader *nir, bool to_hw_vs,
-                    enum tess_primitive_mode prim_mode, bool point_mode,
+                    enum tess_primitive_mode prim_mode,
                     uint64_t tes_outputs_mask, uint32_t tes_out_stride_B)
 {
    NIR_PASS(_, nir, nir_lower_tess_coord_z,
             prim_mode == TESS_PRIMITIVE_TRIANGLES);
-   if (to_hw_vs && point_mode)
-      NIR_PASS(_, nir, nir_lower_default_point_size);
+
+   /* Do not call nir_lower_default_point_size() here:
+    * 1) Mali Valhall natively defaults point size to 1.0f when the shader
+    *    does not write VARYING_SLOT_PSIZ (via IDVS.PRIMITIVE_SIZE on v10-v12
+    *    and hardware default on v13+, matching regular VS and GS).
+    * 2) nir_lower_default_point_size() emits a raw nir_store_output with
+    *    base = 0 before nir_lower_io() lowers nir_var_shader_out, colliding
+    *    with VARYING_SLOT_POS (base = 0) so nir_opt_combine_stores() deletes
+    *    the gl_Position write completely.
+    */
 
    if (!to_hw_vs)
       NIR_PASS(_, nir, nir_lower_returns);
@@ -5298,8 +5378,7 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, tes_hw_nir, nir_opt_dce);
       NIR_PASS(_, tes_hw_nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
 
-      NIR_PASS(_, tes_hw_nir, panvk_nir_lower_tes, true, prim_mode, point_mode,
-               0, 0);
+      NIR_PASS(_, tes_hw_nir, panvk_nir_lower_tes, true, prim_mode, 0, 0);
       tes_hw_nir->info.stage = MESA_SHADER_VERTEX;
       tes_hw_nir->info.inputs_read = 0;
       tes_hw_nir->info.patch_inputs_read = 0;
@@ -5416,7 +5495,7 @@ panvk_compile_shader(struct panvk_device *dev,
             PAN_ARCH, MESA_SHADER_COMPUTE, false);
 
          NIR_PASS(_, tes_cs_nir, panvk_nir_lower_tes, false, prim_mode,
-                  point_mode, tes_outputs_mask, tes_out_stride_B);
+                  tes_outputs_mask, tes_out_stride_B);
          NIR_PASS(_, tes_cs_nir, nir_lower_vars_to_ssa);
 
          nir_lower_compute_system_values_options tes_cs_opts = {

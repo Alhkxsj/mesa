@@ -1408,7 +1408,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
     * fused completion waits + timeline signals on the final batch. */
    enum {
       KBASE_RING_ENTRY_WORDS = 512,
-      KBASE_RING_FIXED_WORDS = 64,
+      KBASE_RING_FIXED_WORDS = 72,
       KBASE_RING_WORDS_PER_WAIT = 8,
       KBASE_RING_WORDS_PER_SIGNAL = 8,
       KBASE_RING_WORDS_PER_CALL = 5,

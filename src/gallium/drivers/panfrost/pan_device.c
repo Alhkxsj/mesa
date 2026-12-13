@@ -18,7 +18,11 @@
 #include "wrap.h"
 
 #if defined(HAVE_PAN_KMOD_KBASE)
+#include <stdlib.h>
+#include <string.h>
+#include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "panvk_kbase_dvfs.h"
 #endif
 
 /* DRM_PANFROST_PARAM_TEXTURE_FEATURES0 will return a bitmask of supported
@@ -43,13 +47,6 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
       return -1;
    }
 
-#if defined(HAVE_PAN_KMOD_KBASE)
-   if (dev->kmod.dev->ops == &kbase_kmod_ops) {
-      errno = ENOTSUP;
-      goto err_free_kmod_dev;
-   }
-#endif
-
    dev->arch = pan_arch(dev->kmod.dev->props.gpu_id);
    dev->core_count = pan_query_core_count(&dev->kmod.dev->props);
    dev->model = pan_get_model(dev->kmod.dev->props.gpu_id,
@@ -61,19 +58,55 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
    if (!dev->model)
       goto err_free_kmod_dev;
 
-   /* 48bit address space max, with the lower 32MB reserved. We clamp
-    * things so it matches kmod VA range limitations.
-    */
-   uint64_t user_va_start =
-      pan_clamp_to_usable_va_range(dev->kmod.dev, PAN_VA_USER_START);
-   uint64_t user_va_end =
-      pan_clamp_to_usable_va_range(dev->kmod.dev, PAN_VA_USER_END);
+#if defined(HAVE_PAN_KMOD_KBASE)
+   if (dev->kmod.dev->ops == &kbase_kmod_ops) {
+      dev->kmod.kbase_csf = kbase_csf_context_create(dev->kmod.dev);
+      if (!dev->kmod.kbase_csf)
+         goto err_free_kmod_dev;
+      if (kbase_csf_context_get_csif(dev->kmod.kbase_csf, &dev->kmod.kbase_csif))
+         goto err_free_kmod_dev;
+      dev->kmod.vm = kbase_csf_context_vm(dev->kmod.kbase_csf);
+      if (!dev->kmod.vm)
+         goto err_free_kmod_dev;
+      /* Gallium Panfrost already maintains its own L1 BO cache (pan_bo.c);
+       * disable kbase_kmod's secondary userspace BO cache by default to avoid
+       * double-caching RSS inflation and bypassing PAN_MESA_DEBUG=nocache. */
+      if (!getenv("PANVK_KBASE_BO_CACHE_MB") && !getenv("PANVK_KBASE_BO_CACHE"))
+         kbase_kmod_dev_set_bo_cache_max_bytes(dev->kmod.dev, 0);
 
-   dev->kmod.vm = pan_kmod_vm_create(
-      dev->kmod.dev, PAN_KMOD_VM_FLAG_AUTO_VA | PAN_KMOD_VM_FLAG_TRACK_ACTIVITY,
-      user_va_start, user_va_end - user_va_start);
-   if (!dev->kmod.vm)
-      goto err_free_kmod_dev;
+      if (kbase_kmod_jit_init(dev->kmod.dev, 1ull << 25, 1ull << 25, 255))
+         goto err_free_kmod_dev;
+
+      const char *dvfs_opt = getenv("PANFROST_KBASE_DVFS");
+      if (!dvfs_opt || (strcmp(dvfs_opt, "0") != 0 &&
+                        strcmp(dvfs_opt, "none") != 0 &&
+                        strcmp(dvfs_opt, "off") != 0)) {
+         const char *kbase_dev_path = getenv("PANFROST_KBASE_DEVICE");
+         if (!kbase_dev_path || !*kbase_dev_path)
+            kbase_dev_path = getenv("PANVK_KBASE_DEVICE");
+         if (!kbase_dev_path || !*kbase_dev_path)
+            kbase_dev_path = "/dev/mali0";
+         dev->kmod.kbase_dvfs =
+            panvk_kbase_dvfs_create(kbase_dev_path,
+                                    panfrost_device_gpu_prod_id(dev));
+      }
+   } else
+#endif
+   {
+      /* 48bit address space max, with the lower 32MB reserved. We clamp
+       * things so it matches kmod VA range limitations.
+       */
+      uint64_t user_va_start =
+         pan_clamp_to_usable_va_range(dev->kmod.dev, PAN_VA_USER_START);
+      uint64_t user_va_end =
+         pan_clamp_to_usable_va_range(dev->kmod.dev, PAN_VA_USER_END);
+
+      dev->kmod.vm = pan_kmod_vm_create(
+         dev->kmod.dev, PAN_KMOD_VM_FLAG_AUTO_VA | PAN_KMOD_VM_FLAG_TRACK_ACTIVITY,
+         user_va_start, user_va_end - user_va_start);
+      if (!dev->kmod.vm)
+         goto err_free_kmod_dev;
+   }
 
    dev->core_id_range = pan_query_core_id_range(&dev->kmod.dev->props);
    dev->thread_tls_alloc = pan_query_thread_tls_alloc(&dev->kmod.dev->props);
@@ -135,6 +168,20 @@ err_free_kmod_dev:
    panfrost_bo_unreference(dev->tiler_heap);
    panfrost_bo_unreference(dev->sample_positions);
 
+#if defined(HAVE_PAN_KMOD_KBASE)
+   if (dev->kmod.kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(dev->kmod.kbase_dvfs);
+      dev->kmod.kbase_dvfs = NULL;
+   }
+   if (dev->kmod.kbase_csf) {
+      kbase_csf_context_unref(dev->kmod.kbase_csf);
+      dev->kmod.kbase_csf = NULL;
+      dev->kmod.vm = NULL;
+      dev->kmod.dev = NULL;
+      return -1;
+   }
+#endif
+
    if (dev->kmod.vm)
       pan_kmod_vm_destroy(dev->kmod.vm);
 
@@ -157,6 +204,20 @@ panfrost_close_device(struct panfrost_device *dev)
       pthread_mutex_destroy(&dev->bo_cache.lock);
       util_sparse_array_finish(&dev->bo_map);
    }
+
+#if defined(HAVE_PAN_KMOD_KBASE)
+   if (dev->kmod.kbase_dvfs) {
+      panvk_kbase_dvfs_destroy(dev->kmod.kbase_dvfs);
+      dev->kmod.kbase_dvfs = NULL;
+   }
+   if (dev->kmod.kbase_csf) {
+      kbase_csf_context_unref(dev->kmod.kbase_csf);
+      dev->kmod.kbase_csf = NULL;
+      dev->kmod.vm = NULL;
+      dev->kmod.dev = NULL;
+      return;
+   }
+#endif
 
    if (dev->kmod.vm)
       pan_kmod_vm_destroy(dev->kmod.vm);

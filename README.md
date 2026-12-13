@@ -1,10 +1,10 @@
-# Mesa — PanVK `mali_kbase` CSF Fork
+# Mesa — PanVK & Panfrost `mali_kbase` CSF Fork
 
 [中文说明](docs/panvk-kbase/README.zh-CN.md) | [Docs Index](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
 
-This is a Mesa `26.3.0-devel` fork that adds a standalone `mali_kbase` CSF backend (`/dev/mali0`) to PanVK, so Linux arm64 userspace (such as a Debian chroot or container on Android) can run Vulkan 1.4 and OpenGL 4.6 / GLES 3.2 (via Zink) directly on Arm's vendor kernel driver without needing DRM/`panthor`.
+A Mesa `26.3.0-devel` fork that talks directly to Arm's `mali_kbase` CSF kernel driver (`/dev/mali0`) from Linux arm64 userspace (Android chroot / container), without DRM/`panthor`. It runs Vulkan 1.4 via PanVK, OpenGL 4.6 / GLES 3.2 via Zink, and opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`) directly on `main`.
 
-This repository is not affiliated with upstream Mesa, Arm, MediaTek, or Khronos. The driver reports `conformanceVersion = 0.0.0.0` and is not Khronos-conformant. Please do not file issues from this fork on upstream Mesa's GitLab.
+Independent fork — not affiliated with Mesa, Arm, MediaTek, or Khronos. Reports `conformanceVersion = 0.0.0.0` (not Khronos-conformant). Do not file issues from this fork on upstream Mesa GitLab.
 
 ## What Works
 
@@ -12,7 +12,7 @@ Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991,
 
 - **Vulkan 1.4** (195 device extensions on `main`) with a 4-tier API version fallback (`1.4` → `1.0`) for debugging.
 - **OpenGL 4.6 / GLES 3.2 via Zink** (including `GL_EXT_texture_compression_s3tc`, `rgtc`, `bptc`, `GL_KHR_shader_subgroup`, EDS3/GPL fast-linking, and zero-stall UMA buffer shadowing).
-- **Two Valhall shader compilers**: Bifrost C (default) and KRAID Rust (`PAN_USE_KRAID=all|cs|vs,fs`), both built in GitHub Actions arm64 CI (`.github/workflows/build-panvk-kraid.yml`).
+- **Two Valhall shader compilers**: KRAID Rust (enabled by default in `/etc/profile.d/panvk-kbase.sh` via `PAN_USE_KRAID=all`, ~9% faster on `vkmark` and RT; instant fallback via `PAN_USE_KRAID=none`) and Bifrost C, both built in GitHub Actions arm64 CI (`.github/workflows/build-panvk-kraid.yml`).
 - **Compute-based Ray Tracing**: `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_position_fetch`, and `VK_KHR_deferred_host_operations` (4-wide BVH4 + HPLOC + 64-bit Morton + bottom-up BLAS refit on `main` HEAD; all GPU compute, no CPU fallback).
 - **Valhall hardware & compute features**: native ASTC 3D (30 formats), native HW VRS (`VK_KHR_fragment_shading_rate`, 7 rates), 5th-gen DVS, v13 HSR prepass, 4-stream GS/XFB, multiview GS/TES, patch-list restart, GPU compute BC1–BC7 decoding, `shaderDeviceClock`, `VK_EXT_present_timing`, and `VK_EXT_descriptor_buffer`.
 - **Platform integration**: MediaTek SLC (`group 6`, including tiler heaps), kbase 12-bucket BO cache, WFE / adaptive-ISB wait loop, socket-bound `panvk-kbase-powerd` continuous DVFS/DDR/IPA thermal arbiter, X11 DRI3 (`raw` and `std`), and DRM-less Wayland `kopper`.
@@ -35,8 +35,8 @@ Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991,
 
 See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
 
-- **`main`** — Primary Debian/glibc arm64 branch (PanVK Vulkan 1.4 + Zink OpenGL 4.6, KRAID CI, `panvk-kbase-powerd`).
-- **`panfrost-9300`** — Native Gallium Panfrost OpenGL 4.6 over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
+- **`main`** — Primary Debian/glibc arm64 full-stack branch: PanVK Vulkan 1.4 + Zink OpenGL 4.6 (default) + opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`), KRAID Rust compiler, `./build.sh --deb-full`, CI `full-o3` dual-`.deb` packaging, and `panvk-kbase-powerd`. (`panfrost-g925-gl` has been merged into `main` and retired.)
+- **`panfrost-9300`** — Native Gallium Panfrost OpenGL over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
 - **`dimensity-9300`** — Dimensity 9300+ (G720, r44) PanVK bring-up branch. General platform fixes are merged into `main`.
 - **`termux`** — Native Android Termux (Bionic) branch (`termux-26.3.0-devel`), based on an earlier `main` snapshot (`20261203-5`) with Bionic compatibility patches; does not yet include KRAID or Batch 1–3.
 
@@ -54,14 +54,18 @@ See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
 
 # Build both profiles and package a local .deb
 ./build.sh --profile both --deb
+
+# Build full stack (PanVK + Gallium Panfrost/Zink + EGL/GLX/GBM + KRAID) and package both .debs
+./build.sh --deb-full
 ```
 
 For KRAID (`-Dpanfrost-rust=true`), see [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) or [`.github/workflows/build-panvk-kraid.yml`](.github/workflows/build-panvk-kraid.yml).
 
-Install and pin the `.deb` so APT does not replace it with upstream `mesa-vulkan-drivers`:
+Install and pin the `.deb` packages so APT does not replace them with upstream Mesa:
 
 ```bash
-sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb
+sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb build/packages/mesa-panfrost-gl-kbase_*_arm64.deb
+sudo apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase
 sudo apt-mark hold mesa-panvk-kbase
 ```
 
