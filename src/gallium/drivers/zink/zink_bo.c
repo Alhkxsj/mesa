@@ -302,6 +302,10 @@ bo_create_internal(struct zink_screen *screen,
 
    VkImportMemoryHostPointerInfoEXT *hpi = vk_find_struct(&mai, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
    bo->u.real.is_user_ptr = hpi && hpi->pHostPointer;
+   /* Any memory created with external/import pNext may have been written
+    * externally before import; conservatively mark it as gpu_written. */
+   if (pNext)
+      bo->gpu_written = true;
 
    if (init_pb_cache) {
       bo->u.real.use_reusable_pool = true;
@@ -632,6 +636,11 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
       bo->base.size = size;
       memset(&bo->reads, 0, sizeof(bo->reads));
       memset(&bo->writes, 0, sizeof(bo->writes));
+      /* Inherit parent slab backing's sticky gpu_written state in case the
+       * backing BO was reclaimed from bo_cache after prior GPU writes.
+       * Note: bo->gpu_written itself is sticky across slab entry reuse too. */
+      if (bo->u.slab.real->gpu_written)
+         bo->gpu_written = true;
       if (!bo->unique_id)
          bo->unique_id = p_atomic_inc_return(&screen->pb.next_bo_unique_id);
       assert(alignment <= 1 << bo->base.alignment_log2);
@@ -1385,6 +1394,7 @@ bo_slab_alloc(struct zink_screen *screen, unsigned mem_type_idx, unsigned entry_
          assert(bo->u.slab.real->mem);
          assert(bo->u.slab.real->u.real.clientptr_heap == clientptr_heap);
       }
+      bo->gpu_written = bo->u.slab.real->gpu_written;
       bo->base.placement = bo->u.slab.real->base.placement;
 
       list_addtail(&bo->u.slab.entry.head, &slab->base.free);

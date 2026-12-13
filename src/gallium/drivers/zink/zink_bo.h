@@ -249,6 +249,9 @@ zink_bo_usage_set(struct zink_bo *bo, struct zink_batch_state *bs, bool write)
    if (write) {
       zink_batch_usage_set(&bo->writes.u, bs);
       bo->writes.submit_count = bs->usage.submit_count;
+      bo->gpu_written = true;
+      if (!bo->mem && bo->type == ZINK_BO_SLAB && bo->u.slab.real)
+         bo->u.slab.real->gpu_written = true;
    } else {
       zink_batch_usage_set(&bo->reads.u, bs);
       bo->reads.submit_count = bs->usage.submit_count;

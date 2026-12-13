@@ -765,6 +765,7 @@ struct zink_bo {
 
    struct zink_bo_usage reads;
    struct zink_bo_usage writes;
+   bool gpu_written;
 
    struct pb_cache_entry cache_entry[];
 };
@@ -1323,6 +1324,7 @@ struct zink_resource_object {
 
    bool host_visible;
    bool coherent;
+   bool imported_mem;
    bool is_aux;
    bool immutable_handle;
 
