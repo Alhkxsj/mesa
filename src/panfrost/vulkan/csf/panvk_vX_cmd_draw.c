@@ -245,7 +245,8 @@ panvk_per_arch(device_draw_context_init)(struct panvk_device *dev)
    if (dev->draw_ctx == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   const uint32_t fns_bo_size = PROVOKING_VERTEX_FN_MAX_SIZE * 2 * MAX_RTS;
+   uint32_t fns_bo_size = PROVOKING_VERTEX_FN_MAX_SIZE * 2 * MAX_RTS;
+
    VkResult result = panvk_priv_bo_create(
       dev, fns_bo_size,
       panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
@@ -2877,6 +2878,9 @@ cmd_emit_fau_push_ubos_impl(
    bool fau_dst_loaded = false;
    bool ubo_ptr_valid = false;
    uint64_t cached_ubo_addr = 0;
+   bool gpu_desc_loaded = false;
+   uint8_t cached_gpu_set = 0;
+   uint16_t cached_gpu_desc_idx = 0;
 
    for (uint32_t u = 0; u < shader->fau.push_ubo_count; u++) {
       const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[u];
@@ -2919,6 +2923,7 @@ cmd_emit_fau_push_ubos_impl(
             cached_ubo_addr = addr;
             ubo_ptr_valid = true;
          }
+         gpu_desc_loaded = false;
          emit_fau_push_ubo_burst_copy(b, ubo_ptr, fau_dst, push_uniforms_gpu,
                                       pu->ubo_offset, dst_base, copy_bytes,
                                       repeat_count, repeat_stride, wide_repeat);
@@ -2927,50 +2932,61 @@ cmd_emit_fau_push_ubos_impl(
 
       ubo_ptr_valid = false;
 
-      uint64_t desc_gpu = 0;
-      uint64_t base = desc_state->user_descriptor_tables[pu->set].dev_addr;
-      if (base)
-         desc_gpu = base + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
+      const bool reuse_gpu_desc =
+         gpu_desc_loaded &&
+         cached_gpu_set == pu->set &&
+         cached_gpu_desc_idx == pu->desc_idx;
 
-      if (desc_gpu) {
-         cs_move64_to(b, desc_addr, desc_gpu);
-      } else if (can_inherit_srt &&
-                 cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
-         /* Inherited secondary command buffer: resolve set address from SRT. */
-         struct cs_index srt = is_fs ? cs_sr_reg64(b, IDVS, FRAGMENT_SRT)
-                                     : cs_sr_reg64(b, IDVS, VERTEX_SRT);
-         cs_move_reg64(b, desc_addr, srt);
-         cs_move32_to(b, tmp_mask, 0x00ffffffu);
-         cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
-         cs_load64_to(b, desc_addr, desc_addr, (pu->set + 1) * 16);
+      if (!reuse_gpu_desc) {
+         uint64_t desc_gpu = 0;
+         uint64_t base = desc_state->user_descriptor_tables[pu->set].dev_addr;
+         if (base)
+            desc_gpu = base + (uint64_t)pu->desc_idx * PANVK_DESCRIPTOR_SIZE;
+
+         if (desc_gpu) {
+            cs_move64_to(b, desc_addr, desc_gpu);
+         } else if (can_inherit_srt &&
+                    cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+            /* Inherited secondary command buffer: resolve set address from SRT. */
+            struct cs_index srt = is_fs ? cs_sr_reg64(b, IDVS, FRAGMENT_SRT)
+                                        : cs_sr_reg64(b, IDVS, VERTEX_SRT);
+            cs_move_reg64(b, desc_addr, srt);
+            cs_move32_to(b, tmp_mask, 0x00ffffffu);
+            cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
+            cs_load64_to(b, desc_addr, desc_addr, (pu->set + 1) * 16);
+            cs_flush_loads(b);
+            cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
+            if (pu->desc_idx)
+               cs_add_imm64(b, desc_addr, desc_addr,
+                            (int32_t)((uint32_t)pu->desc_idx *
+                                      PANVK_DESCRIPTOR_SIZE));
+         } else {
+            continue;
+         }
+
+         if (!fau_dst_loaded) {
+            cs_move64_to(b, fau_dst, push_uniforms_gpu);
+            fau_dst_loaded = true;
+         }
+
+         cs_load_to(b, desc_words, desc_addr, BITFIELD_MASK(4), 0);
          cs_flush_loads(b);
-         cs_and32(b, desc_addr_hi, desc_addr_hi, tmp_mask);
-         if (pu->desc_idx)
-            cs_add_imm64(b, desc_addr, desc_addr,
-                         (int32_t)((uint32_t)pu->desc_idx *
-                                   PANVK_DESCRIPTOR_SIZE));
-      } else {
-         continue;
+
+         /* Branchlessly clamp buf_size >= 2 GiB to INT32_MAX so signed 32-bit
+          * GEQUAL range checks stay exact without a cs_if block. */
+         cs_move32_to(b, tmp_mask, 0x7fffffffu);
+         cs_umin32(b, buf_size, buf_size, tmp_mask);
+
+         /* Verify MALI_DESCRIPTOR_TYPE_BUFFER (low 4 bits == 1). */
+         cs_move32_to(b, tmp_mask, 0xfu);
+         cs_and32(b, desc_type, desc_type, tmp_mask);
+         cs_add_imm32(b, desc_type, desc_type,
+                      -(int32_t)MALI_DESCRIPTOR_TYPE_BUFFER);
+         cached_gpu_set = pu->set;
+         cached_gpu_desc_idx = pu->desc_idx;
+         gpu_desc_loaded = true;
       }
 
-      if (!fau_dst_loaded) {
-         cs_move64_to(b, fau_dst, push_uniforms_gpu);
-         fau_dst_loaded = true;
-      }
-
-      cs_load_to(b, desc_words, desc_addr, BITFIELD_MASK(4), 0);
-      cs_flush_loads(b);
-
-      /* Clamp buf_size >= 2 GiB (negative as int32) to INT32_MAX so signed
-       * 32-bit GEQUAL range checks stay exact for the full unsigned range. */
-      cs_if(b, MALI_CS_CONDITION_LESS, buf_size) {
-         cs_move32_to(b, buf_size, 0x7fffffffu);
-      }
-
-      /* Verify MALI_DESCRIPTOR_TYPE_BUFFER (low 4 bits == 1). */
-      cs_move32_to(b, tmp_mask, 0xfu);
-      cs_and32(b, desc_type, desc_type, tmp_mask);
-      cs_add_imm32(b, desc_type, desc_type, -(int32_t)MALI_DESCRIPTOR_TYPE_BUFFER);
       cs_if(b, MALI_CS_CONDITION_EQUAL, desc_type) {
          /* Fast path: entire pushed span fits inside the bound UBO range. */
          cs_add_imm32(b, rem_size, buf_size, -(int32_t)end_bytes);
@@ -2983,17 +2999,21 @@ cmd_emit_fau_push_ubos_impl(
             cs_else(b) {
                /* Partial-OOB robustness fallback: because buf_size <
                 * ubo_offset + total_bytes here, every in-bounds 16B chunk is
-                * guaranteed to stay within total_bytes. Use a compact loop
-                * instead of unrolling per 16B chunk into every draw's CS. */
+                * guaranteed to stay within total_bytes. Preserve ubo_ptr
+                * (r4:r5) in src_cur (r14:r15) so subsequent slices from the
+                * same UBO can reuse the loaded descriptor. */
                struct cs_index dst_cur = cs_scratch_reg64(b, 0);
+               struct cs_index src_cur = cs_scratch_reg64(b, 14);
                if (pu->ubo_offset)
-                  cs_add_imm64(b, ubo_ptr, ubo_ptr, (int32_t)pu->ubo_offset);
+                  cs_add_imm64(b, src_cur, ubo_ptr, (int32_t)pu->ubo_offset);
+               else
+                  cs_move_reg64(b, src_cur, ubo_ptr);
                cs_move64_to(b, dst_cur, push_uniforms_gpu + dst_base);
                cs_add_imm32(b, rem_size, buf_size,
                             -(int32_t)((uint32_t)pu->ubo_offset + 16u));
                cs_while(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
                   struct cs_index data = cs_scratch_reg_tuple(b, 8, 4);
-                  cs_load_to(b, data, ubo_ptr, BITFIELD_MASK(4), 0);
+                  cs_load_to(b, data, src_cur, BITFIELD_MASK(4), 0);
                   cs_flush_loads(b);
                   if (repeat_count == 1) {
                      cs_store(b, data, dst_cur, BITFIELD_MASK(4), 0);
@@ -3011,7 +3031,7 @@ cmd_emit_fau_push_ubos_impl(
                      }
                   }
                   cs_flush_stores(b);
-                  cs_add_imm64(b, ubo_ptr, ubo_ptr, 16);
+                  cs_add_imm64(b, src_cur, src_cur, 16);
                   cs_add_imm64(b, dst_cur, dst_cur, 16);
                   cs_add_imm32(b, rem_size, rem_size, -16);
                }

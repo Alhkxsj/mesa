@@ -383,14 +383,18 @@ kbase_compute_execute(struct panvk_gpu_queue *queue,
       queue->kbase.targets[entries[i]->subqueue] = targets[i];
    if (!wait_for_completion)
       return VK_SUCCESS;
-   uint64_t wait_ns = 5000000000ull;
-   const char *wt = getenv("PANVK_KBASE_TEST_WAIT_NS");
-   if (wt && *wt) {
-      long long v = strtoll(wt, NULL, 0);
-      if (v > 0)
-         wait_ns = (uint64_t)v;
+   static bool wait_ns_loaded;
+   static uint64_t cached_wait_ns = 5000000000ull;
+   if (unlikely(!wait_ns_loaded)) {
+      const char *wt = getenv("PANVK_KBASE_TEST_WAIT_NS");
+      if (wt && *wt) {
+         long long v = strtoll(wt, NULL, 0);
+         if (v > 0)
+            cached_wait_ns = (uint64_t)v;
+      }
+      wait_ns_loaded = true;
    }
-   uint64_t deadline = os_time_get_nano() + wait_ns;
+   uint64_t deadline = os_time_get_nano() + cached_wait_ns;
    int waited = kbase_csf_wait(queues, count, targets, deadline);
    if (waited != 1) {
       if (getenv("PANVK_KBASE_TEST_SYNCOBJS")) {
