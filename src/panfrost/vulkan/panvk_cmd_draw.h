@@ -292,6 +292,11 @@ struct panvk_cmd_graphics_state {
 
    struct {
       struct panvk_blend_info info;
+#if PAN_ARCH >= 10
+      bool emitted;
+      bool emitted_has_fs;
+      uint32_t emitted_rt_outputs;
+#endif
    } cb;
 
    struct panvk_rendering_state render;

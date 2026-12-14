@@ -134,26 +134,36 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf, bool *updated)
       return VK_SUCCESS;
    }
 
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.compute.desc_state;
    uint32_t desc_count = cs_desc_info->dyn_bufs.count + 1;
-   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
-   struct panvk_opaque_desc *descs = driver_set.cpu;
 
-   if (!driver_set.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   uint64_t dummy_addr =
+      desc_count == 1 ? panvk_per_arch(device_get_dummy_sampler_addr)(dev) : 0;
+   if (dummy_addr) {
+      cs_desc_state->driver_set.dev_addr = dummy_addr;
+      cs_desc_state->driver_set.size = PANVK_DESCRIPTOR_SIZE;
+   } else {
+      struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE,
+         PANVK_DESCRIPTOR_SIZE);
+      struct panvk_opaque_desc *descs = driver_set.cpu;
 
-   /* Dummy sampler always comes first. */
-   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
-      cfg.clamp_integer_array_indices = false;
+      if (!driver_set.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      /* Dummy sampler always comes first. */
+      pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+
+      panvk_per_arch(cmd_fill_dyn_bufs)(
+         desc_state, cs_desc_info, (struct mali_buffer_packed *)(&descs[1]));
+
+      cs_desc_state->driver_set.dev_addr = driver_set.gpu;
+      cs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
    }
-
-   panvk_per_arch(cmd_fill_dyn_bufs)(desc_state, cs_desc_info,
-                                     (struct mali_buffer_packed *)(&descs[1]));
-
-   cs_desc_state->driver_set.dev_addr = driver_set.gpu;
-   cs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
    if (!PANVK_PERF(CSF_DESC_DIRTY))
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    *updated = true;

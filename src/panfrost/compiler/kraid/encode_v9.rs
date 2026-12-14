@@ -3480,6 +3480,56 @@ impl TryFrom<TexLodMode> for VarTexLodModeM {
     }
 }
 
+impl V9Instr for OpVarTexBufGather {
+    fn get_info(&self, arch: u8) -> Option<V9InstrInfo> {
+        V9InstrInfo::from_isa(
+            VarTexBufGather::get_info((), arch),
+            src_map! {
+                src0: handle,
+                src2: offset,
+            },
+        )
+    }
+
+    fn encode(&self, e: V9Encoder) -> EncodedInstr {
+        assert_eq!(self.dst_type.comps(), self.write_mask.comps());
+        assert!(self.update != VaryingUpdateMode::None);
+        assert_eq!(
+            self.update == VaryingUpdateMode::Retrieve,
+            self.sample_position == ops::SamplePosition::None
+        );
+        let source_format = if e.arch == 9 {
+            assert_eq!(self.mem_type, DataType::F32);
+            None
+        } else {
+            Some(match self.mem_type {
+                DataType::F32 => VarTexBufSourceFormatM::SrcF32,
+                DataType::F16 => VarTexBufSourceFormatM::SrcF16,
+                _ => panic!("Invalid mem_type for OpVarTexBufGather"),
+            })
+        };
+        if e.arch < 11 {
+            assert!(!self.projection_enable);
+        }
+        e.encode(VarTexBufGather {
+            array_enable: self.array_enable.into(),
+            compare_enable: self.compare_enable.into(),
+            gather_component: self.gather_comp.into(),
+            message_slot_index: e.get_msg_slot_idx().unwrap(),
+            projection_enable: self.projection_enable.into(),
+            sample_position: self.sample_position.into(),
+            skip: self.skip.into(),
+            source_format,
+            sr_dst: op_encode_sr_write(self, &self.dst),
+            src0: op_encode_src(self, &self.handle),
+            src2: op_encode_src(self, &self.offset),
+            update: self.update.into(),
+            wide_indices: self.wide_indices.into(),
+            write_mask: self.write_mask.into(),
+        })
+    }
+}
+
 impl V9Instr for OpVarTexBufSingle {
     fn get_info(&self, arch: u8) -> Option<V9InstrInfo> {
         V9InstrInfo::from_isa(
@@ -3683,6 +3733,7 @@ macro_rules! v9_op_match_else {
             Op::TexGather($x) => $y,
             Op::TexGradient($x) => $y,
             Op::TexSingle($x) => $y,
+            Op::VarTexBufGather($x) => $y,
             Op::VarTexBufSingle($x) => $y,
             Op::V2F32ToV2F16($x) => $y,
             Op::WMask($x) => $y,

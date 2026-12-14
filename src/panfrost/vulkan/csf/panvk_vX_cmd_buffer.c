@@ -1122,8 +1122,56 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
              (ib->srcAccessMask & ~att_access) || (ib->dstAccessMask & ~att_access))
             att_only = false;
       }
-      if (att_only)
+      if (att_only && !cmdbuf->state.deferred_rp.has_pending_barrier)
          return;
+
+      /* If the deferred RP only touched color/depth attachments in strict
+       * attachment-only layouts and performed no global memory writes, a pure
+       * device-scope global VkMemoryBarrier2 (e.g. ALL_COMMANDS/MEM_RW emitted
+       * between consecutive dynamic rendering passes on the same FBO) can be
+       * deferred and either elided on RP merge or replayed verbatim if the RP
+       * ends up flushing. */
+      if (!cmdbuf->state.deferred_rp.rp_writes_global &&
+          cmdbuf->state.deferred_rp.strict_att_layouts &&
+          pDependencyInfo->dependencyFlags == 0 &&
+          pDependencyInfo->bufferMemoryBarrierCount == 0 &&
+          pDependencyInfo->imageMemoryBarrierCount == 0 &&
+          pDependencyInfo->memoryBarrierCount > 0) {
+         panvk_cs_barrier_sync_activity(cmdbuf);
+         const uint8_t comp_bit = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+         bool comp_pending = false;
+         for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++) {
+            if (cmdbuf->state.barrier_unsynced_src[d] & comp_bit)
+               comp_pending = true;
+         }
+
+         bool can_defer = !comp_pending;
+         for (uint32_t i = 0; can_defer && i < pDependencyInfo->memoryBarrierCount; i++) {
+            const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+            if (mb->pNext != NULL ||
+                (mb->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+                (mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+                (mb->srcAccessMask &
+                 (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+                (mb->dstAccessMask &
+                 (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)))
+               can_defer = false;
+         }
+
+         if (can_defer) {
+            VkMemoryBarrier2 *dst = &cmdbuf->state.deferred_rp.pending_barrier;
+            for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+               const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+               dst->srcStageMask |= mb->srcStageMask;
+               dst->srcAccessMask |= mb->srcAccessMask;
+               dst->dstStageMask |= mb->dstStageMask;
+               dst->dstAccessMask |= mb->dstAccessMask;
+            }
+            cmdbuf->state.deferred_rp.has_pending_barrier = true;
+            return;
+         }
+      }
+
       panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    }
    if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
@@ -1339,8 +1387,12 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++) {
       struct u_trace *ut = &cmdbuf->utrace.uts[i];
-      u_trace_fini(ut);
-      u_trace_init(ut, &dev->utrace.utctx);
+      if (unlikely(u_trace_enabled(&dev->utrace.utctx) || ut->events.size ||
+                   ut->linear_alloc || ut->buffers[0].size ||
+                   ut->buffers[1].size)) {
+         u_trace_fini(ut);
+         u_trace_init(ut, &dev->utrace.utctx);
+      }
    }
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
@@ -1401,7 +1453,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    struct panvk_pool_properties cs_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 64 * 1024,
+      .slab_size = 256 * 1024,
       .label = "Command buffer CS pool",
       .prealloc = false,
       .owns_bos = true,
@@ -1412,7 +1464,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    struct panvk_pool_properties desc_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 64 * 1024,
+      .slab_size = 256 * 1024,
       .label = "Command buffer descriptor pool",
       .prealloc = false,
       .owns_bos = true,

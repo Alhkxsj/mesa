@@ -18,6 +18,21 @@ panvk_cmd_alloc_from_pool(struct panvk_cmd_buffer *cmdbuf,
    if (!info.size)
       return (struct pan_ptr){0};
 
+   /* Cmdbuf-private pools are always owned and uncontended: serve the common
+    * bump-pointer hit inline without indirect vtable / lock / ref overhead. */
+   struct panvk_priv_bo *bo = pool->transient_bo;
+   if (likely(bo != NULL)) {
+      const size_t bo_sz = pan_kmod_bo_size(bo->bo);
+      const unsigned offset = ALIGN_POT(pool->transient_offset, info.alignment);
+      if (likely(offset <= bo_sz && info.size <= bo_sz - offset)) {
+         pool->transient_offset = offset + info.size;
+         return (struct pan_ptr){
+            .cpu = bo->addr.host ? (uint8_t *)bo->addr.host + offset : NULL,
+            .gpu = bo->addr.dev + offset,
+         };
+      }
+   }
+
    struct pan_ptr ptr =
       pan_pool_alloc_aligned(&pool->base, info.size, info.alignment);
 

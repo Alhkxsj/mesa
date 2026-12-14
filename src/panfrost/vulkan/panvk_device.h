@@ -124,6 +124,12 @@ struct panvk_device {
    struct panvk_priv_bo *sample_positions;
 
    struct {
+      simple_mtx_t lock;
+      struct panvk_priv_mem mem;
+      uint64_t dev_addr;
+   } dummy_sampler;
+
+   struct {
       struct panvk_priv_bo *handlers_bo;
       uint32_t handler_stride;
    } tiler_oom;
@@ -498,6 +504,17 @@ VkResult panvk_per_arch(init_tiler_oom)(struct panvk_device *device);
 #endif
 
 VkResult panvk_per_arch(device_init_poly_heap)(struct panvk_device *dev);
+uint64_t panvk_per_arch(device_get_dummy_sampler_addr_slow)(
+   struct panvk_device *dev);
+
+static inline uint64_t
+panvk_per_arch(device_get_dummy_sampler_addr)(struct panvk_device *dev)
+{
+   uint64_t addr = p_atomic_read(&dev->dummy_sampler.dev_addr);
+   if (likely(addr))
+      return addr;
+   return panvk_per_arch(device_get_dummy_sampler_addr_slow)(dev);
+}
 #endif
 
 #endif

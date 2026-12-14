@@ -414,24 +414,33 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
    if (!driver_set.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
+   static struct panvk_opaque_desc oob_attrib_desc;
+   static struct panvk_opaque_desc dummy_sampler_desc;
+   static bool templates_inited = false;
+   if (unlikely(!templates_inited)) {
+      /* Write a specialized AttributeDescriptor and rely on OOB behavior */
+      pan_cast_and_pack(&oob_attrib_desc, ATTRIBUTE, cfg) {
+         cfg.table = 17; /* Invalid table, ensuring OOB access */
+         cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
+      }
+      pan_cast_and_pack(&dummy_sampler_desc, SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+      templates_inited = true;
+   }
+
    for (uint32_t r = 0; r < repeat_count; r++) {
       for (uint32_t i = 0; i < MAX_VS_ATTRIBS; i++) {
          if (vi->attributes_valid & BITFIELD_BIT(i)) {
             emit_vs_attrib(cmdbuf, i, vb_offset,
                            (struct mali_attribute_packed *)(&descs[i]));
          } else {
-            /* Write a specialized AttributeDescriptor and rely on OOB behavior */
-            pan_cast_and_pack(&descs[i], ATTRIBUTE, cfg) {
-               cfg.table = 17; /* Invalid table, ensuring OOB access */
-               cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
-            }
+            descs[i] = oob_attrib_desc;
          }
       }
 
       /* Dummy sampler always comes right after the vertex attribs. */
-      pan_cast_and_pack(&descs[MAX_VS_ATTRIBS], SAMPLER, cfg) {
-         cfg.clamp_integer_array_indices = false;
-      }
+      descs[MAX_VS_ATTRIBS] = dummy_sampler_desc;
 
       panvk_per_arch(cmd_fill_dyn_bufs)(
          desc_state, vs_desc_info,
@@ -718,6 +727,7 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
 static VkResult
 prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
 {
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_desc_info *fs_desc_info =
       &cmdbuf->state.gfx.fs.shader->desc_info;
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
@@ -728,6 +738,19 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
    const uint32_t desc_count =
       fs_desc_info->fs_varying_attr_desc_count +
       fs_desc_info->dyn_bufs.count + 1;
+
+   /* Common Valhall path: driver set holds only the constant dummy sampler. */
+   if (desc_count == 1) {
+      uint64_t dummy_addr = panvk_per_arch(device_get_dummy_sampler_addr)(dev);
+      if (dummy_addr) {
+         fs_desc_state->driver_set.dev_addr = dummy_addr;
+         fs_desc_state->driver_set.size = PANVK_DESCRIPTOR_SIZE;
+         if (!PANVK_PERF(CSF_DESC_DIRTY))
+            gfx_state_set_dirty(cmdbuf, DESC_STATE);
+         return VK_SUCCESS;
+      }
+   }
+
    struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
    struct panvk_opaque_desc *descs = driver_set.cpu;
@@ -756,21 +779,48 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
 }
 
 static bool
+fs_driver_set_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *fs = get_fs(cmdbuf);
+   if (!fs)
+      return fs_user_dirty(cmdbuf);
+
+   const struct panvk_shader_desc_info *fs_desc_info = &fs->desc_info;
+   if (!cmdbuf->state.gfx.fs.desc.driver_set.dev_addr)
+      return true;
+
+   if (fs_user_dirty(cmdbuf))
+      return true;
+
+   if (fs_desc_info->fs_varying_attr_desc_count > 0 &&
+       (gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, TES) ||
+        gfx_state_dirty(cmdbuf, GS)))
+      return true;
+
+   if (fs_desc_info->dyn_bufs.count > 0 &&
+       gfx_sets_dirty(cmdbuf, fs_desc_info->used_set_mask))
+      return true;
+
+   return false;
+}
+
+static bool
 fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
    const struct panvk_shader *fs = get_fs(cmdbuf);
+   if (!fs)
+      return fs_user_dirty(cmdbuf);
 
-   return fs_user_dirty(cmdbuf) ||
-          gfx_state_dirty(cmdbuf, VS) ||
-          gfx_state_dirty(cmdbuf, TES) ||
-          gfx_state_dirty(cmdbuf, GS) ||
-          gfx_sets_dirty(cmdbuf, fs ? fs->desc_info.used_set_mask : 0);
+   return fs_driver_set_dirty(cmdbuf) ||
+          !cmdbuf->state.gfx.fs.desc.res_table ||
+          gfx_sets_dirty(cmdbuf, fs->desc_info.used_set_mask);
 }
 
 static VkResult
 prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (!fs_desc_dirty(cmdbuf))
+   const bool driver_set_dirty = fs_driver_set_dirty(cmdbuf);
+   if (!driver_set_dirty && !fs_desc_dirty(cmdbuf))
       return VK_SUCCESS;
 
    const struct panvk_shader *fs = get_fs(cmdbuf);
@@ -784,9 +834,12 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
 
-   VkResult result = prepare_fs_driver_set(cmdbuf);
-   if (result != VK_SUCCESS)
-      return result;
+   VkResult result;
+   if (driver_set_dirty) {
+      result = prepare_fs_driver_set(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result = panvk_per_arch(cmd_prepare_shader_res_table)(
       cmdbuf, desc_state, &fs->desc_info, fs_desc_state, 1);
@@ -812,24 +865,34 @@ prepare_stage_desc(struct panvk_cmd_buffer *cmdbuf,
        stage_desc_state->res_table != 0)
       return VK_SUCCESS;
 
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_desc_info *stage_desc_info = &shader->desc_info;
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    const uint32_t desc_count = stage_desc_info->dyn_bufs.count + 1;
-   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
-   if (!driver_set.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   struct panvk_opaque_desc *descs = driver_set.cpu;
-   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
-      cfg.clamp_integer_array_indices = false;
+   uint64_t dummy_addr =
+      desc_count == 1 ? panvk_per_arch(device_get_dummy_sampler_addr)(dev) : 0;
+   if (dummy_addr) {
+      stage_desc_state->driver_set.dev_addr = dummy_addr;
+      stage_desc_state->driver_set.size = PANVK_DESCRIPTOR_SIZE;
+   } else {
+      struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE,
+         PANVK_DESCRIPTOR_SIZE);
+      if (!driver_set.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      struct panvk_opaque_desc *descs = driver_set.cpu;
+      pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+      panvk_per_arch(cmd_fill_dyn_bufs)(
+         desc_state, stage_desc_info, (struct mali_buffer_packed *)(&descs[1]));
+
+      stage_desc_state->driver_set.dev_addr = driver_set.gpu;
+      stage_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
    }
-   panvk_per_arch(cmd_fill_dyn_bufs)(
-      desc_state, stage_desc_info, (struct mali_buffer_packed *)(&descs[1]));
-
-   stage_desc_state->driver_set.dev_addr = driver_set.gpu;
-   stage_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
 
    return panvk_per_arch(cmd_prepare_shader_res_table)(
       cmdbuf, desc_state, stage_desc_info, stage_desc_state, 1);
@@ -1117,27 +1180,48 @@ build_blend(struct panvk_cmd_buffer *cmdbuf,
 static VkResult
 prepare_blend(struct panvk_cmd_buffer *cmdbuf)
 {
-   bool dirty = dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_ONE_ENABLE) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
-                dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
-                dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
-                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, RENDER_STATE);
+   const bool cb_dirty =
+      dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_ONE_ENABLE) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
+      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
+      gfx_state_dirty(cmdbuf, RENDER_STATE);
 
-   if (!dirty)
+   if (!cb_dirty && !fs_user_dirty(cmdbuf))
+      return VK_SUCCESS;
+
+   const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
+   const bool has_fs = fs != NULL;
+   const uint32_t rt_outputs =
+      has_fs ? ((fs->info.outputs_written >> FRAG_RESULT_DATA0) &
+                BITFIELD_MASK(MAX_RTS))
+             : 0;
+
+   /* On Valhall (PAN_ARCH >= 10), fixed-function blend descriptors depend only
+    * on blend/RT state and the FS color output mask (never on fs_code or FS
+    * register types). Skip re-packing and descriptor allocation on FS switches
+    * that preserve the output mask when no blend shader was needed. */
+   if (!cb_dirty && cmdbuf->state.gfx.cb.emitted &&
+       !cmdbuf->state.gfx.cb.info.needs_shader &&
+       cmdbuf->state.gfx.cb.emitted_has_fs == has_fs &&
+       cmdbuf->state.gfx.cb.emitted_rt_outputs == rt_outputs)
       return VK_SUCCESS;
 
    uint64_t bds_gpu;
    uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
-   const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
    VkResult result = build_blend(cmdbuf, fs, &bds_gpu);
    if (result != VK_SUCCESS)
       return result;
+
+   cmdbuf->state.gfx.cb.emitted = true;
+   cmdbuf->state.gfx.cb.emitted_has_fs = has_fs;
+   cmdbuf->state.gfx.cb.emitted_rt_outputs = rt_outputs;
 
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
@@ -3759,6 +3843,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
    if (vs->info.writes_global || vs->info.tls_size > 0)
       cmdbuf->state.vt_writes_global = true;
+   if (vs->info.writes_global || (fs && fs->info.writes_global) ||
+       cmdbuf->state.gfx.tcs.shader || cmdbuf->state.gfx.tes.shader ||
+       cmdbuf->state.gfx.gs.shader || cmdbuf->state.pipeline_stats.active)
+      cmdbuf->state.deferred_rp.rp_writes_global = true;
    VkResult result;
 
    assert(vs);
@@ -10175,8 +10263,22 @@ panvk_merge_rp_enabled(void)
 }
 
 static bool
-panvk_extract_rp_att(const VkRenderingAttachmentInfo *att,
-                     struct panvk_deferred_rp_att *out, bool *has_att)
+panvk_layout_is_strict_attachment(VkImageLayout layout, bool is_color)
+{
+   if (is_color) {
+      return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+             layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+   }
+   return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+}
+
+static bool
+panvk_extract_rp_att(const VkRenderingAttachmentInfo *att, bool is_color,
+                     struct panvk_deferred_rp_att *out, bool *has_att,
+                     bool *strict_layouts)
 {
    if (!att || att->imageView == VK_NULL_HANDLE) {
       *has_att = false;
@@ -10196,6 +10298,9 @@ panvk_extract_rp_att(const VkRenderingAttachmentInfo *att,
    VK_FROM_HANDLE(panvk_image_view, iv, att->imageView);
    if (iv->vk.level_count != 1 || iv->vk.layer_count != 1)
       return false;
+
+   if (!panvk_layout_is_strict_attachment(att->imageLayout, is_color))
+      *strict_layouts = false;
 
    *has_att = true;
    *out = (struct panvk_deferred_rp_att){
@@ -10232,26 +10337,28 @@ panvk_extract_mergeable_rp(const struct panvk_cmd_buffer *cmdbuf,
       return false;
 
    bool any_att = false;
+   bool strict_layouts = true;
    out->color_att_count = ri->colorAttachmentCount;
    out->render_area = ri->renderArea;
 
    for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
       bool has = false;
-      if (!panvk_extract_rp_att(&ri->pColorAttachments[i], &out->colors[i],
-                                &has))
+      if (!panvk_extract_rp_att(&ri->pColorAttachments[i], true,
+                                &out->colors[i], &has, &strict_layouts))
          return false;
       any_att |= has;
    }
-   if (!panvk_extract_rp_att(ri->pDepthAttachment, &out->depth,
-                             &out->has_depth))
+   if (!panvk_extract_rp_att(ri->pDepthAttachment, false, &out->depth,
+                             &out->has_depth, &strict_layouts))
       return false;
-   if (!panvk_extract_rp_att(ri->pStencilAttachment, &out->stencil,
-                             &out->has_stencil))
+   if (!panvk_extract_rp_att(ri->pStencilAttachment, false, &out->stencil,
+                             &out->has_stencil, &strict_layouts))
       return false;
    any_att |= out->has_depth || out->has_stencil;
    if (!any_att)
       return false;
 
+   out->strict_att_layouts = strict_layouts;
    out->mergeable = true;
    return true;
 }
@@ -10263,6 +10370,11 @@ panvk_can_merge_into_deferred_rp(const struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_deferred_rp *prev = &cmdbuf->state.deferred_rp;
    struct panvk_deferred_rp next;
    if (!prev->active || !panvk_extract_mergeable_rp(cmdbuf, ri, &next))
+      return false;
+
+   if (prev->has_pending_barrier &&
+       (!prev->strict_att_layouts || !next.strict_att_layouts ||
+        prev->rp_writes_global))
       return false;
 
    if (next.color_att_count != prev->color_att_count ||
@@ -10321,6 +10433,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    if (unlikely(cmdbuf->state.deferred_rp.active)) {
       if (panvk_can_merge_into_deferred_rp(cmdbuf, pRenderingInfo)) {
          cmdbuf->state.deferred_rp.active = false;
+         cmdbuf->state.deferred_rp.has_pending_barrier = false;
+         cmdbuf->state.deferred_rp.pending_barrier = (VkMemoryBarrier2){0};
          cmdbuf->state.in_rendering = true;
          cmdbuf->state.active_clear_candidate.valid = false;
          return;
@@ -11482,8 +11596,13 @@ panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
    if (!cmdbuf->state.deferred_rp.active)
       return;
 
+   const bool replay_barrier = cmdbuf->state.deferred_rp.has_pending_barrier;
+   VkMemoryBarrier2 pending_mb = cmdbuf->state.deferred_rp.pending_barrier;
+
    cmdbuf->state.deferred_rp.active = false;
    cmdbuf->state.deferred_rp.mergeable = false;
+   cmdbuf->state.deferred_rp.has_pending_barrier = false;
+   cmdbuf->state.deferred_rp.pending_barrier = (VkMemoryBarrier2){0};
 
    if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
       if (panvk_diag_res())
@@ -11511,6 +11630,18 @@ panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
    panvk_per_arch(panvk_instr_end_work_async)(
       PANVK_SUBQUEUE_FRAGMENT, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
       &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+
+   if (replay_barrier) {
+      pending_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+      pending_mb.pNext = NULL;
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &pending_mb,
+      };
+      panvk_per_arch(CmdPipelineBarrier2)(
+         panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

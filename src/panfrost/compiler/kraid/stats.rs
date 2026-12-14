@@ -122,6 +122,16 @@ impl VaStatCount {
                 | Op::TexSingle(_) => {
                     self.t += 1.0;
                 }
+                Op::VarTexBufGather(op) => {
+                    let coord_comps: u16 = 2
+                        + u16::from(op.projection_enable)
+                        + u16::from(op.array_enable)
+                        + u16::from(op.compare_enable);
+                    let var_bytes =
+                        u16::from(op.mem_type.bits() / 8) * coord_comps;
+                    self.v += f32::from(var_bytes.div_ceil(4));
+                    self.t += 1.0;
+                }
                 Op::VarTexBufSingle(op) => {
                     let coord_comps: u16 = match op.dim {
                         TexDim::Tex1D => 1,

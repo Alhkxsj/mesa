@@ -17,7 +17,7 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 
-#define PANVK_CMD_POOL_CACHE_KEEP 2
+#define PANVK_CMD_POOL_CACHE_KEEP 8
 
 static void
 panvk_cmd_pool_give_to_caches(struct panvk_cmd_pool *pool, unsigned keep)
@@ -108,4 +108,15 @@ panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    if (result == VK_SUCCESS && !release_resources)
       panvk_cmd_pool_give_to_caches(pool, PANVK_CMD_POOL_CACHE_KEEP);
    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_TrimCommandPool(VkDevice _device, VkCommandPool commandPool,
+                      VkCommandPoolTrimFlags flags)
+{
+   VK_FROM_HANDLE(panvk_cmd_pool, pool, commandPool);
+
+   panvk_cmd_pool_give_to_caches(pool, 0);
+   panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
+   vk_common_TrimCommandPool(_device, commandPool, flags);
 }

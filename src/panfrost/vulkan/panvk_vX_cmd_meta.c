@@ -958,11 +958,11 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
       const uint64_t size = r->srcRange.size;
       if (!size)
          continue;
-      if (size > 1024 ||
+      if (size > 4096 ||
           ((r->srcRange.address | r->dstRange.address | size) & 3ULL))
          return false;
       total_bytes += size;
-      if (total_bytes > 2048)
+      if (total_bytes > 8192)
          return false;
    }
 
@@ -974,11 +974,13 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
    struct cs_index dst_ptr = cs_scratch_reg64(b, 2);
 
 #if PAN_ARCH >= 12
-   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 36);
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 38);
    const uint32_t burst_bytes = 64u;
+   const uint32_t step_bytes = 128u;
 #else
-   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 12);
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 14);
    const uint32_t burst_bytes = 32u;
+   const uint32_t step_bytes = 32u;
 #endif
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
@@ -990,12 +992,41 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
       cs_move64_to(b, src_ptr, r->srcRange.address);
       cs_move64_to(b, dst_ptr, r->dstRange.address);
 
-      for (uint32_t off = 0; off < size; ) {
+      uint32_t rem_bytes = size;
+      if (size > 256u) {
+         const uint32_t iters = size / step_bytes;
+         struct cs_index cnt = cs_scratch_reg32(b, 4);
+         cs_move32_to(b, cnt, iters);
+         cs_while(b, MALI_CS_CONDITION_GREATER, cnt) {
 #if PAN_ARCH >= 12
-         if (off + burst_bytes < size) {
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 6, 16);
+            struct cs_index d1 = cs_scratch_reg_tuple(b, 22, 16);
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(16), 0);
+            cs_load_to(b, d1, src_ptr, BITFIELD_MASK(16), 64);
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(16), 0);
+            cs_store(b, d1, dst_ptr, BITFIELD_MASK(16), 64);
+            cs_flush_stores(b);
+#else
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 6, 8);
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(8), 0);
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(8), 0);
+            cs_flush_stores(b);
+#endif
+            cs_add_imm64(b, src_ptr, src_ptr, (int32_t)step_bytes);
+            cs_add_imm64(b, dst_ptr, dst_ptr, (int32_t)step_bytes);
+            cs_add_imm32(b, cnt, cnt, -1);
+         }
+         rem_bytes = size - iters * step_bytes;
+      }
+
+      for (uint32_t off = 0; off < rem_bytes; ) {
+#if PAN_ARCH >= 12
+         if (off + burst_bytes < rem_bytes) {
             const uint32_t c0 = burst_bytes;
             const uint32_t w0 = c0 / 4u;
-            const uint32_t c1 = MIN2(burst_bytes, size - (off + burst_bytes));
+            const uint32_t c1 = MIN2(burst_bytes, rem_bytes - (off + burst_bytes));
             const uint32_t w1 = c1 / 4u;
             struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
             struct cs_index d1 = cs_scratch_reg_tuple(b, 20, w1);
@@ -1012,7 +1043,7 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
             continue;
          }
 #endif
-         const uint32_t c0 = MIN2(burst_bytes, size - off);
+         const uint32_t c0 = MIN2(burst_bytes, rem_bytes - off);
          const uint32_t w0 = c0 / 4u;
          struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
 

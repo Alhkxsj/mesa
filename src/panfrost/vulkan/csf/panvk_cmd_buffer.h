@@ -646,6 +646,10 @@ struct panvk_deferred_rp_att {
 struct panvk_deferred_rp {
    bool active;
    bool mergeable;
+   bool strict_att_layouts;
+   bool rp_writes_global;
+   bool has_pending_barrier;
+   VkMemoryBarrier2 pending_barrier;
    uint32_t color_att_count;
    VkRect2D render_area;
    struct panvk_deferred_rp_att colors[PAN_MAX_RTS];

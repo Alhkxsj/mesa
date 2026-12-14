@@ -75,6 +75,9 @@ panvk_bo_pool_give_to_cache(struct panvk_bo_pool *bo_pool, unsigned keep)
       list_addtail(&bo->node, &give);
    }
 
+   if (given == 0 && p_atomic_read(&cache->count) == 0)
+      return;
+
    const uint64_t now = os_time_get_nano();
 
    simple_mtx_lock(&cache->lock);

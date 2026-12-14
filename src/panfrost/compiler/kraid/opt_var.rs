@@ -4,13 +4,13 @@
 use compiler::dataflow::ForwardDataflow;
 
 use crate::ir::{
-    BasicBlock, DataType, DstRef, Instr, Op, Opcode, Shader, Src, SrcRef,
+    BasicBlock, DataType, Dst, DstRef, Instr, Op, Opcode, Shader, Src, SrcRef,
 };
 use crate::ops::{
-    OpVarTexBufSingle, SamplePosition, TexDim, TexLodMode, TexWriteMask,
-    VaryingUpdateMode,
+    OpVarTexBufGather, OpVarTexBufSingle, SamplePosition, TexCoordMode, TexDim,
+    TexLodMode, TexWriteMask, VaryingUpdateMode,
 };
-use crate::ssa_value::SSAValueIndexedVec;
+use crate::ssa_value::{SSARef, SSAValueIndexedVec};
 
 #[derive(PartialEq, Clone)]
 enum HiddenRegister {
@@ -29,6 +29,7 @@ impl HiddenRegister {
             Op::LdVarSpecial(op) => {
                 (op.update, op.sample_position, Some(&op.src))
             }
+            Op::VarTexBufGather(op) => (op.update, op.sample_position, None),
             Op::VarTexBufSingle(op) => (op.update, op.sample_position, None),
             _ => return None,
         };
@@ -82,6 +83,10 @@ fn clear_update_mode(i: &mut Instr) {
             op.update = VaryingUpdateMode::Retrieve;
             op.sample_position = SamplePosition::None;
             op.src = 0_u32.into();
+        }
+        Op::VarTexBufGather(op) => {
+            op.update = VaryingUpdateMode::Retrieve;
+            op.sample_position = SamplePosition::None;
         }
         Op::VarTexBufSingle(op) => {
             op.update = VaryingUpdateMode::Retrieve;
@@ -138,7 +143,14 @@ struct LdVarDef {
     comp_idx: u8,
 }
 
+#[derive(Clone, Copy)]
+enum VarTexKind {
+    Single,
+    Gather,
+}
+
 struct VarTexCandidate {
+    kind: VarTexKind,
     tex_bi: usize,
     tex_ii: usize,
     ld_bi: usize,
@@ -148,9 +160,21 @@ struct VarTexCandidate {
     offset: Src,
 }
 
+fn f32_vec_type(comps: usize) -> DataType {
+    match comps {
+        1 => DataType::F32,
+        2 => DataType::V2F32,
+        3 => DataType::V3F32,
+        4 => DataType::V4F32,
+        _ => panic!("Invalid varying vector component count"),
+    }
+}
+
 impl Shader<'_> {
-    /// Fuse `LD_VAR_BUF` + `TEX_SINGLE` into hardware `VAR_TEX_BUF_SINGLE`
-    /// when all uses of the varying load are fusible texture samples.
+    /// Fuse `LD_VAR_BUF` + `TEX_SINGLE`/`TEX_GATHER` into hardware
+    /// `VAR_TEX_BUF_SINGLE`/`VAR_TEX_BUF_GATHER` when the texture coordinate
+    /// lanes have no other uses and either the entire `LD_VAR_BUF` becomes dead
+    /// or its remaining live lanes form a contiguous sub-slice.
     pub fn opt_var_tex(&mut self) {
         let arch = self.model.arch();
         if !self.info.is_fragment || self.info.is_blend || !(9..=14).contains(&arch) {
@@ -198,37 +222,65 @@ impl Shader<'_> {
 
         for (bi, block) in self.blocks.iter().enumerate() {
             for (ii, instr) in block.instrs.iter().enumerate() {
-                let Op::TexSingle(tex) = &instr.op else {
-                    continue;
+                let (kind, data_src, handle_src, expected) = match &instr.op {
+                    Op::TexSingle(tex) => {
+                        if tex.texel_offset
+                            || !matches!(
+                                tex.lod_mode,
+                                TexLodMode::None | TexLodMode::Computed
+                            )
+                            || !var_tex_write_mask_supported(
+                                tex.dst_type,
+                                tex.write_mask,
+                            )
+                            || (arch < 11
+                                && (tex.projection_enable
+                                    || tex.dim == TexDim::Cube))
+                        {
+                            continue;
+                        }
+                        let expected = var_tex_expected_coord_comps(
+                            tex.dim,
+                            tex.projection_enable,
+                            tex.array_enable,
+                            tex.compare_enable,
+                        );
+                        (VarTexKind::Single, &tex.data, &tex.handle, expected)
+                    }
+                    Op::TexGather(tex) => {
+                        if tex.texel_offset
+                            || tex.dim != TexDim::Tex2D
+                            || tex.coord_mode != TexCoordMode::F32
+                            || !var_tex_write_mask_supported(
+                                tex.dst_type,
+                                tex.write_mask,
+                            )
+                            || (arch < 11 && tex.projection_enable)
+                        {
+                            continue;
+                        }
+                        let expected = var_tex_expected_coord_comps(
+                            TexDim::Tex2D,
+                            tex.projection_enable,
+                            tex.array_enable,
+                            tex.compare_enable,
+                        );
+                        (VarTexKind::Gather, &tex.data, &tex.handle, expected)
+                    }
+                    _ => continue,
                 };
-                if tex.texel_offset
-                    || !matches!(
-                        tex.lod_mode,
-                        TexLodMode::None | TexLodMode::Computed
-                    )
-                    || !var_tex_write_mask_supported(
-                        tex.dst_type,
-                        tex.write_mask,
-                    )
-                    || (arch < 11
-                        && (tex.projection_enable || tex.dim == TexDim::Cube))
-                    || !tex.data.src_mod.is_none()
-                    || !tex.data.swizzle.is_none()
-                    || !tex.handle.src_mod.is_none()
-                    || !tex.handle.swizzle.is_none()
+
+                if !data_src.src_mod.is_none()
+                    || !data_src.swizzle.is_none()
+                    || !handle_src.src_mod.is_none()
+                    || !handle_src.swizzle.is_none()
                 {
                     continue;
                 }
 
-                let SrcRef::SSA(data_ssa) = &tex.data.src_ref else {
+                let SrcRef::SSA(data_ssa) = &data_src.src_ref else {
                     continue;
                 };
-                let expected = var_tex_expected_coord_comps(
-                    tex.dim,
-                    tex.projection_enable,
-                    tex.array_enable,
-                    tex.compare_enable,
-                );
                 if data_ssa.comps() != expected || expected == 0 {
                     continue;
                 }
@@ -283,6 +335,7 @@ impl Shader<'_> {
                     fused_uses[ssa] += 1;
                 }
                 candidates.push(VarTexCandidate {
+                    kind,
                     tex_bi: bi,
                     tex_ii: ii,
                     ld_bi: first.block_idx,
@@ -298,48 +351,161 @@ impl Shader<'_> {
             return;
         }
 
-        for cand in candidates {
-            let (mem_type, sample_position, update, can_eliminate_ld) = {
-                let Op::LdVarBuf(ld) =
-                    &self.blocks[cand.ld_bi].instrs[cand.ld_ii].op
+        // Group candidates by their source LD_VAR_BUF so we can decide per-load
+        // whether all lanes die or whether the surviving lanes form a clean
+        // contiguous sub-slice we can shrink the LD_VAR_BUF to.
+        let mut by_ld: std::collections::HashMap<(usize, usize), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            by_ld.entry((cand.ld_bi, cand.ld_ii)).or_default().push(idx);
+        }
+
+        for ((ld_bi, ld_ii), group) in by_ld {
+            let (mem_type, sample_position, update, ld_ssa, ld_offset) = {
+                let Op::LdVarBuf(ld) = &self.blocks[ld_bi].instrs[ld_ii].op
                 else {
                     unreachable!();
                 };
-                let DstRef::SSA(ld_ssa) = &ld.dst.dst_ref else {
+                let DstRef::SSA(ssa_ref) = &ld.dst.dst_ref else {
                     unreachable!();
                 };
-                let all_dead = ld_ssa.iter().all(|&ssa| {
-                    total_uses[ssa] == fused_uses[ssa] && fused_uses[ssa] <= 2
-                });
-                (ld.mem_type, ld.sample_position, ld.update, all_dead)
+                (
+                    ld.mem_type,
+                    ld.sample_position,
+                    ld.update,
+                    ssa_ref.clone(),
+                    ld.offset.clone(),
+                )
             };
 
-            if !can_eliminate_ld {
+            let comps = usize::from(ld_ssa.comps());
+            let mut lane_dead = [false; 4];
+            for k in 0..comps {
+                let ssa = ld_ssa[k];
+                lane_dead[k] = total_uses[ssa] == fused_uses[ssa]
+                    && fused_uses[ssa] <= 2;
+            }
+
+            // Fixpoint: any candidate that touches a surviving lane cannot be
+            // fused, so all lanes it reads must stay live in the LD_VAR_BUF.
+            let mut fuse_cand = vec![false; group.len()];
+            loop {
+                let mut changed = false;
+                for (gi, &ci) in group.iter().enumerate() {
+                    let c = &candidates[ci];
+                    let start = usize::from(c.start_comp);
+                    let end = start + usize::from(c.coord_comps);
+                    let all_dead = (start..end).all(|k| lane_dead[k]);
+                    fuse_cand[gi] = all_dead;
+                    if !all_dead {
+                        for k in start..end {
+                            if lane_dead[k] {
+                                lane_dead[k] = false;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            if !fuse_cand.iter().any(|&f| f) {
                 continue;
             }
-            let _ = (cand.start_comp, cand.coord_comps);
 
-            let tex_instr = &mut self.blocks[cand.tex_bi].instrs[cand.tex_ii];
-            let Op::TexSingle(tex) = &tex_instr.op else {
-                unreachable!();
-            };
-            tex_instr.op = Op::from(OpVarTexBufSingle {
-                dst: tex.dst.clone(),
-                dst_type: tex.dst_type,
-                mem_type,
-                sample_position,
-                update,
-                skip: tex.skip,
-                dim: tex.dim,
-                projection_enable: tex.projection_enable,
-                write_mask: tex.write_mask,
-                wide_indices: tex.wide_indices,
-                array_enable: tex.array_enable,
-                compare_enable: tex.compare_enable,
-                lod_mode: tex.lod_mode,
-                handle: tex.handle.clone(),
-                offset: cand.offset,
-            });
+            let first_live = (0..comps).find(|&k| !lane_dead[k]);
+            let last_live = (0..comps).rfind(|&k| !lane_dead[k]);
+
+            if let (Some(rem_start), Some(rem_end)) = (first_live, last_live) {
+                // Partial split: surviving lanes must form one contiguous slice
+                // so we can shrink the LD_VAR_BUF cleanly without adding loads.
+                if !(rem_start..=rem_end).all(|k| !lane_dead[k]) {
+                    continue;
+                }
+                let new_offset = if rem_start == 0 {
+                    ld_offset
+                } else {
+                    if !ld_offset.src_mod.is_none()
+                        || !ld_offset.swizzle.is_none()
+                    {
+                        continue;
+                    }
+                    let Ok(base) = u32::try_from(&ld_offset.src_ref) else {
+                        continue;
+                    };
+                    let comp_bytes = u32::from(mem_type.bits()) / 8;
+                    let Some(off) =
+                        base.checked_add((rem_start as u32) * comp_bytes)
+                    else {
+                        continue;
+                    };
+                    Src::from(off)
+                };
+                let new_ssa =
+                    SSARef::try_from(&ld_ssa[rem_start..=rem_end]).unwrap();
+                let Op::LdVarBuf(ld) = &mut self.blocks[ld_bi].instrs[ld_ii].op
+                else {
+                    unreachable!();
+                };
+                ld.dst = Dst::from(new_ssa);
+                ld.dst_type = f32_vec_type(rem_end - rem_start + 1);
+                ld.offset = new_offset;
+            }
+
+            for (gi, &ci) in group.iter().enumerate() {
+                if !fuse_cand[gi] {
+                    continue;
+                }
+                let cand = &candidates[ci];
+                let tex_instr = &mut self.blocks[cand.tex_bi].instrs[cand.tex_ii];
+                match cand.kind {
+                    VarTexKind::Single => {
+                        let Op::TexSingle(tex) = &tex_instr.op else {
+                            unreachable!();
+                        };
+                        tex_instr.op = Op::from(OpVarTexBufSingle {
+                            dst: tex.dst.clone(),
+                            dst_type: tex.dst_type,
+                            mem_type,
+                            sample_position,
+                            update,
+                            skip: tex.skip,
+                            dim: tex.dim,
+                            projection_enable: tex.projection_enable,
+                            write_mask: tex.write_mask,
+                            wide_indices: tex.wide_indices,
+                            array_enable: tex.array_enable,
+                            compare_enable: tex.compare_enable,
+                            lod_mode: tex.lod_mode,
+                            handle: tex.handle.clone(),
+                            offset: cand.offset.clone(),
+                        });
+                    }
+                    VarTexKind::Gather => {
+                        let Op::TexGather(tex) = &tex_instr.op else {
+                            unreachable!();
+                        };
+                        tex_instr.op = Op::from(OpVarTexBufGather {
+                            dst: tex.dst.clone(),
+                            dst_type: tex.dst_type,
+                            mem_type,
+                            sample_position,
+                            update,
+                            skip: tex.skip,
+                            projection_enable: tex.projection_enable,
+                            write_mask: tex.write_mask,
+                            wide_indices: tex.wide_indices,
+                            array_enable: tex.array_enable,
+                            compare_enable: tex.compare_enable,
+                            gather_comp: tex.gather_comp,
+                            handle: tex.handle.clone(),
+                            offset: cand.offset.clone(),
+                        });
+                    }
+                }
+            }
         }
     }
 
