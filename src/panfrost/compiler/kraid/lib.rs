@@ -60,6 +60,7 @@ mod debug {
             const SERIAL = 1 << 3;
             const PRINT_RAW_CONST = 1 << 4;
             const STATS = 1 << 5;
+            const NO_VAR_TEX = 1 << 6;
         }
     }
 
@@ -78,6 +79,7 @@ mod debug {
                 "serial" => flags |= DebugFlags::SERIAL,
                 "print-raw-constants" => flags |= DebugFlags::PRINT_RAW_CONST,
                 "stats" => flags |= DebugFlags::STATS,
+                "no-var-tex" => flags |= DebugFlags::NO_VAR_TEX,
                 unk => eprintln!("Unknown {debug_var} flag \"{}\"", unk),
             }
         }

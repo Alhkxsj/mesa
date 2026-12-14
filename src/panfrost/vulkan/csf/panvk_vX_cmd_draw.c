@@ -10163,6 +10163,134 @@ panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
    return true;
 }
 
+static bool
+panvk_merge_rp_enabled(void)
+{
+   static int enabled = -1;
+   if (unlikely(enabled < 0)) {
+      const char *env = getenv("PANVK_MERGE_RP");
+      enabled = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+   }
+   return enabled != 0;
+}
+
+static bool
+panvk_extract_rp_att(const VkRenderingAttachmentInfo *att,
+                     struct panvk_deferred_rp_att *out, bool *has_att)
+{
+   if (!att || att->imageView == VK_NULL_HANDLE) {
+      *has_att = false;
+      memset(out, 0, sizeof(*out));
+      return true;
+   }
+   if (att->resolveMode != VK_RESOLVE_MODE_NONE ||
+       att->resolveImageView != VK_NULL_HANDLE)
+      return false;
+
+   const VkRenderingAttachmentInitialLayoutInfoMESA *init_layout =
+      vk_find_struct_const(att->pNext,
+                           RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
+   if (init_layout && init_layout->initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+      return false;
+
+   VK_FROM_HANDLE(panvk_image_view, iv, att->imageView);
+   if (iv->vk.level_count != 1 || iv->vk.layer_count != 1)
+      return false;
+
+   *has_att = true;
+   *out = (struct panvk_deferred_rp_att){
+      .image = iv->vk.image,
+      .format = iv->vk.format,
+      .mip_level = iv->vk.base_mip_level,
+      .array_layer = iv->vk.base_array_layer,
+      .store_op = att->storeOp,
+   };
+   return true;
+}
+
+static bool
+panvk_rp_att_equal(const struct panvk_deferred_rp_att *a,
+                   const struct panvk_deferred_rp_att *b)
+{
+   return a->image == b->image && a->format == b->format &&
+          a->mip_level == b->mip_level && a->array_layer == b->array_layer &&
+          a->store_op == b->store_op;
+}
+
+static bool
+panvk_extract_mergeable_rp(const struct panvk_cmd_buffer *cmdbuf,
+                           const VkRenderingInfo *ri,
+                           struct panvk_deferred_rp *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (!panvk_merge_rp_enabled() ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       ri->flags != 0 || ri->pNext != NULL ||
+       ri->viewMask != 0 || ri->layerCount != 1 ||
+       ri->colorAttachmentCount > PAN_MAX_RTS)
+      return false;
+
+   bool any_att = false;
+   out->color_att_count = ri->colorAttachmentCount;
+   out->render_area = ri->renderArea;
+
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      bool has = false;
+      if (!panvk_extract_rp_att(&ri->pColorAttachments[i], &out->colors[i],
+                                &has))
+         return false;
+      any_att |= has;
+   }
+   if (!panvk_extract_rp_att(ri->pDepthAttachment, &out->depth,
+                             &out->has_depth))
+      return false;
+   if (!panvk_extract_rp_att(ri->pStencilAttachment, &out->stencil,
+                             &out->has_stencil))
+      return false;
+   any_att |= out->has_depth || out->has_stencil;
+   if (!any_att)
+      return false;
+
+   out->mergeable = true;
+   return true;
+}
+
+static bool
+panvk_can_merge_into_deferred_rp(const struct panvk_cmd_buffer *cmdbuf,
+                                 const VkRenderingInfo *ri)
+{
+   const struct panvk_deferred_rp *prev = &cmdbuf->state.deferred_rp;
+   struct panvk_deferred_rp next;
+   if (!prev->active || !panvk_extract_mergeable_rp(cmdbuf, ri, &next))
+      return false;
+
+   if (next.color_att_count != prev->color_att_count ||
+       next.has_depth != prev->has_depth ||
+       next.has_stencil != prev->has_stencil ||
+       !panvk_rect2d_equal(next.render_area, prev->render_area))
+      return false;
+
+   for (uint32_t i = 0; i < next.color_att_count; i++) {
+      if (!panvk_rp_att_equal(&prev->colors[i], &next.colors[i]))
+         return false;
+      if (next.colors[i].image &&
+          ri->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         return false;
+   }
+   if (next.has_depth) {
+      if (!panvk_rp_att_equal(&prev->depth, &next.depth) ||
+          ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         return false;
+   }
+   if (next.has_stencil) {
+      if (!panvk_rp_att_equal(&prev->stencil, &next.stencil) ||
+          ri->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         return false;
+   }
+   return true;
+}
+
 static void
 panvk_remove_deferred_clear(struct panvk_cmd_buffer *cmdbuf, uint32_t idx)
 {
@@ -10188,6 +10316,16 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    if (vk_android_is_efr_rendering_info(pRenderingInfo)) {
       pRenderingInfo = vk_android_get_efr_rendering_info(
          pRenderingInfo, &local_rendering_info, &local_color_att);
+   }
+
+   if (unlikely(cmdbuf->state.deferred_rp.active)) {
+      if (panvk_can_merge_into_deferred_rp(cmdbuf, pRenderingInfo)) {
+         cmdbuf->state.deferred_rp.active = false;
+         cmdbuf->state.in_rendering = true;
+         cmdbuf->state.active_clear_candidate.valid = false;
+         return;
+      }
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    }
 
    /* Fold any matching deferred clear-only render passes into LOAD_OP_CLEAR
@@ -10308,6 +10446,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    cmdbuf->state.active_clear_candidate = candidate;
+   panvk_extract_mergeable_rp(cmdbuf, pRenderingInfo,
+                              &cmdbuf->state.deferred_rp);
    cmdbuf->state.in_rendering = true;
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
@@ -11336,6 +11476,43 @@ panvk_per_arch(flush_deferred_clears_for_image)(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+void
+panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.deferred_rp.active)
+      return;
+
+   cmdbuf->state.deferred_rp.active = false;
+   cmdbuf->state.deferred_rp.mergeable = false;
+
+   if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+      if (panvk_diag_res())
+         fprintf(stderr, "KBASE_DIAG_FLUSH_TILING\n");
+      flush_tiling(cmdbuf);
+      issue_fragment_jobs(cmdbuf);
+   }
+
+   memset(&cmdbuf->state.gfx.render.fbds, 0,
+          sizeof(cmdbuf->state.gfx.render.fbds));
+   memset(&cmdbuf->state.gfx.render.oq, 0, sizeof(cmdbuf->state.gfx.render.oq));
+   cmdbuf->state.gfx.render.tiler = 0;
+   cmdbuf->state.gfx.render.flags = 0;
+   cmdbuf->state.gfx.render.suspended = false;
+
+   struct panvk_instr_end_args instr_info = {
+      .render = {
+         .flags = 0,
+         .fb = &cmdbuf->state.gfx.render.fb.layout,
+      }};
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   panvk_per_arch(panvk_instr_end_work_async)(
+      PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
+      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+   panvk_per_arch(panvk_instr_end_work_async)(
+      PANVK_SUBQUEUE_FRAGMENT, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
+      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdEndRendering2KHR)(
    VkCommandBuffer commandBuffer,
@@ -11402,6 +11579,18 @@ panvk_per_arch(CmdEndRendering2KHR)(
       }
 
       if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+         if (cmdbuf->state.deferred_rp.mergeable &&
+             !inherits_render_ctx(cmdbuf) &&
+             cmdbuf->state.gfx.render.fbds.gpu &&
+             cmdbuf->state.gfx.render.tiler &&
+             !cmdbuf->state.gfx.render.oq.last &&
+             !cmdbuf->state.gfx.occlusion_query.syncobj &&
+             !cmdbuf->state.contains_timestamp_queries &&
+             !(cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT) &&
+             cmdbuf->state.deferred_clear_count == 0) {
+            cmdbuf->state.deferred_rp.active = true;
+            return;
+         }
          if (panvk_diag_res())
             fprintf(stderr, "KBASE_DIAG_FLUSH_TILING\n");
          flush_tiling(cmdbuf);
@@ -11419,6 +11608,8 @@ panvk_per_arch(CmdEndRendering2KHR)(
       if (result != VK_SUCCESS)
          return;
    }
+
+   cmdbuf->state.deferred_rp.mergeable = false;
 
    memset(&cmdbuf->state.gfx.render.fbds, 0,
           sizeof(cmdbuf->state.gfx.render.fbds));

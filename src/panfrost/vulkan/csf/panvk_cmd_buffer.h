@@ -635,6 +635,26 @@ struct panvk_deferred_clear {
    VkRenderingAttachmentInfo s_att;
 };
 
+struct panvk_deferred_rp_att {
+   const struct vk_image *image;
+   VkFormat format;
+   uint32_t mip_level;
+   uint32_t array_layer;
+   VkAttachmentStoreOp store_op;
+};
+
+struct panvk_deferred_rp {
+   bool active;
+   bool mergeable;
+   uint32_t color_att_count;
+   VkRect2D render_area;
+   struct panvk_deferred_rp_att colors[PAN_MAX_RTS];
+   bool has_depth;
+   struct panvk_deferred_rp_att depth;
+   bool has_stencil;
+   struct panvk_deferred_rp_att stencil;
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
    VkCommandBufferUsageFlags flags;
@@ -678,11 +698,21 @@ struct panvk_cmd_buffer {
       bool deferred_clear_saw_barrier;
       bool in_rendering;
       struct panvk_deferred_clear active_clear_candidate;
+      struct panvk_deferred_rp deferred_rp;
    } state;
 };
 
 void panvk_per_arch(flush_deferred_clears_for_image)(
    struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image);
+
+void panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf);
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(cmdbuf->state.deferred_rp.active))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+}
 
 static inline void
 panvk_per_arch(cmd_flush_deferred_clears)(struct panvk_cmd_buffer *cmdbuf,

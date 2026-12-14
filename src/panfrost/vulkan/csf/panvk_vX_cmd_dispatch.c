@@ -620,6 +620,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                 uint32_t groupCountY, uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
    if (cmdbuf->state.pipeline_stats.meta_depth == 0)
       panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    const struct panvk_shader_variant *shader =
@@ -674,6 +675,7 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
                                     VkBuffer _buffer, VkDeviceSize offset)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
    if (cmdbuf->state.pipeline_stats.meta_depth == 0)
       panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);

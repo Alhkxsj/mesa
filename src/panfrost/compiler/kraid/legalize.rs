@@ -25,23 +25,40 @@ fn move_src_to_tmp(b: &mut impl SSABuilder, src: &mut Src, bytes: u8) {
 ///  1. For 32-bit immediates, ensure that the instruction supports it.
 ///
 ///  2. For 64-bit immediates, only OpCopy supports them.
-fn legalize_imm_src(b: &mut impl SSABuilder, op: &mut Op, src_idx: usize) {
+fn legalize_imm_src(
+    b: &mut impl SSABuilder,
+    op: &mut Op,
+    src_idx: usize,
+    moved_imms: &mut SmallVec<(SrcRef, u8, SSARef)>,
+) {
     let src = &op.srcs()[src_idx];
 
-    match &src.src_ref {
+    let needs_tmp = match &src.src_ref {
         SrcRef::Imm32(imm32) => {
-            if !b.model().op_src_supports_imm32(op, src, (*imm32).into()) {
-                let bytes = src.src_ref.bytes_read();
-                move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
-            }
+            !b.model().op_src_supports_imm32(op, src, (*imm32).into())
         }
         SrcRef::Imm64(_) if !matches!(op, Op::Copy(_)) => {
             // No real instruction can read 64-bit immediates.  If any
             // instruction is left reading them, lower it into a copy.
-            let bytes = src.src_ref.bytes_read();
-            move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
+            true
         }
-        _ => {}
+        _ => false,
+    };
+
+    if needs_tmp {
+        let bytes = src.src_ref.bytes_read();
+        let key = src.src_ref.clone();
+        if let Some((_, _, tmp)) =
+            moved_imms.iter().find(|(k, sz, _)| *k == key && *sz == bytes)
+        {
+            op.srcs_mut()[src_idx].src_ref = tmp.clone().into();
+        } else {
+            let src_mut = &mut op.srcs_mut()[src_idx];
+            move_src_to_tmp(b, src_mut, bytes);
+            if let SrcRef::SSA(tmp) = &src_mut.src_ref {
+                moved_imms.push((key, bytes, tmp.clone()));
+            }
+        }
     }
 }
 
@@ -344,13 +361,25 @@ impl LegalizeFAU<'_> {
     /// all FAU srcs that have been retained are ok, the rest require
     /// legalization.
     fn apply_legalization(&self, b: &mut impl SSABuilder, op: &mut Op) {
-        // TODO: use only one registers if the same FAU is read twice
+        let mut moved_faus: SmallVec<(FAURef, u8, SSARef)> = Default::default();
         for (src_idx, src) in op.srcs_mut().iter_mut().enumerate() {
             let SrcRef::FAU(fau) = &mut src.src_ref else {
                 continue;
             };
             if self.inval_src.contains(src_idx) || !self.fau_retained(fau) {
-                move_src_to_tmp(b, src, src.src_ref.bytes_read());
+                let fau_key = *fau;
+                let bytes = src.src_ref.bytes_read();
+                if let Some((_, _, tmp)) = moved_faus
+                    .iter()
+                    .find(|(f, sz, _)| *f == fau_key && *sz == bytes)
+                {
+                    src.src_ref = tmp.clone().into();
+                } else {
+                    move_src_to_tmp(b, src, bytes);
+                    if let SrcRef::SSA(tmp) = &src.src_ref {
+                        moved_faus.push((fau_key, bytes, tmp.clone()));
+                    }
+                }
             } else if self.src64_w1.contains(src_idx) {
                 // We already checked that this swizzle is supported
                 fau.idx &= !1;
@@ -557,8 +586,15 @@ impl Shader<'_> {
         for block in self.blocks.iter_mut() {
             block.map_instrs(|mut instr| {
                 let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
+                let mut moved_imms: SmallVec<(SrcRef, u8, SSARef)> =
+                    Default::default();
                 for src_idx in 0..instr.srcs().len() {
-                    legalize_imm_src(&mut b, &mut instr, src_idx);
+                    legalize_imm_src(
+                        &mut b,
+                        &mut instr,
+                        src_idx,
+                        &mut moved_imms,
+                    );
                     legalize_fixed_non_ssa(&mut b, &mut instr.op, src_idx);
                 }
                 legalize_fau_srcs(&mut b, fau, &mut instr);

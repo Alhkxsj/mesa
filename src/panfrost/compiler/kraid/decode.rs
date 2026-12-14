@@ -225,4 +225,10 @@ mod tests {
         "TEX_FETCH.slot2.wait0.skip.tex2d.dst32.rgba @r48:r49:r50:r51, @r0:r1, u2.zext",
         14u8
     );
+
+    disasm_case!(
+        0x693080b011c0208e,
+        "VAR_TEX_BUF_SINGLE.slot0.discard.skip.src_f32.center.store.tex2d.dst32.rgba.computed @r0:r1:r2:r3, u7, k0",
+        13u8
+    );
 }

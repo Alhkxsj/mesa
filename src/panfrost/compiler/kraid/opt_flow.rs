@@ -256,6 +256,7 @@ fn op_uses_helpers(op: &Op) -> bool {
                 | TexLodMode::ComputedBias
                 | TexLodMode::ComputedBiasForceDelta
         ),
+        Op::VarTexBufSingle(op) => op.lod_mode == TexLodMode::Computed,
         Op::TexGradient(op) => op.coord_mode != TexGradientCoordMode::Derivative,
         Op::Clper(_) | Op::WMask(_) => true,
         _ => false,

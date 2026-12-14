@@ -255,6 +255,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
 
    const bool has_timestamp_queries =
@@ -1084,6 +1085,47 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   if (unlikely(cmdbuf->state.deferred_rp.active)) {
+      const VkPipelineStageFlags2 att_stages =
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      const VkAccessFlags2 att_access =
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      bool att_only = true;
+
+      for (uint32_t i = 0; att_only && i < pDependencyInfo->memoryBarrierCount; i++) {
+         const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+         if ((mb->srcStageMask & ~att_stages) || (mb->dstStageMask & ~att_stages) ||
+             (mb->srcAccessMask & ~att_access) || (mb->dstAccessMask & ~att_access))
+            att_only = false;
+      }
+      if (pDependencyInfo->bufferMemoryBarrierCount > 0)
+         att_only = false;
+      for (uint32_t i = 0; att_only && i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
+         const bool layout_leaves_att =
+            ib->oldLayout != ib->newLayout &&
+            ib->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_GENERAL;
+         if (ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
+             ib->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+             layout_leaves_att ||
+             (ib->srcStageMask & ~att_stages) || (ib->dstStageMask & ~att_stages) ||
+             (ib->srcAccessMask & ~att_access) || (ib->dstAccessMask & ~att_access))
+            att_only = false;
+      }
+      if (att_only)
+         return;
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   }
    if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
                 !cmdbuf->state.in_rendering)) {
       bool flush_all = false;
@@ -1485,6 +1527,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    if (commandBufferCount == 0)
       return;
 
+   panvk_per_arch(cmd_flush_deferred_rp_end)(primary);
    panvk_per_arch(cmd_flush_deferred_clears)(primary, NULL);
 
    /* Write out any pending seqno changes to registers before calling

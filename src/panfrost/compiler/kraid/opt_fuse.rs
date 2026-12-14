@@ -198,14 +198,13 @@ impl Fuse {
         }
 
         let srcs = if cond_ssa.bits() == 16 {
-            if !op.srcs[0].swizzle.is_f16_widen() || cmp.src_type().bits() != 16
-            {
+            if !cond_src.swizzle.is_f16_widen() || cmp.src_type().bits() != 16 {
                 return None;
             }
 
-            cmp.srcs().clone().map(|x| x.swizzle(op.srcs[0].swizzle))
+            cmp.srcs().clone().map(|x| x.swizzle(cond_src.swizzle))
         } else {
-            if !op.srcs[0].swizzle.is_none() || cmp.src_type().bits() != 32 {
+            if !cond_src.swizzle.is_none() || cmp.src_type().bits() != 32 {
                 return None;
             }
             cmp.srcs().clone()

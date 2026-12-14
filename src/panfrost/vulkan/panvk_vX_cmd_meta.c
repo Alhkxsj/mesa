@@ -817,6 +817,9 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
 #endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
@@ -833,6 +836,9 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
 #endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
@@ -927,12 +933,180 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
    meta_gfx_end(cmdbuf, &save);
 }
 
+#if PAN_ARCH >= 10
+static bool
+panvk_csf_inline_copy_enabled(void)
+{
+   static int enabled = -1;
+   if (unlikely(enabled < 0)) {
+      const char *env = getenv("PANVK_CSF_INLINE_COPY");
+      enabled = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+   }
+   return enabled != 0;
+}
+
+static bool
+csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
+                           const VkCopyDeviceMemoryInfoKHR *info)
+{
+   if (!panvk_csf_inline_copy_enabled() || !info->regionCount)
+      return false;
+
+   uint64_t total_bytes = 0;
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *r = &info->pRegions[i];
+      const uint64_t size = r->srcRange.size;
+      if (!size)
+         continue;
+      if (size > 1024 ||
+          ((r->srcRange.address | r->dstRange.address | size) & 3ULL))
+         return false;
+      total_bytes += size;
+      if (total_bytes > 2048)
+         return false;
+   }
+
+   if (!total_bytes)
+      return true;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index src_ptr = cs_scratch_reg64(b, 0);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 2);
+
+#if PAN_ARCH >= 12
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 36);
+   const uint32_t burst_bytes = 64u;
+#else
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 12);
+   const uint32_t burst_bytes = 32u;
+#endif
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *r = &info->pRegions[i];
+      const uint32_t size = (uint32_t)r->srcRange.size;
+      if (!size)
+         continue;
+
+      cs_move64_to(b, src_ptr, r->srcRange.address);
+      cs_move64_to(b, dst_ptr, r->dstRange.address);
+
+      for (uint32_t off = 0; off < size; ) {
+#if PAN_ARCH >= 12
+         if (off + burst_bytes < size) {
+            const uint32_t c0 = burst_bytes;
+            const uint32_t w0 = c0 / 4u;
+            const uint32_t c1 = MIN2(burst_bytes, size - (off + burst_bytes));
+            const uint32_t w1 = c1 / 4u;
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
+            struct cs_index d1 = cs_scratch_reg_tuple(b, 20, w1);
+
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(w0), (int32_t)off);
+            cs_load_to(b, d1, src_ptr, BITFIELD_MASK(w1),
+                       (int32_t)(off + burst_bytes));
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(w0), (int32_t)off);
+            cs_store(b, d1, dst_ptr, BITFIELD_MASK(w1),
+                     (int32_t)(off + burst_bytes));
+            cs_flush_stores(b);
+            off += c0 + c1;
+            continue;
+         }
+#endif
+         const uint32_t c0 = MIN2(burst_bytes, size - off);
+         const uint32_t w0 = c0 / 4u;
+         struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
+
+         cs_load_to(b, d0, src_ptr, BITFIELD_MASK(w0), (int32_t)off);
+         cs_flush_loads(b);
+         cs_store(b, d0, dst_ptr, BITFIELD_MASK(w0), (int32_t)off);
+         cs_flush_stores(b);
+         off += c0;
+      }
+   }
+
+   return true;
+}
+
+static bool
+csf_try_fill_buffer_inline(struct panvk_cmd_buffer *cmdbuf,
+                           uint64_t addr, uint64_t range, uint32_t data)
+{
+   if (!panvk_csf_inline_copy_enabled() || !range || range > 512 ||
+       ((addr | range) & 3ULL))
+      return false;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 0);
+
+#if PAN_ARCH >= 12
+   const uint32_t max_words = 16u;
+#else
+   const uint32_t max_words = 8u;
+#endif
+   const uint32_t total_words = (uint32_t)(range / 4u);
+   const uint32_t init_words = MIN2(total_words, max_words);
+
+   cs_move64_to(b, dst_ptr, addr);
+   for (uint32_t w = 0; w < init_words; w++)
+      cs_move32_to(b, cs_scratch_reg32(b, 2 + w), data);
+
+   for (uint32_t off = 0; off < (uint32_t)range; ) {
+      const uint32_t chunk_words = MIN2(max_words, ((uint32_t)range - off) / 4u);
+      struct cs_index d0 = cs_scratch_reg_tuple(b, 2, chunk_words);
+      cs_store(b, d0, dst_ptr, BITFIELD_MASK(chunk_words), (int32_t)off);
+      off += chunk_words * 4u;
+   }
+   cs_flush_stores(b);
+
+   return true;
+}
+
+static bool
+csf_try_update_buffer_inline(struct panvk_cmd_buffer *cmdbuf,
+                             uint64_t addr, VkDeviceSize dataSize,
+                             const void *pData)
+{
+   if (!panvk_csf_inline_copy_enabled() || !dataSize || dataSize > 256 ||
+       ((addr | dataSize) & 3ULL))
+      return false;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 0);
+
+#if PAN_ARCH >= 12
+   const uint32_t max_words = 16u;
+#else
+   const uint32_t max_words = 8u;
+#endif
+   const uint32_t *words = (const uint32_t *)pData;
+   const uint32_t total_words = (uint32_t)(dataSize / 4u);
+
+   cs_move64_to(b, dst_ptr, addr);
+   for (uint32_t w_off = 0; w_off < total_words; ) {
+      const uint32_t n = MIN2(max_words, total_words - w_off);
+      for (uint32_t i = 0; i < n; i++)
+         cs_move32_to(b, cs_scratch_reg32(b, 2 + i), words[w_off + i]);
+      struct cs_index d0 = cs_scratch_reg_tuple(b, 2, n);
+      cs_store(b, d0, dst_ptr, BITFIELD_MASK(n), (int32_t)(w_off * 4u));
+      cs_flush_stores(b);
+      w_off += n;
+   }
+
+   return true;
+}
+#endif /* PAN_ARCH >= 10 */
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
                                  const VkCopyDeviceMemoryInfoKHR* pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   if (csf_try_copy_memory_inline(cmdbuf, pCopyMemoryInfo))
+      return;
+#endif
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
    panvk_per_arch(meta_compute_start)(cmdbuf, &save);
@@ -1024,6 +1198,9 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
 #endif
 
    /* Early out if this operation was lowered. */
@@ -1108,6 +1285,9 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
    if (is_u_tiled_compressed_image(img)) {
       copy_u_tiled_compressed_mem_image(cmdbuf, pCopyMemoryInfo, false);
       return;
@@ -1136,6 +1316,12 @@ panvk_per_arch(cmd_fill_buffer_addr)(VkCommandBuffer commandBuffer,
    uint64_t range = size & ~3ULL;
    if (!range)
       return;
+
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   if (csf_try_fill_buffer_inline(cmdbuf, addr, range, data))
+      return;
+#endif
 
    const uint32_t max_wg = phys_dev->vk.properties.maxComputeWorkGroupCount[0];
    struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
@@ -1192,6 +1378,13 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   VK_FROM_HANDLE(panvk_buffer, buffer, dstBuffer);
+   if (csf_try_update_buffer_inline(
+          cmdbuf, panvk_buffer_gpu_ptr(buffer, dstOffset), dataSize, pData))
+      return;
+#endif
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
    panvk_per_arch(meta_compute_start)(cmdbuf, &save);
@@ -1284,6 +1477,9 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
 #endif
 
    /* Early out if this operation was lowered. */

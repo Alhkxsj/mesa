@@ -295,6 +295,10 @@ pub extern "C" fn kraid_compile_nir(
         progress |= pass!(s.opt_fuse());
     }
     pass!(s.lower_mkvec_swz());
+    if !DEBUG.contains(DebugFlags::NO_VAR_TEX) {
+        pass!(s.opt_var_tex());
+        pass!(s.opt_dce());
+    }
     pass!(s.opt_var());
     pass!(s.opt_dce());
     pass!(s.opt_normalize_consts());

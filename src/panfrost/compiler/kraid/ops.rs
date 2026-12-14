@@ -4629,6 +4629,62 @@ impl DisplayOp for OpTexSingle {
 
 #[repr(C)]
 #[derive(Clone, Opcode)]
+#[variants(dst_type in [
+    A16, V2A16, V3A16, V4A16,
+    A32, V2A32, V3A32, V4A32,
+])]
+pub struct OpVarTexBufSingle {
+    pub dst: Dst,
+    pub dst_type: DataType,
+
+    /// Type stored in the varying buffer (F32 on v9+, F32 or F16 on v10+)
+    pub mem_type: DataType,
+    pub sample_position: SamplePosition,
+    pub update: VaryingUpdateMode,
+
+    pub skip: bool,
+    pub dim: TexDim,
+    pub projection_enable: bool,
+    pub write_mask: TexWriteMask,
+    pub wide_indices: bool,
+    pub array_enable: bool,
+    pub compare_enable: bool,
+    pub lod_mode: TexLodMode,
+
+    #[src_type(I64)]
+    pub handle: Src,
+    #[src_type(I32)]
+    pub offset: Src,
+}
+
+impl DisplayOp for OpVarTexBufSingle {
+    fn fmt_name(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VAR_TEX_BUF_SINGLE.{}", self.dst_type)
+    }
+
+    fn fmt_body(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.src_{}{}{}{}{}{}{}{}{}{} {} {}",
+            bool_as_mod_str!(self.skip),
+            self.mem_type,
+            self.sample_position,
+            self.update,
+            self.dim,
+            bool_as_mod_str!(self.projection_enable),
+            self.write_mask,
+            bool_as_mod_str!(self.wide_indices),
+            bool_as_mod_str!(self.array_enable),
+            bool_as_mod_str!(self.compare_enable),
+            self.lod_mode,
+            self.fmt_src(&self.handle),
+            self.fmt_src(&self.offset),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Opcode)]
 pub struct OpV2F32ToV2F16 {
     #[dst_type(V2F16)]
     pub dst: Dst,
@@ -4839,6 +4895,7 @@ pub enum Op {
     TexGradient(Box<OpTexGradient>),
     TexSingle(Box<OpTexSingle>),
     V2F32ToV2F16(Box<OpV2F32ToV2F16>),
+    VarTexBufSingle(Box<OpVarTexBufSingle>),
     WMask(Box<OpWMask>),
     ZSEmit(Box<OpZSEmit>),
 }
@@ -4918,7 +4975,8 @@ impl Op {
             | Op::TexFetch(_)
             | Op::TexGather(_)
             | Op::TexGradient(_)
-            | Op::TexSingle(_) => MemoryEffect::ConstRead,
+            | Op::TexSingle(_)
+            | Op::VarTexBufSingle(_) => MemoryEffect::ConstRead,
             Op::Blend(_)
             | Op::BlendCall(_)
             | Op::StChecked(_)
@@ -4938,6 +4996,7 @@ impl Op {
             Op::LdVar(op) => op.update,
             Op::LdVarBuf(op) => op.update,
             Op::LdVarSpecial(op) => op.update,
+            Op::VarTexBufSingle(op) => op.update,
             _ => VaryingUpdateMode::None,
         }
     }
@@ -4966,6 +5025,7 @@ impl Op {
             Op::TexGather(op) => op.skip,
             Op::TexGradient(op) => op.skip,
             Op::TexSingle(op) => op.skip,
+            Op::VarTexBufSingle(op) => op.skip,
 
             // Stores are ignored in discarded lanes
             Op::StTile(_) => true,
