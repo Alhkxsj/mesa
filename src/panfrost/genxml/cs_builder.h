@@ -70,6 +70,7 @@ struct cs_buffer {
  */
 struct cs_load_store_tracker {
    BITSET_DECLARE(pending_loads, 256);
+   bool has_pending_loads;
    bool pending_stores;
 };
 
@@ -512,13 +513,9 @@ cs_cur_block(struct cs_builder *b)
 
 #define JUMP_SEQ_INSTR_COUNT 4
 
-static inline bool
-cs_reserve_instrs(struct cs_builder *b, uint32_t num_instrs)
+static UNUSED ATTRIBUTE_NOINLINE ATTRIBUTE_COLD bool
+cs_reserve_instrs_slow(struct cs_builder *b, uint32_t num_instrs)
 {
-   /* Don't call this function with num_instrs=0. */
-   assert(num_instrs > 0);
-   assert(cs_cur_block(b) == NULL);
-
    /* If an allocation failure happened before, we just discard all following
     * instructions.
     */
@@ -544,6 +541,12 @@ cs_reserve_instrs(struct cs_builder *b, uint32_t num_instrs)
          b->invalid = true;
          return false;
       }
+   }
+
+   /* Guard against emitting after cs_end() cleared cur_chunk. */
+   if (unlikely(!b->cur_chunk.buffer.cpu)) {
+      b->invalid = true;
+      return false;
    }
 
    /* Make sure the instruction sequence fits in a single chunk. */
@@ -601,6 +604,21 @@ cs_reserve_instrs(struct cs_builder *b, uint32_t num_instrs)
    }
 
    return true;
+}
+
+static inline bool
+cs_reserve_instrs(struct cs_builder *b, uint32_t num_instrs)
+{
+   /* Don't call this function with num_instrs=0. */
+   assert(num_instrs > 0);
+   assert(cs_cur_block(b) == NULL);
+
+   if (likely(cs_is_valid(b) && b->cur_chunk.buffer.cpu != NULL &&
+              (uint64_t)b->cur_chunk.size + num_instrs + JUMP_SEQ_INSTR_COUNT <=
+                 b->cur_chunk.buffer.capacity))
+      return true;
+
+   return cs_reserve_instrs_slow(b, num_instrs);
 }
 
 static inline void *
@@ -730,14 +748,29 @@ cs_flush_pending_if(struct cs_builder *b)
    cs_flush_block_instrs(b);
 }
 
-static inline void *
-cs_alloc_ins(struct cs_builder *b)
+static UNUSED ATTRIBUTE_NOINLINE void *
+cs_alloc_ins_slow(struct cs_builder *b)
 {
    /* If an instruction is emitted after an if_end(), it flushes the pending if,
     * causing further cs_else_start() instructions to be invalid. */
    cs_flush_pending_if(b);
 
    return cs_alloc_ins_block(b, 1) ?: &b->discard_instr_slot;
+}
+
+static inline void *
+cs_alloc_ins(struct cs_builder *b)
+{
+   if (likely(cs_cur_block(b) == NULL && cs_is_valid(b) &&
+              b->cur_chunk.buffer.cpu != NULL &&
+              (uint64_t)b->cur_chunk.pos + 1 + JUMP_SEQ_INSTR_COUNT <=
+                 b->cur_chunk.buffer.capacity)) {
+      uint32_t pos = b->cur_chunk.pos;
+      b->cur_chunk.pos = pos + 1;
+      return b->cur_chunk.buffer.cpu + pos;
+   }
+
+   return cs_alloc_ins_slow(b);
 }
 
 /* Call this when you are done building a command stream and want to prepare
@@ -944,7 +977,10 @@ cs_wait_slots(struct cs_builder *b, unsigned wait_mask)
     * load/store will be flushed with an explicit wait on the load/store
     * scoreboard. */
    if (wait_mask & BITFIELD_BIT(b->conf.ls_sb_slot)) {
-      BITSET_CLEAR_RANGE(ls_tracker->pending_loads, 0, 255);
+      if (ls_tracker->has_pending_loads) {
+         BITSET_CLEAR_RANGE(ls_tracker->pending_loads, 0, 255);
+         ls_tracker->has_pending_loads = false;
+      }
       ls_tracker->pending_stores = false;
    }
 }
@@ -962,6 +998,9 @@ cs_flush_load_to(struct cs_builder *b, struct cs_index to, uint16_t mask)
 {
    struct cs_load_store_tracker *ls_tracker = b->cur_ls_tracker;
    assert(ls_tracker != NULL);
+
+   if (likely(!ls_tracker->has_pending_loads))
+      return;
 
    unsigned count = util_last_bit(mask);
    unsigned reg = cs_to_reg_tuple(to, count);
@@ -981,7 +1020,7 @@ cs_flush_loads(struct cs_builder *b)
    struct cs_load_store_tracker *ls_tracker = b->cur_ls_tracker;
    assert(ls_tracker != NULL);
 
-   if (!BITSET_IS_EMPTY(ls_tracker->pending_loads))
+   if (ls_tracker->has_pending_loads)
       cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
 }
 
@@ -1184,9 +1223,12 @@ cs_if_end(struct cs_builder *b, struct cs_if_else *if_else)
    b->blocks.pending_if.orig_ls_state = if_else->orig_ls_state;
    b->blocks.pending_if.ls_state = if_else->ls_state;
 
-   BITSET_OR(if_else->orig_ls_state->pending_loads,
-             if_else->orig_ls_state->pending_loads,
-             if_else->ls_state.pending_loads);
+   if (if_else->ls_state.has_pending_loads) {
+      BITSET_OR(if_else->orig_ls_state->pending_loads,
+                if_else->orig_ls_state->pending_loads,
+                if_else->ls_state.pending_loads);
+      if_else->orig_ls_state->has_pending_loads = true;
+   }
    if_else->orig_ls_state->pending_stores |= if_else->ls_state.pending_stores;
    b->cur_ls_tracker = if_else->orig_ls_state;
 }
@@ -1220,8 +1262,14 @@ cs_else_end(struct cs_builder *b, struct cs_if_else *if_else)
    cs_set_label(b, &if_else->end_label);
    cs_block_end(b, &if_else->block);
 
-   BITSET_OR(if_else->orig_ls_state->pending_loads, if_ls_state.pending_loads,
-             if_else->ls_state.pending_loads);
+   if (if_ls_state.has_pending_loads || if_else->ls_state.has_pending_loads) {
+      BITSET_OR(if_else->orig_ls_state->pending_loads, if_ls_state.pending_loads,
+                if_else->ls_state.pending_loads);
+      if_else->orig_ls_state->has_pending_loads = true;
+   } else if (if_else->orig_ls_state->has_pending_loads) {
+      BITSET_CLEAR_RANGE(if_else->orig_ls_state->pending_loads, 0, 255);
+      if_else->orig_ls_state->has_pending_loads = false;
+   }
    if_else->orig_ls_state->pending_stores =
       if_ls_state.pending_stores | if_else->ls_state.pending_stores;
    b->cur_ls_tracker = if_else->orig_ls_state;
@@ -1254,9 +1302,12 @@ cs_loop_diverge_ls_update(struct cs_builder *b, struct cs_loop *loop)
 {
    assert(loop->orig_ls_state);
 
-   BITSET_OR(loop->orig_ls_state->pending_loads,
-             loop->orig_ls_state->pending_loads,
-             b->cur_ls_tracker->pending_loads);
+   if (b->cur_ls_tracker->has_pending_loads) {
+      BITSET_OR(loop->orig_ls_state->pending_loads,
+                loop->orig_ls_state->pending_loads,
+                b->cur_ls_tracker->pending_loads);
+      loop->orig_ls_state->has_pending_loads = true;
+   }
    loop->orig_ls_state->pending_stores |= b->cur_ls_tracker->pending_stores;
 }
 
@@ -1264,6 +1315,9 @@ static inline bool
 cs_loop_continue_need_flush(struct cs_builder *b, struct cs_loop *loop)
 {
    assert(loop->orig_ls_state);
+
+   if (!b->cur_ls_tracker->has_pending_loads)
+      return false;
 
    /* We need to flush on continue/loop-again, if there are loads to registers
     * that did not already have loads in-flight before the loop.
@@ -1351,9 +1405,12 @@ cs_while_end(struct cs_builder *b, struct cs_loop *loop)
    cs_block_end(b, &loop->block);
 
    if (unlikely(loop->orig_ls_state)) {
-      BITSET_OR(loop->orig_ls_state->pending_loads,
-                loop->orig_ls_state->pending_loads,
-                loop->ls_state.pending_loads);
+      if (loop->ls_state.has_pending_loads) {
+         BITSET_OR(loop->orig_ls_state->pending_loads,
+                   loop->orig_ls_state->pending_loads,
+                   loop->ls_state.pending_loads);
+         loop->orig_ls_state->has_pending_loads = true;
+      }
       loop->orig_ls_state->pending_stores |= loop->ls_state.pending_stores;
       b->cur_ls_tracker = loop->orig_ls_state;
    }
@@ -1408,12 +1465,16 @@ cs_maybe_end(struct cs_builder *b, struct cs_maybe_state *state,
    assert(cs_cur_block(b) == &state->block);
 
    /* Flush any new loads and stores */
-   BITSET_DECLARE(new_loads, 256);
-   BITSET_ANDNOT(new_loads, b->cur_ls_tracker->pending_loads,
-                 state->orig_ls_state->pending_loads);
+   bool has_new_loads = false;
+   if (b->cur_ls_tracker->has_pending_loads) {
+      BITSET_DECLARE(new_loads, 256);
+      BITSET_ANDNOT(new_loads, b->cur_ls_tracker->pending_loads,
+                    state->orig_ls_state->pending_loads);
+      has_new_loads = !BITSET_IS_EMPTY(new_loads);
+   }
    bool new_stores =
       b->cur_ls_tracker->pending_stores && !state->orig_ls_state->pending_stores;
-   if (!BITSET_IS_EMPTY(new_loads) || new_stores)
+   if (has_new_loads || new_stores)
       cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
 
    /* Restore the original ls tracker state */
@@ -2108,9 +2169,12 @@ cs_load_to(struct cs_builder *b, struct cs_index dest, struct cs_index address,
       I.offset = offset;
    }
 
-   for (unsigned i = 0; i < count; i++) {
-      if (mask & BITFIELD_BIT(i))
-         BITSET_SET(b->cur_ls_tracker->pending_loads, base_reg + i);
+   if (mask) {
+      for (unsigned i = 0; i < count; i++) {
+         if (mask & BITFIELD_BIT(i))
+            BITSET_SET(b->cur_ls_tracker->pending_loads, base_reg + i);
+      }
+      b->cur_ls_tracker->has_pending_loads = true;
    }
 }
 
@@ -2457,9 +2521,12 @@ static inline void
 cs_match_case_ls_get(struct cs_match *match)
 {
    if (unlikely(match->orig_ls_state)) {
-      BITSET_OR(match->ls_state.pending_loads,
-                match->case_ls_state.pending_loads,
-                match->ls_state.pending_loads);
+      if (match->case_ls_state.has_pending_loads) {
+         BITSET_OR(match->ls_state.pending_loads,
+                   match->case_ls_state.pending_loads,
+                   match->ls_state.pending_loads);
+         match->ls_state.has_pending_loads = true;
+      }
       match->ls_state.pending_stores |= match->case_ls_state.pending_stores;
    }
 }
@@ -2520,9 +2587,12 @@ cs_match_end(struct cs_builder *b, struct cs_match *match)
          /* If we don't have a default, assume we don't handle all possible cases
           * and the match load/store state with the original load/store state.
           */
-         BITSET_OR(match->orig_ls_state->pending_loads,
-                   match->ls_state.pending_loads,
-                   match->orig_ls_state->pending_loads);
+         if (match->ls_state.has_pending_loads) {
+            BITSET_OR(match->orig_ls_state->pending_loads,
+                      match->ls_state.pending_loads,
+                      match->orig_ls_state->pending_loads);
+            match->orig_ls_state->has_pending_loads = true;
+         }
          match->orig_ls_state->pending_stores |= match->ls_state.pending_stores;
       } else {
          *match->orig_ls_state = match->ls_state;
