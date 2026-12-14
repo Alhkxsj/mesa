@@ -951,7 +951,7 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    }
 #endif
 
-   const struct pan_fb_bbox ra_px =
+   struct pan_fb_bbox ra_px =
       pan_fb_bbox_from_xywh(pRenderingInfo->renderArea.offset.x,
                             pRenderingInfo->renderArea.offset.y,
                             pRenderingInfo->renderArea.extent.width,
@@ -960,6 +960,13 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    if (render->bound_attachments) {
       render->fb.layout.width_px = att_width;
       render->fb.layout.height_px = att_height;
+      /* Clamp out-of-bounds render areas from misbehaving apps (e.g. scaled
+       * swapchains) to attachment bounds so tile writebacks never fault past
+       * the image allocation and panic MediaTek kernels. */
+      if (pan_fb_bbox_is_valid(ra_px)) {
+         ra_px = pan_fb_bbox_clamp(
+            ra_px, pan_fb_bbox_from_xywh(0, 0, att_width, att_height));
+      }
    } else {
       render->fb.layout.width_px = (uint32_t)ra_px.max_x + 1;
       render->fb.layout.height_px = (uint32_t)ra_px.max_y + 1;
