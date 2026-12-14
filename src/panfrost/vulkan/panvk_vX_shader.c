@@ -1514,6 +1514,7 @@ panvk_compile_nir_ex(struct panvk_device *dev, nir_shader *nir,
     * RSD in pan_shader_prepare_rsd().
     */
    shader->info.fau.count = shader->fau.total_count * 2;
+   panvk_shader_variant_init_fau_imm(shader);
 
 #if PAN_ARCH < 9
    /* Patch the descriptor count */
@@ -6602,6 +6603,7 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
 
    shader->info = info;
    blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
+   panvk_shader_variant_init_fau_imm(shader);
 
    switch (shader->info.stage) {
    case MESA_SHADER_COMPUTE:

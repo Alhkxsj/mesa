@@ -45,6 +45,8 @@ struct panvk_cmd_compute_state {
 #if PAN_ARCH >= 10
    uint32_t csf_dirty_sets;
    bool csf_dirty_sets_valid;
+   uint64_t csf_push_set_dirty_descs;
+   bool csf_push_set_dirty_valid;
    struct {
       uint32_t epoch;
       uint8_t count;

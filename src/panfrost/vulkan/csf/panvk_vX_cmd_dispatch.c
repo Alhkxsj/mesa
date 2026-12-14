@@ -517,6 +517,42 @@ update_pipeline_stats_dispatch(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static bool
+compute_push_ubos_sets_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                             const struct panvk_shader_variant *cs)
+{
+   if (!compute_sets_dirty(cmdbuf, cs->fau.push_ubo_set_mask))
+      return false;
+
+   if (!PANVK_PERF(CSF_DESC_DIRTY) ||
+       !cmdbuf->state.compute.csf_dirty_sets_valid ||
+       !cmdbuf->state.compute.csf_push_set_dirty_valid)
+      return true;
+
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.compute.desc_state;
+   const uint32_t push_slot = desc_state->push_set.slot;
+   if (!desc_state->push_set.mem.gpu ||
+       desc_state->push_set.mem.gpu !=
+          desc_state->user_descriptor_tables[push_slot].dev_addr)
+      return true;
+
+   const uint32_t dirty_non_push =
+      cmdbuf->state.compute.csf_dirty_sets & ~BITFIELD_BIT(push_slot);
+   if (dirty_non_push & cs->fau.push_ubo_set_mask)
+      return true;
+
+   const uint64_t dirty_descs = cmdbuf->state.compute.csf_push_set_dirty_descs;
+   for (uint32_t u = 0; u < cs->fau.push_ubo_count; u++) {
+      const struct panvk_fau_push_ubo *pu = &cs->fau.push_ubos[u];
+      if (pu->set == push_slot &&
+          (pu->desc_idx >= 64 || (dirty_descs & BITFIELD64_BIT(pu->desc_idx))))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
 cs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
                    const struct panvk_shader_variant *cs)
 {
@@ -524,7 +560,7 @@ cs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
       return false;
 
    return compute_state_dirty(cmdbuf, CS) ||
-          compute_sets_dirty(cmdbuf, cs->fau.push_ubo_set_mask);
+          compute_push_ubos_sets_dirty(cmdbuf, cs);
 }
 
 static void

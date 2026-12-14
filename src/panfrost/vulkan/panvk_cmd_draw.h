@@ -312,6 +312,8 @@ struct panvk_cmd_graphics_state {
    uint32_t active_vp_idx;
    uint32_t csf_dirty_sets;
    bool csf_dirty_sets_valid;
+   uint64_t csf_push_set_dirty_descs;
+   bool csf_push_set_dirty_valid;
    struct panvk_frag_written frag_written;
 #endif
 

@@ -38,7 +38,6 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
    uint64_t *push_consts = cmdbuf->state.push_constants.data;
    uint64_t *faus = push_uniforms->cpu;
-   const struct pan_fau_layout *fau = &shader->info.fau;
    uint32_t w;
 
    for (uint32_t r = 0; r < repeat_count; r++) {
@@ -73,14 +72,12 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 #endif
       assert(fau_idx <= shader->fau.total_count);
 
-      pan_fau_foreach_imm(fau, i) {
-         bool hi = (i & 1) != 0;
-         unsigned idx = i / 2;
-         assert(fau_idx <= idx && idx < shader->fau.total_count);
-
-         repeat_faus[idx] =
-            (repeat_faus[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
-            ((uint64_t)fau->words[i].constant << (32 * hi));
+      if (shader->fau_imm.count) {
+         assert(fau_idx <= shader->fau_imm.start &&
+                shader->fau_imm.start + shader->fau_imm.count <=
+                   shader->fau.total_count);
+         memcpy(&repeat_faus[shader->fau_imm.start], shader->fau_imm.values,
+                shader->fau_imm.count * sizeof(uint64_t));
       }
    }
 

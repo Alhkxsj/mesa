@@ -521,6 +521,14 @@ struct panvk_shader_variant {
 
    struct panvk_shader_fau_info fau;
 
+   /* Pre-packed 64-bit FAU immediate template derived from info.fau so draw
+    * hot paths can memcpy constants directly instead of scanning all FAU words. */
+   struct {
+      uint8_t start;
+      uint8_t count;
+      uint64_t values[PAN_MAX_PUSH / 2];
+   } fau_imm;
+
    const void *bin_ptr;
    uint32_t bin_size;
    bool own_bin;
@@ -554,6 +562,40 @@ struct panvk_shader_variant {
    const char *nir_str;
    const char *asm_str;
 };
+
+static inline void
+panvk_shader_variant_init_fau_imm(struct panvk_shader_variant *shader)
+{
+   const struct pan_fau_layout *fau = &shader->info.fau;
+   unsigned start = PAN_MAX_PUSH / 2;
+   unsigned end = 0;
+
+   pan_fau_foreach_imm(fau, i) {
+      unsigned idx = i / 2;
+      assert(idx < PAN_MAX_PUSH / 2);
+      if (idx < start)
+         start = idx;
+      if (idx + 1 > end)
+         end = idx + 1;
+   }
+
+   if (start >= end) {
+      shader->fau_imm.start = 0;
+      shader->fau_imm.count = 0;
+      return;
+   }
+
+   unsigned count = end - start;
+   memset(shader->fau_imm.values, 0, count * sizeof(uint64_t));
+   pan_fau_foreach_imm(fau, i) {
+      unsigned idx = i / 2 - start;
+      bool hi = (i & 1) != 0;
+      shader->fau_imm.values[idx] |= (uint64_t)fau->words[i].constant << (32 * hi);
+   }
+
+   shader->fau_imm.start = start;
+   shader->fau_imm.count = count;
+}
 
 enum panvk_vs_variant {
    /* Hardware vertex shader, when next stage is fragment */

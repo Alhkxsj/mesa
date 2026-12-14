@@ -1513,9 +1513,9 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       cmdbuf->flags &= ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
    }
 
-   panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
+   if (unlikely(cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
+      panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
 
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond_info =
          vk_find_struct_const(
             pBeginInfo->pInheritanceInfo->pNext,
