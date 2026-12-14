@@ -559,6 +559,72 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    pan_preprocess_nir(nir, PAN_ARCH);
 }
 
+static uint8_t
+panvk_fs_valid_color_outputs(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state || !state->rp ||
+       !vk_render_pass_state_has_attachment_info(state->rp) || !state->cal ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RP_ATTACHMENTS))
+      return BITFIELD_MASK(8);
+
+   uint8_t valid = 0;
+   const uint32_t att_count = MIN2(state->rp->color_attachment_count, 8u);
+   for (uint32_t a = 0; a < att_count; a++) {
+      if (state->rp->color_attachment_formats[a] == VK_FORMAT_UNDEFINED)
+         continue;
+      const uint8_t loc = state->cal->color_map[a];
+      if (loc < 8u)
+         valid |= BITFIELD_BIT(loc);
+   }
+
+   /* Alpha-to-coverage reads location 0's alpha even if RT0 is unused. */
+   if (!state->ms || state->ms->alpha_to_coverage_enable ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+      valid |= BITFIELD_BIT(0);
+
+   return valid;
+}
+
+static bool
+prune_fs_color_output_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                           void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const uint8_t valid_mask = *(const uint8_t *)data;
+   const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+   if (io.location < FRAG_RESULT_DATA0 || io.location > FRAG_RESULT_DATA7)
+      return false;
+
+   if (!nir_src_is_const(intr->src[1]))
+      return false;
+
+   const unsigned rt =
+      io.location - FRAG_RESULT_DATA0 + nir_src_as_uint(intr->src[1]);
+   if (rt >= 8u || (valid_mask & BITFIELD_BIT(rt)))
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+panvk_nir_prune_fs_color_outputs(nir_shader *nir, uint8_t valid_mask)
+{
+   if (valid_mask == BITFIELD_MASK(8))
+      return false;
+
+   bool progress = nir_shader_intrinsics_pass(
+      nir, prune_fs_color_output_intr, nir_metadata_control_flow, &valid_mask);
+   if (progress) {
+      nir->info.outputs_written &=
+         ~((uint64_t)(~valid_mask & BITFIELD_MASK(8)) << FRAG_RESULT_DATA0);
+   }
+   return progress;
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -583,6 +649,12 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+      if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+         uint8_t valid_color_outputs = panvk_fs_valid_color_outputs(state);
+         _mesa_blake3_update(&blake3_ctx, &valid_color_outputs,
+                             sizeof(valid_color_outputs));
+      }
 
 #if PAN_ARCH >= 10
       bool needs_poly_pos =
@@ -5833,6 +5905,13 @@ panvk_compile_shader(struct panvk_device *dev,
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       panvk_lower_nir_io(nir);
 
+      const uint8_t valid_color_outputs = panvk_fs_valid_color_outputs(state);
+      bool pruned = false;
+      NIR_PASS(pruned, nir, panvk_nir_prune_fs_color_outputs,
+               valid_color_outputs);
+      if (pruned)
+         NIR_PASS(_, nir, nir_opt_dce);
+
 #if PAN_ARCH >= 10
       NIR_PASS(_, nir, panvk_nir_lower_viewport_index_fs);
 
@@ -5969,6 +6048,11 @@ panvk_compile_shader(struct panvk_device *dev,
 
          nir_assign_io_var_locations(db_nir, nir_var_shader_out);
          panvk_lower_nir_io(db_nir);
+         bool db_pruned = false;
+         NIR_PASS(db_pruned, db_nir, panvk_nir_prune_fs_color_outputs,
+                  valid_color_outputs);
+         if (db_pruned)
+            NIR_PASS(_, db_nir, nir_opt_dce);
          NIR_PASS(_, db_nir, panvk_nir_lower_viewport_index_fs);
          NIR_PASS(_, db_nir, pan_nir_lower_fs_outputs, false, 0);
 
@@ -6031,6 +6115,11 @@ panvk_compile_shader(struct panvk_device *dev,
 
          nir_assign_io_var_locations(stats_nir, nir_var_shader_out);
          panvk_lower_nir_io(stats_nir);
+         bool stats_pruned = false;
+         NIR_PASS(stats_pruned, stats_nir, panvk_nir_prune_fs_color_outputs,
+                  valid_color_outputs);
+         if (stats_pruned)
+            NIR_PASS(_, stats_nir, nir_opt_dce);
          NIR_PASS(_, stats_nir, panvk_nir_lower_viewport_index_fs);
          NIR_PASS(_, stats_nir, pan_nir_lower_fs_outputs, false, 0);
 
