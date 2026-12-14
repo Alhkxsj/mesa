@@ -46,6 +46,14 @@ panvk_per_arch(get_physical_device_extensions)(
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panvk_physical_device_uses_kbase(device)) {
       panvk_kbase_physical_device_capabilities(ext, NULL);
+      if (PAN_ARCH < 11) {
+         ext->KHR_cooperative_matrix = false;
+         ext->KHR_fragment_shading_rate = false;
+         ext->EXT_conservative_rasterization = false;
+         ext->EXT_rgba10x6_formats = false;
+      } else if (PAN_ARCH > 13) {
+         ext->KHR_fragment_shading_rate = false;
+      }
       return;
    }
 #endif
@@ -1447,7 +1455,7 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_ARM_shader_core_builtins */
       .shaderCoreMask = device->kmod.dev->props.shader_present,
-      .shaderCoreCount = util_bitcount(device->kmod.dev->props.shader_present),
+      .shaderCoreCount = util_bitcount64(device->kmod.dev->props.shader_present),
       .shaderWarpsPerCore = device->kmod.dev->props.max_threads_per_core /
                             (pan_subgroup_size(PAN_ARCH) * 2),
 

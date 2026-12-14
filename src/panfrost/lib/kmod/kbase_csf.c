@@ -23,6 +23,7 @@
 #include "kbase_csf.h"
 #include "kbase_kmod.h"
 #include "pan_kmod.h"
+#include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
@@ -561,6 +562,13 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
    group->ctx = ctx;
    group->stream_count = stream_count;
 
+   const uint64_t core_mask =
+      ctx->dev->props.shader_present ? ctx->dev->props.shader_present : UINT64_MAX;
+   const uint8_t core_max =
+      ctx->dev->props.shader_present
+         ? (uint8_t)CLAMP(util_bitcount64(ctx->dev->props.shader_present), 1u, 64u)
+         : 64;
+
    /* uAPI >= 1.25: use the current 112-byte group-create layout, matching the
     * vendor driver.  Keep csi_handlers (OOM exception) and dvs_buf, and leave
     * the reserved tail and cs_fault_report_enable zeroed (C1 evidence: the
@@ -571,13 +579,13 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
       union kbase_ioctl_cs_queue_group_create req = {
          .in = {
             .tiler_mask = 1,
-            .fragment_mask = UINT64_MAX,
-            .compute_mask = UINT64_MAX,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
             .cs_min = stream_count,
             .priority = priority,
             .tiler_max = 1,
-            .fragment_max = 64,
-            .compute_max = 64,
+            .fragment_max = core_max,
+            .compute_max = core_max,
             .csi_handlers = tiler_oom_handler
                                ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
                                : 0,
@@ -605,13 +613,13 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
       union kbase_ioctl_cs_queue_group_create_1_18 req = {
          .in = {
             .tiler_mask = 1,
-            .fragment_mask = UINT64_MAX,
-            .compute_mask = UINT64_MAX,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
             .cs_min = stream_count,
             .priority = priority,
             .tiler_max = 1,
-            .fragment_max = 64,
-            .compute_max = 64,
+            .fragment_max = core_max,
+            .compute_max = core_max,
             .csi_handlers = tiler_oom_handler
                                ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
                                : 0,
@@ -629,13 +637,13 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
       union kbase_ioctl_cs_queue_group_create_1_6 req = {
          .in = {
             .tiler_mask = 1,
-            .fragment_mask = UINT64_MAX,
-            .compute_mask = UINT64_MAX,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
             .cs_min = stream_count,
             .priority = priority,
             .tiler_max = 1,
-            .fragment_max = 64,
-            .compute_max = 64,
+            .fragment_max = core_max,
+            .compute_max = core_max,
          },
       };
       if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req)) {
@@ -751,6 +759,13 @@ queue_create_common(struct kbase_csf_context *ctx,
       goto fail;
    queue->queue_registered = 1;
 
+   const uint64_t core_mask =
+      ctx->dev->props.shader_present ? ctx->dev->props.shader_present : UINT64_MAX;
+   const uint8_t core_max =
+      ctx->dev->props.shader_present
+         ? (uint8_t)CLAMP(util_bitcount64(ctx->dev->props.shader_present), 1u, 64u)
+         : 64;
+
    if (group) {
       queue->group = group;
       queue->group_handle = group->handle;
@@ -759,13 +774,13 @@ queue_create_common(struct kbase_csf_context *ctx,
       union kbase_ioctl_cs_queue_group_create_1_18 req = {
          .in = {
             .tiler_mask = 1,
-            .fragment_mask = UINT64_MAX,
-            .compute_mask = UINT64_MAX,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
             .cs_min = 1,
             .priority = priority,
             .tiler_max = 1,
-            .fragment_max = 64,
-            .compute_max = 64,
+            .fragment_max = core_max,
+            .compute_max = core_max,
          },
       };
       if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
@@ -776,13 +791,13 @@ queue_create_common(struct kbase_csf_context *ctx,
       union kbase_ioctl_cs_queue_group_create_1_6 req = {
          .in = {
             .tiler_mask = 1,
-            .fragment_mask = UINT64_MAX,
-            .compute_mask = UINT64_MAX,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
             .cs_min = 1,
             .priority = priority,
             .tiler_max = 1,
-            .fragment_max = 64,
-            .compute_max = 64,
+            .fragment_max = core_max,
+            .compute_max = core_max,
          },
       };
       if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))

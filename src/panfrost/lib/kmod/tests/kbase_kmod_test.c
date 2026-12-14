@@ -1194,18 +1194,40 @@ test_g925_model(void)
    check(dev);
    struct pan_kmod_dev_props saved = dev->props;
    dev->props = props;
+   /* G925 MC12 */
    check(kbase_kmod_supports_panvk(dev));
+   /* G925 MC16 (e.g. Xring O1 0xd8300015) and sparse 64-bit masks */
+   dev->props.gpu_id = 0xd8300015;
+   dev->props.shader_present = 0xffff;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props.shader_present = 0x00ff000000ff0000ull;
+   check(kbase_kmod_supports_panvk(dev));
+   /* G725 MC9 / non-RT variants on the same v13 silicon */
+   dev->props = props;
+   dev->props.shader_present = 0x1ff;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props = props;
+   dev->props.gpu_features = 0;
+   check(kbase_kmod_supports_panvk(dev));
+   /* G720 MC12 and MC7 */
+   dev->props = props;
+   dev->props.gpu_id = 0xc8000000;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props.shader_present = 0x7f;
+   dev->props.gpu_features = 0;
+   check(kbase_kmod_supports_panvk(dev));
+   /* Hard ABI / model rejections */
+   dev->props = props;
    dev->props.gpu_variant = 3;
    check(!kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->props.shader_present = 0x1ff;
+   dev->props.shader_present = 0;
    check(!kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->props.gpu_features = 0;
+   dev->props.mmu_features = 32;
    check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
    dev->props.mmu_features = 40;
-   check(!kbase_kmod_supports_panvk(dev));
+   check(kbase_kmod_supports_panvk(dev));
    dev->props = props;
    dev->driver.version.minor = 17;
    check(!kbase_kmod_supports_panvk(dev));
@@ -1219,6 +1241,8 @@ test_g925_model(void)
    check(model && strcmp(model->name, "Mali-G725") == 0);
    model = pan_get_model(props.gpu_id, props.gpu_variant, 12, 0);
    check(model && strcmp(model->name, "Mali-G725") == 0);
+   model = pan_get_model(0xd8300015, props.gpu_variant, 16, props.gpu_features);
+   check(model && strcmp(model->name, "Mali-G925-Immortalis") == 0);
 }
 
 static void

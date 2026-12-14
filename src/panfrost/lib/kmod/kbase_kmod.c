@@ -279,6 +279,33 @@ kbase_get_gpuprops(int fd, size_t *out_size)
    return buf;
 }
 
+static bool
+kbase_is_mtk_platform(void)
+{
+   if (access("/sys/devices/platform/mgm", F_OK) == 0 ||
+       access("/proc/ged", F_OK) == 0 ||
+       access("/sys/kernel/ged", F_OK) == 0 ||
+       access("/dev/dma_heap/mtk_mm", F_OK) == 0 ||
+       access("/dev/dma_heap/mtk_slc", F_OK) == 0)
+      return true;
+
+   int fd = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+   char compat[512];
+   ssize_t n = read(fd, compat, sizeof(compat) - 1);
+   close(fd);
+   if (n <= 0)
+      return false;
+   compat[n] = '\0';
+   for (ssize_t i = 0; i < n; ) {
+      if (strstr(compat + i, "mediatek,"))
+         return true;
+      i += strlen(compat + i) + 1;
+   }
+   return false;
+}
+
 static struct pan_kmod_dev *
 kbase_kmod_dev_create(int fd, uint32_t flags,
                        const struct pan_kmod_allocator *allocator)
@@ -395,17 +422,19 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       }
    }
    dev->is_csf = is_csf;
-   /* MediaTek MT6991 (Dimensity 9400) maps GPU memory group 6 (GPU_ONLY_PBHA)
-    * to the SoC System Level Cache (SLC) via mali_mgm_mt6991_r49.  Default to
-    * group 6 on live Mali-G925 when MGM is present; PANVK_KBASE_MEM_GROUP=0..15
-    * overrides for rollback or experimentation. */
+   /* MediaTek MT6991 (Dimensity 9400) / MT6989 (Dimensity 9300) map GPU memory
+    * group 6 (GPU_ONLY_PBHA) to the SoC System Level Cache (SLC) via MediaTek
+    * MGM.  Only auto-enable group 6 on MediaTek platforms so other Mali-G925 /
+    * G720 SoCs (e.g. Xring O1) stay on the standard memory group 0 by default;
+    * PANVK_KBASE_MEM_GROUP=0..15 overrides on any platform. */
    const char *mem_group_env = getenv("PANVK_KBASE_MEM_GROUP");
    if (mem_group_env && *mem_group_env) {
       long v = strtol(mem_group_env, NULL, 0);
       dev->gpu_mem_group = (v >= 0 && v <= 15) ? (uint8_t)v : 0;
    } else if (is_csf &&
               (pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) ||
-               pan_prod_id(props.gpu_id) == PAN_PROD_ID(12, 8, 0))) {
+               pan_prod_id(props.gpu_id) == PAN_PROD_ID(12, 8, 0)) &&
+              kbase_is_mtk_platform()) {
       if (access("/sys/devices/platform/mgm", F_OK) == 0) {
          dev->gpu_mem_group = 6;
       } else {
@@ -1221,17 +1250,20 @@ kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
-   const uint32_t prod_id = pan_prod_id(dev->props.gpu_id);
-   const bool supported_gpu =
-      prod_id == PAN_PROD_ID(13, 8, 0) ||
-      prod_id == PAN_PROD_ID(12, 8, 0);
-   return kbase_kmod_is_csf(dev) &&
-          dev->driver.version.major == 1 && dev->driver.version.minor >= 18 &&
-          supported_gpu &&
-          dev->props.gpu_variant == 4 &&
-          util_bitcount64(dev->props.shader_present) == 12 &&
-          (dev->props.gpu_features & (1ull << 2)) &&
-          MMU_FEATURES_VA_BITS(dev->props.mmu_features) == 48;
+   if (!dev || !kbase_kmod_is_csf(dev))
+      return false;
+   if (dev->driver.version.major != 1 || dev->driver.version.minor < 18)
+      return false;
+   if (pan_arch(dev->props.gpu_id) < 10)
+      return false;
+   const unsigned core_count = util_bitcount64(dev->props.shader_present);
+   if (!core_count)
+      return false;
+   const unsigned va_bits = MMU_FEATURES_VA_BITS(dev->props.mmu_features);
+   if (va_bits < 40 || va_bits > 48)
+      return false;
+   return pan_get_model(dev->props.gpu_id, dev->props.gpu_variant,
+                        core_count, dev->props.gpu_features) != NULL;
 }
 
 struct pan_kmod_dev *

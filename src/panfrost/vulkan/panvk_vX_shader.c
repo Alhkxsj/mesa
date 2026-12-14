@@ -552,7 +552,7 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 
    assert(pdev->kmod.dev->props.shader_present != 0);
    uint64_t core_max_id =
-      util_last_bit(pdev->kmod.dev->props.shader_present) - 1;
+      util_last_bit64(pdev->kmod.dev->props.shader_present) - 1;
    NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_core_max_id_arm,
             core_max_id);
 

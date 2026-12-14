@@ -11,10 +11,13 @@
 #include "panvk_kbase_sync.h"
 #include "panvk_kbase_timeline.h"
 #include "kmod/kbase_kmod.h"
+#include "util/bitscan.h"
+#include "util/log.h"
 #include "vk_alloc.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -135,20 +138,35 @@ panvk_kbase_open_device(const char *path, const struct pan_kmod_allocator *alloc
                         struct pan_kmod_dev **out)
 {
    *out = NULL;
-   if (!path || !valid_device_path(path))
+   if (!path || !valid_device_path(path)) {
+      mesa_logw("panvk/kbase: invalid device path '%s'", path ? path : "(null)");
       return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
    int fd = open(path, O_RDWR | O_CLOEXEC);
-   if (fd < 0)
+   if (fd < 0) {
+      mesa_logw("panvk/kbase: failed to open %s: %s", path, strerror(errno));
       return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
    struct pan_kmod_dev *dev = kbase_kmod_ops.dev_create(
       fd, PAN_KMOD_DEV_FLAG_OWNS_FD, allocator);
    if (!dev) {
       int error = errno;
       close(fd);
+      if (error != -ENOMEM)
+         mesa_logw("panvk/kbase: kbase_kmod dev_create(%s) failed: %s", path,
+                   strerror(error > 0 ? error : -error));
       errno = error;
       return panvk_catch_indirect_alloc_failure(VK_ERROR_INCOMPATIBLE_DRIVER);
    }
    if (!kbase_kmod_supports_panvk(dev)) {
+      mesa_logw("panvk/kbase: rejecting %s (uapi=%u.%u gpu_id=%#" PRIx64
+                " variant=%#x cores=%u shader_present=%#" PRIx64
+                " gpu_features=%#" PRIx64 " va_bits=%u)",
+                path, dev->driver.version.major, dev->driver.version.minor,
+                dev->props.gpu_id, dev->props.gpu_variant,
+                util_bitcount64(dev->props.shader_present),
+                dev->props.shader_present, dev->props.gpu_features,
+                MMU_FEATURES_VA_BITS(dev->props.mmu_features));
       pan_kmod_dev_destroy(dev);
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    }
