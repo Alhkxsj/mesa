@@ -608,13 +608,8 @@ panvk_fs_stats_active(const struct panvk_cmd_buffer *cmdbuf)
 }
 
 static const struct panvk_shader_variant *
-get_fs_variant(struct panvk_cmd_buffer *cmdbuf)
+get_fs_variant_slow(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (!cached_fs_required(&cmdbuf->state.gfx,
-                           &cmdbuf->vk.dynamic_graphics_state,
-                           cmdbuf->state.gfx.fs.required))
-      return NULL;
-
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_shader *shader =
       (struct panvk_shader *)cmdbuf->state.gfx.fs.shader;
@@ -642,6 +637,22 @@ get_fs_variant(struct panvk_cmd_buffer *cmdbuf)
       return stats;
    }
 
+   return shader ? panvk_shader_hw_variant(shader) : NULL;
+}
+
+static inline const struct panvk_shader_variant *
+get_fs_variant(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(!cached_fs_required(&cmdbuf->state.gfx,
+                                    &cmdbuf->vk.dynamic_graphics_state,
+                                    cmdbuf->state.gfx.fs.required)))
+      return NULL;
+
+   if (unlikely(cmdbuf->vk.dynamic_graphics_state.ds.depth.bounds_test.enable ||
+                cmdbuf->state.gfx.fs.stats_active))
+      return get_fs_variant_slow(cmdbuf);
+
+   const struct panvk_shader *shader = cmdbuf->state.gfx.fs.shader;
    return shader ? panvk_shader_hw_variant(shader) : NULL;
 }
 
@@ -2567,6 +2578,9 @@ static void
 prepare_fs(struct panvk_cmd_buffer *cmdbuf,
            const struct panvk_shader_variant *fs)
 {
+   if (fs && (fs->info.writes_global || fs->info.tls_size > 0))
+      cmdbuf->state.frag_lsc_dirty = true;
+
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
@@ -3588,6 +3602,9 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *vs = get_rast_vs(cmdbuf);
    const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
    ASSERTED bool idvs = vs->info.vs.idvs;
+
+   if (vs->info.writes_global || vs->info.tls_size > 0)
+      cmdbuf->state.vt_writes_global = true;
    VkResult result;
 
    assert(vs);
@@ -9887,6 +9904,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   if (resuming)
+      cmdbuf->state.frag_lsc_dirty = true;
 
    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
 

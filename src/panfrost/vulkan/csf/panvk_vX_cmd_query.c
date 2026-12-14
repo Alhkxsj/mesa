@@ -354,6 +354,10 @@ panvk_cmd_reset_timestamp_queries(struct panvk_cmd_buffer *cmd,
                                   struct panvk_query_pool *pool,
                                   uint32_t first_query, uint32_t query_count)
 {
+   /* Timestamp reset emits cs_store64() loops on VT with no barrier to
+    * FRAGMENT/COMPUTE, so VT must clean L2 at submit end. */
+   cmd->state.vt_has_unwaited_writes = true;
+
    for (int sq = 0; sq < PANVK_SUBQUEUE_COUNT; ++sq) {
       struct cs_builder *b = panvk_get_cs_builder(cmd, sq);
 

@@ -337,7 +337,8 @@ kbase_csf_queue_create_in_group(struct kbase_csf_context *ctx,
 {
    assert(group == &fixture_group);
    assert(csi_index == fixture.queue_count);
-   return kbase_csf_queue_create(ctx, ring_size, priority);
+   assert(priority == 8);
+   return kbase_csf_queue_create(ctx, ring_size, 1);
 }
 
 int
@@ -435,7 +436,7 @@ kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
    (void)vm;
    (void)with_buf_desc;
    assert(dev == &fixture.kdev && fixture.jit_calls == 2);
-   assert(chunk_size == 2 * 1024 * 1024 && initial_chunks == 1 && max_chunks == 552);
+   assert(chunk_size == 2 * 1024 * 1024 && initial_chunks == 4 && max_chunks == 552);
    assert(target_in_flight == UINT16_MAX && group == 0);
    if (!acquire())
       return NULL;

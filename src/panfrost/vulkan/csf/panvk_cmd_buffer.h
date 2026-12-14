@@ -641,7 +641,12 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool contains_event_waits;
+      bool skip_vt_clean;
+      bool vt_writes_global;
+      bool vt_has_unwaited_writes;
+      bool frag_lsc_dirty;
       uint8_t work_subqueues;
+      uint32_t final_sync_points[PANVK_SUBQUEUE_COUNT];
       uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
       uint8_t barrier_ro_l1_dirty;
       uint8_t barrier_push_ubo_dirty;

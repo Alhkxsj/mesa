@@ -116,6 +116,7 @@ struct panvk_device {
       simple_mtx_t event_lock;
       struct list_head event_queues;
       bool event_scheduler_initialized;
+      bool has_events;
    } kbase;
 #endif
 
