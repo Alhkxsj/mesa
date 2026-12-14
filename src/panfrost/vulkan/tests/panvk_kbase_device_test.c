@@ -387,6 +387,17 @@ test_policy(void)
       .EXT_multi_draw = true,
       .EXT_transform_feedback = true,
       .EXT_image_drm_format_modifier = true,
+      .KHR_swapchain = true,
+      .KHR_swapchain_mutable_format = true,
+      .KHR_swapchain_maintenance1 = true,
+      .EXT_swapchain_maintenance1 = true,
+      .KHR_incremental_present = true,
+      .KHR_present_id = true,
+      .KHR_present_id2 = true,
+      .KHR_present_wait = true,
+      .KHR_present_wait2 = true,
+      .EXT_hdr_metadata = true,
+      .EXT_present_timing = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore = true,
@@ -660,6 +671,13 @@ test_policy(void)
       .shaderCoreBuiltins = true,
       .schedulingControls = true,
       .shaderIntegerFunctions2 = true,
+      .presentId = true,
+      .presentId2 = true,
+      .presentWait = true,
+      .presentWait2 = true,
+      .swapchainMaintenance1 = true,
+      .presentTiming = true,
+      .presentAtRelativeTime = true,
    };
    assert(!memcmp(&features, &kbase_features, sizeof(features)));
    assert(!features.vertexPipelineStoresAndAtomics &&
@@ -805,6 +823,24 @@ test_policy(void)
           !features10.synchronization2 && !features10.dynamicRendering &&
           !features10.vulkanMemoryModel && !features10.descriptorIndexing);
    unsetenv("PANVK_KBASE_EXPERIMENT");
+
+   /* WSI mode toggles: native is default; PANVK_KBASE_WSI_NATIVE=0 withdraws
+    * swapchain extensions and features; PANVK_KBASE_WSI_SW=1 opts into SW. */
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(!ext.KHR_swapchain && !ext.KHR_swapchain_maintenance1 &&
+          !ext.KHR_present_id && !features.presentId &&
+          !features.swapchainMaintenance1);
+   setenv("PANVK_KBASE_WSI_SW", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW);
+   setenv("PANVK_KBASE_WSI_NATIVE", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   unsetenv("PANVK_KBASE_WSI_SW");
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
 }
 
 int

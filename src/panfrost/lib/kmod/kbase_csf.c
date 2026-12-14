@@ -39,6 +39,10 @@ struct kbase_csf_context {
    atomic_uint refs;
    atomic_bool cancelled;
    atomic_bool lost;
+   /* Set once the kernel rejected the 112-byte CS_QUEUE_GROUP_CREATE with
+    * ENOTTY, so later groups go straight to the _1_18 layout instead of
+    * re-probing (and spamming dmesg) on every creation. */
+   atomic_bool csg_create_112_unsupported;
    atomic_uint_least64_t last_status_poll_ns;
    mtx_t lock;
    mtx_t reader_lock;
@@ -575,7 +579,9 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
     * vendor kernel ignores the tail, and enabling fault reporting would be a
     * separate behaviour change).  Fall back to _1_18 when the kernel does not
     * know the new request, so the OOM flag is never silently dropped. */
-   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25)) {
+   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25) &&
+       !atomic_load_explicit(&ctx->csg_create_112_unsupported,
+                             memory_order_relaxed)) {
       union kbase_ioctl_cs_queue_group_create req = {
          .in = {
             .tiler_mask = 1,
@@ -608,6 +614,8 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
          errno = error;
          return NULL;
       }
+      atomic_store_explicit(&ctx->csg_create_112_unsupported, true,
+                            memory_order_relaxed);
    }
    if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
       union kbase_ioctl_cs_queue_group_create_1_18 req = {

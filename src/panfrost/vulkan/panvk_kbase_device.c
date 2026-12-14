@@ -105,6 +105,30 @@ panvk_kbase_heap_buf_desc_enabled(void)
 }
 
 static bool
+kbase_env_flag(const char *name)
+{
+   const char *option = getenv(name);
+   return option && strcmp(option, "0") != 0;
+}
+
+enum panvk_kbase_wsi_mode
+panvk_kbase_wsi_mode(void)
+{
+   /* Native dma-heap WSI is the default so physical-device WSI entry points
+    * always stay in lock-step with the VK_KHR_surface extensions advertised at
+    * instance level.  PANVK_KBASE_WSI_NATIVE=1 takes precedence over
+    * PANVK_KBASE_WSI_SW=1; PANVK_KBASE_WSI_NATIVE=0 explicitly disables WSI
+    * unless PANVK_KBASE_WSI_SW=1 is set. */
+   if (kbase_env_flag("PANVK_KBASE_WSI_NATIVE"))
+      return PANVK_KBASE_WSI_NATIVE;
+   if (kbase_env_flag("PANVK_KBASE_WSI_SW"))
+      return PANVK_KBASE_WSI_SW;
+   if (getenv("PANVK_KBASE_WSI_NATIVE"))
+      return PANVK_KBASE_WSI_DISABLED;
+   return PANVK_KBASE_WSI_NATIVE;
+}
+
+static bool
 valid_device_path(const char *path)
 {
    static const char prefix[] = "/dev/mali";
@@ -208,8 +232,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
    const bool api12 = !rollback_1_0 && !rollback_1_1;
    const bool api13 = api12 && !rollback_1_2;
    const bool api14 = api13 && !rollback_1_3;
-   const bool wsi_enabled = getenv("PANVK_KBASE_WSI_SW") != NULL ||
-                            getenv("PANVK_KBASE_WSI_NATIVE") != NULL;
+   const bool wsi_enabled = panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
 
    if (extensions) {
       *extensions = (struct vk_device_extension_table){0};

@@ -17,6 +17,7 @@ struct cs_load_store_tracker;
 #ifdef HAVE_PAN_KMOD_KBASE
 struct kbase_csf_group;
 struct kbase_csf_queue;
+struct kbase_csf_kcpu;
 struct kbase_kmod_heap;
 #endif
 
@@ -128,6 +129,8 @@ struct panfrost_csf_context {
    bool kbase_dvs_enabled;
    uint64_t kbase_last_target;
    uint32_t kbase_last_flush_id;
+   struct kbase_csf_kcpu *kbase_kcpu;
+   bool kbase_kcpu_failed;
 #endif
 };
 

@@ -2818,6 +2818,12 @@ GENX(csf_cleanup_context)(struct panfrost_context *ctx)
          ctx->csf.kbase_queue = NULL;
       }
 
+      if (ctx->csf.kbase_kcpu) {
+         kbase_csf_kcpu_destroy(ctx->csf.kbase_kcpu);
+         ctx->csf.kbase_kcpu = NULL;
+      }
+      ctx->csf.kbase_kcpu_failed = false;
+
       if (ctx->csf.kbase_group) {
          kbase_csf_group_unref(ctx->csf.kbase_group);
          ctx->csf.kbase_group = NULL;

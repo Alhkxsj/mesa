@@ -537,7 +537,18 @@ panfrost_resource_get_param(struct pipe_screen *pscreen,
 static void
 panfrost_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
 {
-   /* TODO */
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct panfrost_context *ctx = pan_context(pctx);
+   struct panfrost_resource *pres = pan_resource(prsc);
+
+   /* Remember the presented back buffer so the end-of-frame flush can attach
+    * an async sync_file to its dma-buf. */
+   if (panfrost_is_kbase(pan_device(pctx->screen)) && pres->bo) {
+      panfrost_bo_reference(pres->bo);
+      panfrost_bo_unreference(ctx->kbase_present_bo);
+      ctx->kbase_present_bo = pres->bo;
+   }
+#endif
 }
 
 static inline bool
@@ -931,6 +942,11 @@ panfrost_resource_init_afbc_headers(struct panfrost_resource *pres)
          }
       }
    }
+
+   /* Flush CPU-zeroed AFBC headers for non-IO-coherent kbase/dma-heap BOs. */
+   panfrost_bo_kbase_cache_sync(pres->bo, 0, panfrost_bo_size(pres->bo),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+
    return 0;
 }
 

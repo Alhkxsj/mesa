@@ -102,6 +102,8 @@ static uint64_t last_heap_len;
 static uint64_t import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA |
                                       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 static bool fail_mem_import;
+static uint64_t import_reject_flags_mask;
+static uint64_t last_import_in_flags;
 static bool import_zero_pages;
 static bool fail_alias_mmap;
 static bool fail_alias_unmap;
@@ -211,6 +213,8 @@ reset_fake(void)
    unexpected_calls = 0;
    reject_csf = reject_jm = fail_set_flags = fail_tracking_mmap = false;
    fail_bo_mmap = fail_exec_init = fail_mem_alloc = large_props = malformed_props = false;
+   import_reject_flags_mask = 0;
+   last_import_in_flags = 0;
    csf = true;
    version_major = 1;
    version_minor = 9;
@@ -396,8 +400,13 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       check(req->in.phandle);
       check(*(const int *)(uintptr_t)req->in.phandle >= 0);
       mem_import_calls++;
+      last_import_in_flags = req->in.flags;
       if (fail_mem_import) {
          errno = ENOMEM;
+         return -1;
+      }
+      if (import_reject_flags_mask && (req->in.flags & import_reject_flags_mask)) {
+         errno = EINVAL;
          return -1;
       }
       req->out.flags = import_output_flags;
@@ -1150,6 +1159,30 @@ test_import(void)
    check(mem_free_calls == 1);
    /* No CPU mapping was ever created, so there is nothing to munmap. */
    check(munmap_calls == 0);
+   pan_kmod_dev_destroy(dev);
+
+   /* Vendor kernels that reject SYNC_ON_MAP_UNMAP or COHERENT_LOCAL with EINVAL
+    * step down to plain GPU_RD|GPU_WR; non-EINVAL failures do not retry. */
+   reset_fake();
+   dev = create_device(0);
+   check(dev != NULL);
+   import_reject_flags_mask =
+      BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP | BASE_MEM_COHERENT_LOCAL;
+   struct pan_kmod_bo *fallback = pan_kmod_bo_import(dev, IMPORT_FD);
+   check(fallback != NULL);
+   check(mem_import_calls == 3);
+   check(last_import_in_flags == (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR));
+   check(kbase_kmod_bo_dmabuf_fd(fallback) == -1);
+   pan_kmod_bo_put(fallback);
+   pan_kmod_dev_destroy(dev);
+
+   reset_fake();
+   dev = create_device(0);
+   check(dev != NULL);
+   fail_mem_import = true;
+   check(pan_kmod_bo_import(dev, IMPORT_FD) == NULL && errno == ENOMEM);
+   check(mem_import_calls == 1);
+   pan_kmod_dev_destroy(dev);
 }
 
 static void

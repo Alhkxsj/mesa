@@ -979,18 +979,31 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
     * argument, so the kbase backend carries this flag itself.  UNCACHED_GPU
     * stays out of the default path; it is a stage-3 experiment.
     */
-   const uint64_t import_flags =
-      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-      BASE_MEM_COHERENT_LOCAL |
-      BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP;
-   union kbase_ioctl_mem_import req = {
-      .in = {
-         .flags = import_flags,
-         .phandle = (uintptr_t)&handle_fd,
-         .type = BASE_MEM_IMPORT_TYPE_UMM,
-      },
+   /* Some vendor kbase kernels (other SoCs / gralloc stacks) reject
+    * SYNC_ON_MAP_UNMAP or COHERENT_LOCAL on UMM imports with EINVAL.  Step
+    * down to progressively plainer flag sets before giving up; any other
+    * errno is a real failure. */
+   static const uint64_t import_flag_sets[] = {
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL |
+         BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
    };
-   if (ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req))
+   union kbase_ioctl_mem_import req;
+   int import_ret = -1;
+   for (unsigned i = 0; i < ARRAY_SIZE(import_flag_sets); i++) {
+      req = (union kbase_ioctl_mem_import){
+         .in = {
+            .flags = import_flag_sets[i],
+            .phandle = (uintptr_t)&handle_fd,
+            .type = BASE_MEM_IMPORT_TYPE_UMM,
+         },
+      };
+      import_ret = ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req);
+      if (import_ret == 0 || errno != EINVAL)
+         break;
+   }
+   if (import_ret)
       goto error;
 
    uint64_t cookie = req.out.gpu_va;
@@ -1306,6 +1319,14 @@ kbase_kmod_bo_gpu_va(struct pan_kmod_bo *bo)
    if (!bo || bo->dev->ops != &kbase_kmod_ops)
       return 0;
    return container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+}
+
+int
+kbase_kmod_bo_dmabuf_fd(struct pan_kmod_bo *bo)
+{
+   if (!bo || bo->dev->ops != &kbase_kmod_ops)
+      return -1;
+   return container_of(bo, struct kbase_kmod_bo, base)->dmabuf_fd;
 }
 
 /* Cache maintenance on a BO.

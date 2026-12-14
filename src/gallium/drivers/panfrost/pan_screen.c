@@ -687,6 +687,11 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    struct panfrost_device *dev = &screen->dev;
 
+   /* Exportable kbase BOs come from /dev/dma_heap, so dma-buf import and
+    * export work even though /dev/mali0 is not a DRM node. */
+   if (panfrost_is_kbase(dev))
+      caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+
    /* Our GL 3.x implementation is WIP */
    bool is_gl3 = dev->debug & PAN_DBG_GL3;
 

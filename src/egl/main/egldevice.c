@@ -499,7 +499,7 @@ _eglQueryDevicesEXT(EGLint max_devices, _EGLDevice **devices,
    num_devs = _eglDeviceRefreshList();
    devs = _eglGlobal.DeviceList;
 
-#ifdef HAVE_SWRAST
+#if defined(HAVE_SWRAST) || defined(HAVE_ZINK)
    swrast = devs;
 #else
    swrast = NULL;

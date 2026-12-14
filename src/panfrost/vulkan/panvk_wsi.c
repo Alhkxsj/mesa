@@ -18,6 +18,7 @@
 #include "panvk_wsi.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
+#include "panvk_kbase_device.h"
 
 #include "vk_util.h"
 #include "wsi_common.h"
@@ -245,12 +246,11 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
       to_panvk_instance(physical_device->vk.instance);
    VkResult result;
 
-   /* Software presentation is opt-in via PANVK_KBASE_WSI_SW.
-    * PANVK_KBASE_WSI_NATIVE selects the native X11/DRI3 path instead, which
-    * relies on the dma-heap export path. */
+   /* Software presentation is opt-in via PANVK_KBASE_WSI_SW=1; native dma-heap
+    * WSI is the default on kbase (see panvk_kbase_wsi_mode()). */
    const bool sw_device =
-      getenv("PANVK_KBASE_WSI_SW") != NULL &&
-      getenv("PANVK_KBASE_WSI_NATIVE") == NULL;
+      panvk_physical_device_uses_kbase(physical_device) &&
+      panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW;
 
    /* Termux:X11 and Winlator present raw dma-buf FDs through the DRI3
     * PixmapFromBuffers request with a private modifier (1274) and do not

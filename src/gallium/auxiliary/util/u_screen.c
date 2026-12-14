@@ -34,7 +34,24 @@
 #include "util/macros.h"
 
 #ifdef HAVE_LIBDRM
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <xf86drm.h>
+
+#ifndef DRM_MAJOR
+#define DRM_MAJOR 226
+#endif
+
+static bool
+u_screen_fd_is_drm_node(int fd)
+{
+   struct stat st;
+
+   if (fstat(fd, &st) == -1 || !S_ISCHR(st.st_mode))
+      return false;
+
+   return major(st.st_rdev) == DRM_MAJOR;
+}
 #endif
 
 void
@@ -179,7 +196,11 @@ u_init_pipe_screen_caps(struct pipe_screen *pscreen, int accel)
    if (pscreen->get_screen_fd) {
       uint64_t cap;
       int fd = pscreen->get_screen_fd(pscreen);
-      if (fd != -1 && (drmGetCap(fd, DRM_CAP_PRIME, &cap) == 0))
+      /* Only query DRM_CAP_PRIME on real DRM device nodes; non-DRM winsys fds
+       * such as /dev/mali0 do not implement DRM_IOCTL_GET_CAP and spam dmesg
+       * with "Unknown ioctl" messages. */
+      if (fd != -1 && u_screen_fd_is_drm_node(fd) &&
+          (drmGetCap(fd, DRM_CAP_PRIME, &cap) == 0))
          caps->dmabuf = cap;
    }
 #endif

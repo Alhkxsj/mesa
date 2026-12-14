@@ -22,6 +22,7 @@
 
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
 #include "util/os_time.h"
 #endif
 
@@ -582,6 +583,17 @@ panfrost_bo_export(struct panfrost_bo *bo)
 
    return ret;
 }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+int
+panfrost_bo_kbase_dmabuf_fd(struct panfrost_bo *bo)
+{
+   if (!bo || !panfrost_is_kbase(bo->dev))
+      return -1;
+
+   return kbase_kmod_bo_dmabuf_fd(bo->kmod_bo);
+}
+#endif
 
 struct panfrost_bo *
 panfrost_bo_from_kmod_bo(struct panfrost_device *dev,

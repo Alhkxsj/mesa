@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 
 #include "pan_bo.h"
@@ -33,8 +34,11 @@
 #include "compiler/nir/nir_serialize.h"
 #include "kmod/pan_kmod.h"
 #ifdef HAVE_PAN_KMOD_KBASE
+#include "drm-uapi/dma-buf.h"
 #include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
 #include "panvk_kbase_dvfs.h"
+#include "util/u_debug.h"
 #endif
 #include "decode.h"
 #include "pan_blitter.h"
@@ -59,6 +63,97 @@ panfrost_writes_point_size(struct panfrost_context *ctx)
 
 /* The entire frame is in memory -- send it off to the kernel! */
 
+#ifdef HAVE_PAN_KMOD_KBASE
+static struct {
+   uint64_t async_ok;
+   uint64_t fallback_cpu_wait;
+   bool reported;
+} kbase_sync_stats;
+
+static void
+panfrost_kbase_log_sync(void)
+{
+   if (!debug_get_bool_option("PANFROST_KBASE_LOG_SYNC", false))
+      return;
+
+   if (__atomic_exchange_n(&kbase_sync_stats.reported, true, __ATOMIC_RELAXED))
+      return;
+
+   mesa_logi("panfrost: kbase async sync_file: async_ok=%" PRIu64
+             " fallback_cpu_wait=%" PRIu64 "\n",
+             __atomic_load_n(&kbase_sync_stats.async_ok, __ATOMIC_RELAXED),
+             __atomic_load_n(&kbase_sync_stats.fallback_cpu_wait,
+                             __ATOMIC_RELAXED));
+}
+
+static void
+panfrost_kbase_cpu_wait(struct panfrost_context *ctx)
+{
+   int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                             &ctx->csf.kbase_last_target, UINT64_MAX);
+   if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
+      mesa_loge("panfrost: kbase swap wait failed (ret=%d, errno=%d)\n",
+                wret, errno);
+}
+
+/* Enqueue a CQS wait on the queue's seqno cell followed by a KCPU fence
+ * signal and attach the resulting sync_file to the dma-buf backing `bo`, so
+ * implicit dma-buf synchronization lets the compositor wait without stalling
+ * the CPU.  Returns false if the caller should fall back to a CPU wait. */
+static bool
+panfrost_kbase_async_sync(struct panfrost_context *ctx,
+                          struct panfrost_device *dev, struct panfrost_bo *bo)
+{
+   uint64_t seqno_va = kbase_csf_queue_seqno_va(ctx->csf.kbase_queue);
+   int dmabuf_fd = panfrost_bo_kbase_dmabuf_fd(bo);
+   int sync_fd = -1;
+
+   if (!seqno_va || (seqno_va & 15) || dmabuf_fd < 0 || !dev->kmod.kbase_csf)
+      return false;
+
+   if (!ctx->csf.kbase_kcpu && !ctx->csf.kbase_kcpu_failed) {
+      ctx->csf.kbase_kcpu = kbase_csf_kcpu_create(dev->kmod.kbase_csf);
+      if (!ctx->csf.kbase_kcpu)
+         ctx->csf.kbase_kcpu_failed = true;
+   }
+
+   if (!ctx->csf.kbase_kcpu)
+      return false;
+
+   struct base_cqs_wait_operation_info obj = {
+      .addr = seqno_va,
+      .val = ctx->csf.kbase_last_target - 1,
+      .operation = BASEP_CQS_WAIT_OPERATION_GT,
+      .data_type = BASEP_CQS_DATA_TYPE_U64,
+   };
+   struct base_kcpu_command command = {
+      .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+      .info.cqs_wait_operation = {
+         .objs = (uint64_t)(uintptr_t)&obj,
+         .nr_objs = 1,
+      },
+   };
+
+   if (kbase_csf_kcpu_enqueue(ctx->csf.kbase_kcpu, &command))
+      return false;
+
+   if (kbase_csf_kcpu_fence_signal(ctx->csf.kbase_kcpu, &sync_fd)) {
+      if (sync_fd >= 0)
+         close(sync_fd);
+      return false;
+   }
+
+   struct dma_buf_import_sync_file import = {
+      .flags = DMA_BUF_SYNC_RW,
+      .fd = sync_fd,
+   };
+   int ret = pan_kmod_ioctl(dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
+   close(sync_fd);
+
+   return ret == 0;
+}
+#endif
+
 void
 panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                unsigned flags)
@@ -70,6 +165,30 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 
    /* Submit all pending jobs */
    panfrost_flush_all_batches(ctx, "Gallium flush");
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME) &&
+       ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
+       !debug_get_bool_option("PANFROST_KBASE_NO_SWAP_WAIT", false)) {
+      bool synced = false;
+
+      if (!debug_get_bool_option("PANFROST_KBASE_SYNC_WAIT", false) &&
+          ctx->kbase_present_bo)
+         synced = panfrost_kbase_async_sync(ctx, dev, ctx->kbase_present_bo);
+
+      if (synced) {
+         __atomic_fetch_add(&kbase_sync_stats.async_ok, 1, __ATOMIC_RELAXED);
+      } else {
+         __atomic_fetch_add(&kbase_sync_stats.fallback_cpu_wait, 1,
+                            __ATOMIC_RELAXED);
+         panfrost_kbase_cpu_wait(ctx);
+      }
+
+      panfrost_kbase_log_sync();
+      panfrost_bo_unreference(ctx->kbase_present_bo);
+      ctx->kbase_present_bo = NULL;
+   }
+#endif
 
    if (fence) {
       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
@@ -655,6 +774,11 @@ panfrost_destroy(struct pipe_context *pipe)
       close(panfrost->in_sync_fd);
       panfrost->in_sync_fd = -1;
    }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   panfrost_bo_unreference(panfrost->kbase_present_bo);
+   panfrost->kbase_present_bo = NULL;
+#endif
 
    if (!panfrost_is_kbase(dev))
       pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);

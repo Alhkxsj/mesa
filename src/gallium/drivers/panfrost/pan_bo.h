@@ -128,6 +128,9 @@ struct panfrost_bo *panfrost_bo_create(struct panfrost_device *dev, size_t size,
 int panfrost_bo_mmap(struct panfrost_bo *bo);
 struct panfrost_bo *panfrost_bo_import(struct panfrost_device *dev, int fd);
 int panfrost_bo_export(struct panfrost_bo *bo);
+#ifdef HAVE_PAN_KMOD_KBASE
+int panfrost_bo_kbase_dmabuf_fd(struct panfrost_bo *bo);
+#endif
 void panfrost_bo_cache_evict_all(struct panfrost_device *dev);
 
 const char *panfrost_bo_replace_label(struct panfrost_bo *bo, const char *label,

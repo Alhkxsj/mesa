@@ -1789,6 +1789,8 @@ try_damage_buffer(struct dri2_egl_surface *dri2_surf, const EGLint *rects,
    return EGL_TRUE;
 }
 
+static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
+
 static int
 throttle(struct dri2_egl_display *dri2_dpy,
          struct dri2_egl_surface *dri2_surf)
@@ -1920,8 +1922,12 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
    /* If we're not waiting for a frame callback then we'll at least throttle
     * to a sync callback so that we always give a chance for the compositor to
     * handle the commit and send a release event before checking for a free
-    * buffer */
-   if (dri2_surf->throttle_callback == NULL) {
+    * buffer.  On kbase Panfrost with SwapInterval == 0, the frame is already
+    * published with an async sync_file on the dma-buf, so skip the forced
+    * wl_display_sync round-trip and let wait_for_free_buffer() bound swaps. */
+   if (dri2_surf->throttle_callback == NULL &&
+       !(dri2_surf->base.SwapInterval == 0 &&
+         dri2_wl_has_kbase_panfrost(NULL))) {
       dri2_surf->throttle_callback = wl_display_sync(dri2_surf->wl_dpy_wrapper);
       wl_callback_add_listener(dri2_surf->throttle_callback, &throttle_listener,
                                dri2_surf);
@@ -2597,6 +2603,29 @@ dri2_wl_add_configs_for_visuals(_EGLDisplay *disp)
    }
 }
 
+/* Native Panfrost over vendor mali_kbase (/dev/mali0): no renderD* node exists,
+ * so neither dma-buf feedback nor wl_drm can supply a DRM fd.  When explicitly
+ * requested via PANFROST_KBASE_DEVICE/PANVK_KBASE_DEVICE with
+ * MESA_LOADER_DRIVER_OVERRIDE=panfrost, open the kbase node directly and
+ * present zero-copy via zwp_linux_dmabuf_v1. */
+static bool
+dri2_wl_has_kbase_panfrost(const char **out_dev)
+{
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      return false;
+
+   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+   if (!override || strcmp(override, "panfrost") != 0)
+      return false;
+
+   if (out_dev)
+      *out_dev = kbase_dev;
+   return true;
+}
+
 static bool
 dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
 {
@@ -2625,6 +2654,9 @@ dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
    /* We couldn't retrieve a render node from the dma-buf feedback (or the
     * feedback was not advertised at all), so we must fallback to wl_drm. */
    if (dri2_dpy->fd_render_gpu == -1) {
+      if (dri2_dpy->wl_dmabuf && dri2_wl_has_kbase_panfrost(NULL))
+         return true;
+
       /* wl_drm not advertised by compositor, so can't continue */
       if (dri2_dpy->wl_drm_name == 0)
          return false;
@@ -2683,7 +2715,33 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (!dri2_initialize_wayland_drm_extensions(dri2_dpy))
       goto cleanup;
 
-   if (dri2_dpy->fd_render_gpu >= 0) {
+   const char *kbase_dev = NULL;
+   bool kbase_panfrost = dri2_dpy->fd_render_gpu < 0 &&
+                         dri2_dpy->wl_dmabuf &&
+                         dri2_wl_has_kbase_panfrost(&kbase_dev);
+
+   if (kbase_panfrost) {
+      dri2_dpy->fd_render_gpu = open(kbase_dev, O_RDWR | O_CLOEXEC);
+      if (dri2_dpy->fd_render_gpu < 0) {
+         _eglLog(_EGL_WARNING, "wayland-egl: failed to open kbase device %s: %s",
+                 kbase_dev, strerror(errno));
+         _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to open kbase device");
+         goto cleanup;
+      }
+
+      /* Share render and display fd so get_back_bo() takes the zero-copy
+       * zwp_linux_dmabuf_v1 path instead of allocating a linear PRIME blit. */
+      dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+      dri2_dpy->is_render_node = false;
+      dri2_dpy->driver_name = strdup("panfrost");
+      free(dri2_dpy->device_name);
+      dri2_dpy->device_name = strdup(kbase_dev);
+      if (!dri2_dpy->driver_name || !dri2_dpy->device_name) {
+         _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to allocate kbase "
+                                  "driver/device name");
+         goto cleanup;
+      }
+   } else if (dri2_dpy->fd_render_gpu >= 0) {
       loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
                                    &dri2_dpy->fd_display_gpu);
 
@@ -2706,10 +2764,12 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
          drmGetNodeTypeFromFd(dri2_dpy->fd_render_gpu) == DRM_NODE_RENDER;
    }
 
-   if (disp->Options.Zink)
-      dri2_dpy->driver_name = strdup("zink");
-   else if (dri2_dpy->fd_render_gpu >= 0)
-      dri2_dpy->driver_name = loader_get_driver_for_fd(dri2_dpy->fd_render_gpu);
+   if (!kbase_panfrost) {
+      if (disp->Options.Zink)
+         dri2_dpy->driver_name = strdup("zink");
+      else if (dri2_dpy->fd_render_gpu >= 0)
+         dri2_dpy->driver_name = loader_get_driver_for_fd(dri2_dpy->fd_render_gpu);
+   }
    if (dri2_dpy->driver_name == NULL) {
       _eglError(EGL_BAD_ALLOC, "DRI2: failed to get driver name");
       goto cleanup;
@@ -2726,7 +2786,8 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (!dri2_create_screen(disp))
       goto cleanup;
 
-   if (!dri2_setup_device(disp, dri2_dpy->kopper && dri2_dpy->fd_render_gpu < 0)) {
+   if (!dri2_setup_device(disp, kbase_panfrost ||
+                          (dri2_dpy->kopper && dri2_dpy->fd_render_gpu < 0))) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       goto cleanup;
    }

@@ -25,6 +25,14 @@ enum panvk_kbase_selection {
    PANVK_KBASE_SELECTION_INVALID,
 };
 
+enum panvk_kbase_wsi_mode {
+   PANVK_KBASE_WSI_DISABLED,
+   PANVK_KBASE_WSI_SW,
+   PANVK_KBASE_WSI_NATIVE,
+};
+
+enum panvk_kbase_wsi_mode panvk_kbase_wsi_mode(void);
+
 enum panvk_kbase_selection panvk_kbase_select_device(
    const char *path, const char *restriction, char selected[PANVK_KBASE_PATH_SIZE]);
 VkResult panvk_kbase_open_device(const char *path,

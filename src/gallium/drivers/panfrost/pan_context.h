@@ -245,6 +245,12 @@ struct panfrost_context {
    int in_sync_fd;
    uint32_t in_sync_obj;
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* Presented back buffer recorded by panfrost_flush_resource() for attaching
+    * an async sync_file to its dma-buf during PIPE_FLUSH_END_OF_FRAME. */
+   struct panfrost_bo *kbase_present_bo;
+#endif
+
    union {
       struct panfrost_csf_context csf;
       struct panfrost_jm_context jm;
