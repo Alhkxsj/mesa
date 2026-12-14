@@ -1918,8 +1918,9 @@ mark_crc_valid_after_fragment(struct cs_builder *b,
 #if PAN_ARCH >= 11
 static void
 patch_crc_init(struct cs_builder *b, struct pan_fb_desc_info *fbd_info,
-               struct cs_index fbd_ptr_reg, uint64_t fb_size,
-               uint32_t fbd_stride, uint32_t enabled_layer_count)
+               uint32_t crc_clear_color_lo, struct cs_index fbd_ptr_reg,
+               uint64_t fb_size, uint32_t fbd_stride,
+               uint32_t enabled_layer_count)
 {
    struct pan_fb_crc_rt_info crc_info;
    if (!GENX(pan_fb_get_crc_rt_info)(fbd_info, &crc_info))
@@ -1931,21 +1932,21 @@ patch_crc_init(struct cs_builder *b, struct pan_fb_desc_info *fbd_info,
    struct cs_index clear_color_lo = cs_scratch_reg32(b, 6);
 
    const int crc_clear_color_lo_offset = fb_size + 2 * sizeof(uint32_t);
+   const uint32_t clear_color_lo_base = crc_clear_color_lo & ~PAN_CRC_INIT_MASK;
 
    cs_move64_to(b, header_addr, crc_info.header_addr);
    cs_load32_to(b, crc_init, header_addr, PAN_CRC_INIT_OFFSET);
 
    cs_move32_to(b, mask, PAN_CRC_INIT_MASK);
    cs_and32(b, crc_init, crc_init, mask);
-   cs_not32(b, mask, mask);
+   cs_move32_to(b, clear_color_lo, clear_color_lo_base);
+   cs_or32(b, clear_color_lo, clear_color_lo, crc_init);
 
    /* CRC reads and writes stay enabled; changing crc_init invalidates
-    * previously generated CRC values.
+    * previously generated CRC values. Using the CPU-known base avoids a
+    * redundant per-layer GPU load + SB_ID(LS) stall on the freshly emitted FBD.
     */
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
-      cs_load32_to(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
-      cs_and32(b, clear_color_lo, clear_color_lo, mask);
-      cs_or32(b, clear_color_lo, clear_color_lo, crc_init);
       cs_store32(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
 
       if (i + 1 < enabled_layer_count)
@@ -2055,6 +2056,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    uint32_t crc_rtd_flags = 0;
 #elif PAN_ARCH >= 11
    const bool has_crc_patch = render_needs_crc_patch(cmdbuf);
+   uint32_t crc_clear_color_lo = 0;
 #endif
    const bool copy_fbds =
       simul_use && (cmdbuf->state.gfx.render.tiler || has_crc_patch);
@@ -2159,6 +2161,14 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          crc_fbd_flags = fbd_word;
          crc_rtd_flags = rtd_word;
       }
+#elif PAN_ARCH >= 11
+      if (has_crc_patch) {
+         assert(has_zs_crc_ext);
+         uint32_t word = fb_descs.zs_crc->opaque[2];
+
+         assert(i == 0 || word == crc_clear_color_lo);
+         crc_clear_color_lo = word;
+      }
 #endif
    }
 
@@ -2252,7 +2262,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    }
 
    /* Wait for IR info push to complete */
-   cs_wait_slot(b, SB_ID(LS));
+   if (!cmdbuf_skips_gpu_heap_ops(cmdbuf))
+      cs_wait_slot(b, SB_ID(LS));
 
    if (copy_fbds) {
       struct cs_index cur_tiler = cs_reg64(b, PANVK_CS_REG_TILER_DESC_PTR);
@@ -2356,7 +2367,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
                             fbd_ptr_reg, fb_sz, fbd_sz, 1);
 #elif PAN_ARCH >= 11
             /* Patch CRC init for the copied descriptor. */
-            patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz, 1);
+            patch_crc_init(b, &fbd_info, crc_clear_color_lo, fbd_ptr_reg,
+                           fb_sz, fbd_sz, 1);
 #endif
             cs_flush_stores(b);
          }
@@ -2397,8 +2409,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          patch_crc_valid(b, &crc_info, crc_fbd_flags, crc_rtd_flags,
                          fbd_ptr_reg, fb_sz, fbd_sz, enabled_layer_count);
 #elif PAN_ARCH >= 11
-         patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz,
-                        enabled_layer_count);
+         patch_crc_init(b, &fbd_info, crc_clear_color_lo, fbd_ptr_reg, fb_sz,
+                        fbd_sz, enabled_layer_count);
 #endif
          cs_flush_stores(b);
       }
@@ -2588,6 +2600,7 @@ panvk_per_arch(cmd_emit_fau_push_ubos)(
     * using scratch regs 16..31 (non-overlapping with 0..13) to halve CSF
     * LOAD_MULTIPLE/STORE_MULTIPLE instructions and LS waits. */
 #if PAN_ARCH >= 12
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 48);
    const uint32_t burst_bytes = 64u;
    const uint32_t burst_reg_base = 16u;
 #else
@@ -2663,7 +2676,46 @@ panvk_per_arch(cmd_emit_fau_push_ubos)(
          /* Fast path: entire pushed span fits inside the bound UBO range. */
          cs_add_imm32(b, rem_size, buf_size, -(int32_t)end_bytes);
          cs_if(b, MALI_CS_CONDITION_GEQUAL, rem_size) {
-            for (uint32_t off = 0; off < total_bytes; off += burst_bytes) {
+            for (uint32_t off = 0; off < total_bytes; ) {
+#if PAN_ARCH >= 12
+               /* On v12+ (50 scratch regs: 0..13 bookkeeping, 16..31 burst0,
+                * 32..47 burst1), pipeline two back-to-back 64B cacheline loads
+                * behind one cs_flush_loads() to halve LS stall latency on >64B UBOs. */
+               if (off + burst_bytes < total_bytes) {
+                  const uint32_t c0 = burst_bytes;
+                  const uint32_t w0 = c0 / 4;
+                  const uint32_t c1 = MIN2(burst_bytes, total_bytes - (off + burst_bytes));
+                  const uint32_t w1 = c1 / 4;
+                  struct cs_index d0 = cs_scratch_reg_tuple(b, burst_reg_base, w0);
+                  struct cs_index d1 = cs_scratch_reg_tuple(b, burst_reg_base + 16u, w1);
+                  cs_load_to(b, d0, ubo_ptr, BITFIELD_MASK(w0),
+                             pu->ubo_offset + off);
+                  cs_load_to(b, d1, ubo_ptr, BITFIELD_MASK(w1),
+                             pu->ubo_offset + off + burst_bytes);
+                  cs_flush_loads(b);
+                  if (!wide_repeat) {
+                     for (uint32_t r = 0; r < repeat_count; r++) {
+                        int32_t roff = (int32_t)(r * repeat_stride + dst_base + off);
+                        cs_store(b, d0, fau_dst, BITFIELD_MASK(w0), roff);
+                        cs_store(b, d1, fau_dst, BITFIELD_MASK(w1),
+                                 roff + (int32_t)burst_bytes);
+                     }
+                  } else {
+                     for (uint32_t r = 0; r < repeat_count; r++) {
+                        cs_store(b, d0, fau_dst, BITFIELD_MASK(w0),
+                                 (int32_t)(dst_base + off));
+                        cs_store(b, d1, fau_dst, BITFIELD_MASK(w1),
+                                 (int32_t)(dst_base + off + burst_bytes));
+                        if (r + 1 < repeat_count)
+                           cs_add_imm64(b, fau_dst, fau_dst,
+                                        (int32_t)repeat_stride);
+                     }
+                     cs_move64_to(b, fau_dst, push_uniforms_gpu);
+                  }
+                  off += c0 + c1;
+                  continue;
+               }
+#endif
                uint32_t chunk = MIN2(burst_bytes, total_bytes - off);
                uint32_t nwords = chunk / 4;
                struct cs_index data =
@@ -2685,6 +2737,7 @@ panvk_per_arch(cmd_emit_fau_push_ubos)(
                   }
                   cs_move64_to(b, fau_dst, push_uniforms_gpu);
                }
+               off += chunk;
             }
          }
          if (dev->vk.enabled_features.robustBufferAccess) {
@@ -10698,6 +10751,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
          cs_move64_to(b, oq_syncobj, 0);
          cs_store64(b, oq_syncobj, cs_subqueue_ctx_reg(b),
                     offsetof(struct panvk_cs_subqueue_context, render.oq_chain));
+         cs_flush_stores(b);
 
          cs_single_link_list_for_each_from(b, oq_chain,
                                            struct panvk_cs_occlusion_query, node) {
@@ -10829,7 +10883,9 @@ panvk_per_arch(CmdEndRendering2KHR)(
          flush_tiling(cmdbuf);
          issue_fragment_jobs(cmdbuf);
 
-         handle_deferred_queries(cmdbuf);
+         if (cmdbuf->state.contains_timestamp_queries ||
+             (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))
+            handle_deferred_queries(cmdbuf);
       }
    } else if (!inherits_render_ctx(cmdbuf)) {
       /* If we're suspending the render pass and we didn't inherit the render

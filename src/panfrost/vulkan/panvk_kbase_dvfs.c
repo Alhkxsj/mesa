@@ -408,6 +408,7 @@ struct panvk_kbase_dvfs_state {
    uint64_t last_submit_ticks;
    uint64_t last_present_ticks;
    uint64_t ema_frame_us;
+   uint64_t notify_coalesce_ticks;
 
    /* Optional mali power_policy=always_on idle hysteresis (default off). */
    pthread_t power_thread;
@@ -470,6 +471,18 @@ kbase_dvfs_ticks_to_us(uint64_t ticks)
       return (uint64_t)(((__uint128_t)ticks * 1000000ull) / freq);
 #endif
    return ticks / 1000ull;
+}
+
+static uint64_t
+kbase_dvfs_us_to_ticks(uint64_t us)
+{
+#if defined(__aarch64__)
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   if (freq > 0)
+      return (uint64_t)(((__uint128_t)us * freq) / 1000000ull);
+#endif
+   return us * 1000ull;
 }
 
 /* ------------------------------------------------ arbiter connection */
@@ -1071,6 +1084,7 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
 
    state->arbiter_enabled = true;
    state->client_parked = true;
+   state->notify_coalesce_ticks = kbase_dvfs_us_to_ticks(250ull);
    kbase_dvfs_list_add(state);
    return state;
 }
@@ -1140,9 +1154,19 @@ panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
    if (!state)
       return;
 
-   __atomic_store_n(&state->last_submit_ticks, kbase_dvfs_now_ticks(),
-                    __ATOMIC_SEQ_CST);
    __atomic_fetch_add(&state->submit_counter, 1, __ATOMIC_RELAXED);
+   uint64_t now = kbase_dvfs_now_ticks();
+   uint64_t prev = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_RELAXED);
+   /* Coalesce ARM64 SEQ_CST Dekker barriers when already active and unparked.
+    * 250 us is 1/1000th of KBASE_POWER_IDLE_PARK_US (250 ms), so the client
+    * thread cannot transition to parked while last_submit_ticks is this fresh. */
+   if (likely(state->hysteresis_ns == 0 &&
+              !__atomic_load_n(&state->client_parked, __ATOMIC_RELAXED) &&
+              prev != 0 && now >= prev &&
+              (now - prev) < state->notify_coalesce_ticks))
+      return;
+
+   __atomic_store_n(&state->last_submit_ticks, now, __ATOMIC_SEQ_CST);
 
    /* Hot path: SEQ_CST pair prevents missed wakeup on ARM64 when client_thread
     * transitions to parked concurrently. */

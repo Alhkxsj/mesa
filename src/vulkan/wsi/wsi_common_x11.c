@@ -2693,6 +2693,7 @@ x11_manage_present_queue(void *state)
        * while the kernel invalidates cachelines. */
       if (!chain->base.wsi->sw &&
           chain->base.wsi->wait_present_before_queue &&
+          !chain->base.wsi->x11.skip_dmabuf_sync &&
           chain->images[image_index].base.dma_buf_fd >= 0) {
          struct dma_buf_sync sync = {
             .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,

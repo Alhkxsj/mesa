@@ -1192,11 +1192,30 @@ kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
       container_of(dev, struct kbase_kmod_dev, base);
    if (kdev->dma_heap_fd >= 0)
       return kdev->dma_heap_uncached;
-   bool uncached = false;
-   int fd = kbase_kmod_open_dma_heap_internal(&uncached, false);
-   if (fd >= 0)
-      close(fd);
-   return fd >= 0 && uncached;
+
+   /* Avoid opening /dev/dma_heap/ eagerly during physical-device init; probe
+    * readability via access() using the same selection order as
+    * kbase_kmod_open_dma_heap_internal(). */
+   const char *env = getenv("PANVK_KBASE_DMA_HEAP");
+   if (env) {
+      if (!env[0] || !strcmp(env, "0"))
+         return false;
+      return access(env, R_OK) == 0 && strstr(env, "uncached") != NULL;
+   }
+   static const struct {
+      const char *path;
+      bool uncached;
+   } candidates[] = {
+      { "/dev/dma_heap/system", false },
+      { "/dev/dma_heap/mtk_mm", false },
+      { "/dev/dma_heap/system-uncached", true },
+      { "/dev/dma_heap/mtk_mm-uncached", true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
+      if (access(candidates[i].path, R_OK) == 0)
+         return candidates[i].uncached;
+   }
+   return false;
 }
 
 bool
