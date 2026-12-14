@@ -815,6 +815,9 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
                               const VkBlitImageInfo2 *pBlitImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
+#endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -828,6 +831,9 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
                                  const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
+#endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -1016,6 +1022,9 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_memory_to_image(commandBuffer, pCopyMemoryInfo))
@@ -1098,6 +1107,7 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
    if (is_u_tiled_compressed_image(img)) {
       copy_u_tiled_compressed_mem_image(cmdbuf, pCopyMemoryInfo, false);
       return;
@@ -1271,6 +1281,10 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(panvk_image, dst_img, pCopyImageInfo->dstImage);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_image(commandBuffer, pCopyImageInfo))

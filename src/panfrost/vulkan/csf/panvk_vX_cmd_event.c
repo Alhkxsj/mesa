@@ -111,6 +111,7 @@ panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
                                VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    VK_FROM_HANDLE(panvk_event, event, _event);
 
    VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
@@ -196,6 +197,7 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
                              const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    VK_FROM_HANDLE(panvk_event, event, _event);
 
    VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
@@ -418,6 +420,7 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
                                const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    if (eventCount)
       cmdbuf->state.contains_event_waits = true;
 

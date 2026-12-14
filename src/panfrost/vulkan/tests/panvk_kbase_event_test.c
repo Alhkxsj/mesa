@@ -246,6 +246,12 @@ panvk_per_arch(panvk_instr_end_work_slow)(
 }
 
 void
+panvk_per_arch(flush_deferred_clears_for_image)(
+   struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image)
+{
+}
+
+void
 panvk_per_arch(panvk_instr_end_work_async_slow)(enum panvk_subqueue_id id,
                                            struct panvk_cmd_buffer *cmdbuf,
                                            enum panvk_instr_work_type work_type,

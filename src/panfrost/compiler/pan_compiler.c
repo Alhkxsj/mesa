@@ -53,7 +53,7 @@ static const struct debug_named_value pan_use_kraid_flags[] = {
 };
 
 DEBUG_GET_ONCE_FLAGS_OPTION(use_kraid, "PAN_USE_KRAID",
-                            pan_use_kraid_flags, 0)
+                            pan_use_kraid_flags, USE_KRAID_ALL)
 #endif
 
 bool
@@ -62,6 +62,20 @@ pan_use_kraid(unsigned arch, mesa_shader_stage stage, bool internal)
 #ifdef WITH_PANFROST_RUST
    if (arch < 9)
       return false;
+
+   /* Default KRAID on for CSF Valhall (arch >= 10, e.g. Mali-G610/G710/G720/G925)
+    * so apps launched outside login shells (which don't source /etc/profile.d)
+    * get the same KRAID shader wins; keep v9 JM opt-in via PAN_USE_KRAID. */
+   if (arch == 9) {
+      static int v9_explicit = -1;
+      int exp = p_atomic_read_relaxed(&v9_explicit);
+      if (exp < 0) {
+         exp = getenv("PAN_USE_KRAID") != NULL ? 1 : 0;
+         p_atomic_set(&v9_explicit, exp);
+      }
+      if (!exp)
+         return false;
+   }
 
    uint64_t use_kraid = debug_get_option_use_kraid();
    if (internal && !(use_kraid & USE_KRAID_INTERNAL))

@@ -294,7 +294,7 @@ timeline_finish(struct vk_device *device, struct vk_sync *sync)
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
    if (timeline->error == VK_SUCCESS)
-      timeline->error = VK_ERROR_DEVICE_LOST;
+      __atomic_store_n(&timeline->error, VK_ERROR_DEVICE_LOST, __ATOMIC_RELEASE);
    timeline_wake_waiters_locked(timeline);
    while (timeline->watcher_count || timeline->waiter_count)
       u_cnd_monotonic_wait(&timeline->cond, &timeline->mutex);
@@ -374,7 +374,7 @@ timeline_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
    VkResult wake = timeline_notify_gpu(timeline);
    if (wake != VK_SUCCESS) {
       mtx_lock(&timeline->mutex);
-      timeline->error = wake;
+      __atomic_store_n(&timeline->error, wake, __ATOMIC_RELEASE);
       timeline_wake_waiters_locked(timeline);
       mtx_unlock(&timeline->mutex);
    }
@@ -443,6 +443,17 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       return result;
    }
 
+   /* Non-blocking poll fast path: vk_common_WaitSemaphores(timeout=0) converts
+    * timeout=0 to abs_timeout_ns = os_time_get_nano() rather than 0.  Return
+    * VK_TIMEOUT lock-free when already expired so high-frequency polls (e.g.
+    * Zink batch checks, app frame-pacing polls) never contend on mutexes or
+    * wake panvk:tlwatch into busy-spinning. */
+   if (!pending &&
+       (abs_timeout_ns == 0 ||
+        (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)) &&
+       __atomic_load_n(&timeline->error, __ATOMIC_ACQUIRE) == VK_SUCCESS)
+      return VK_TIMEOUT;
+
    mtx_lock(&timeline->mutex);
    if (payload > timeline->current_value)
       timeline->current_value = payload;
@@ -455,7 +466,8 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       mtx_unlock(&timeline->mutex);
       return VK_SUCCESS;
    }
-   if (abs_timeout_ns == 0) {
+   if (abs_timeout_ns == 0 ||
+       (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)) {
       mtx_unlock(&timeline->mutex);
       return VK_TIMEOUT;
    }
@@ -564,6 +576,10 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       if (timeline_wait_ready(timeline, value, pending)) {
          mtx_unlock(&timeline->mutex);
          return VK_SUCCESS;
+      }
+      if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns) {
+         mtx_unlock(&timeline->mutex);
+         return VK_TIMEOUT;
       }
    }
 
@@ -699,7 +715,7 @@ panvk_kbase_timeline_fail_signal(struct vk_sync *sync)
       return;
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
-   timeline->error = VK_ERROR_DEVICE_LOST;
+   __atomic_store_n(&timeline->error, VK_ERROR_DEVICE_LOST, __ATOMIC_RELEASE);
    timeline_wake_waiters_locked(timeline);
    mtx_unlock(&timeline->mutex);
 }
@@ -738,7 +754,7 @@ timeline_watch_finish(struct panvk_kbase_timeline_watch *watch,
          if (result == VK_SUCCESS)
             timeline_wake_waiters_locked(timeline);
          else
-            timeline->error = result;
+            __atomic_store_n(&timeline->error, result, __ATOMIC_RELEASE);
          mtx_unlock(&timeline->mutex);
       }
 
@@ -751,7 +767,7 @@ timeline_watch_finish(struct panvk_kbase_timeline_watch *watch,
 
    mtx_lock(&timeline->mutex);
    if (result != VK_SUCCESS) {
-      timeline->error = result;
+      __atomic_store_n(&timeline->error, result, __ATOMIC_RELEASE);
       timeline_wake_waiters_locked(timeline);
    }
    assert(timeline->watcher_count > 0);

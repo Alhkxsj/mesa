@@ -2514,9 +2514,54 @@ set_provoking_vertex_mode(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static void
+panvk_deferred_clear_build_ri(const struct panvk_deferred_clear *dc,
+                              VkRenderingInfo *ri)
+{
+   *ri = (VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = dc->render_area,
+      .layerCount = 1,
+   };
+   if (!dc->is_depth) {
+      ri->colorAttachmentCount = 1;
+      ri->pColorAttachments = &dc->att;
+   } else {
+      ri->pDepthAttachment = &dc->att;
+      if (dc->has_stencil)
+         ri->pStencilAttachment = &dc->s_att;
+   }
+}
+
+static inline bool
+panvk_defer_clear_enabled(void)
+{
+   static int cached = -1;
+   int v = p_atomic_read_relaxed(&cached);
+   if (unlikely(v < 0)) {
+      const char *env = getenv("PANVK_DEFER_CLEAR");
+      v = (env && *env && strcmp(env, "0") == 0) ? 0 : 1;
+      p_atomic_set(&cached, v);
+   }
+   return v != 0;
+}
+
 static VkResult
 get_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 {
+   if (unlikely(cmdbuf->state.active_clear_candidate.valid)) {
+      struct panvk_deferred_clear cur = cmdbuf->state.active_clear_candidate;
+      cmdbuf->state.active_clear_candidate.valid = false;
+      if (cmdbuf->state.deferred_clear_count > 0) {
+         cmdbuf->state.in_rendering = false;
+         panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
+         VkRenderingInfo ri;
+         panvk_deferred_clear_build_ri(&cur, &ri);
+         panvk_per_arch(cmd_init_render_state)(cmdbuf, &ri);
+         cmdbuf->state.in_rendering = true;
+      }
+   }
+
    panvk_per_arch(cmd_select_tile_size)(cmdbuf);
 
    VkResult result = get_tiler_desc(cmdbuf);
@@ -9996,6 +10041,139 @@ invalidate_initial_attachment_crcs(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static inline bool
+panvk_rect2d_equal(VkRect2D a, VkRect2D b)
+{
+   return a.offset.x == b.offset.x && a.offset.y == b.offset.y &&
+          a.extent.width == b.extent.width && a.extent.height == b.extent.height;
+}
+
+static bool
+panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
+                              const VkRenderingInfo *ri,
+                              struct panvk_deferred_clear *out)
+{
+   if (!panvk_defer_clear_enabled() ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       cmdbuf->state.cond_render.enabled ||
+       cmdbuf->state.contains_timestamp_queries ||
+       cmdbuf->state.gfx.occlusion_query.syncobj ||
+       cmdbuf->state.gfx.render.oq.last ||
+       PANVK_DEBUG(TRACE) ||
+       ri->flags != 0 || ri->viewMask != 0 || ri->layerCount != 1)
+      return false;
+
+   if (vk_find_struct_const(ri->pNext,
+                            MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT) ||
+       vk_find_struct_const(ri->pNext,
+                            RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR))
+      return false;
+
+   uint32_t active_color_idx = UINT32_MAX;
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      if (ri->pColorAttachments[i].imageView != VK_NULL_HANDLE) {
+         if (active_color_idx != UINT32_MAX)
+            return false;
+         active_color_idx = i;
+      }
+   }
+
+   const VkRenderingAttachmentInfo *z_att =
+      (ri->pDepthAttachment && ri->pDepthAttachment->imageView != VK_NULL_HANDLE)
+         ? ri->pDepthAttachment
+         : NULL;
+   const VkRenderingAttachmentInfo *s_att =
+      (ri->pStencilAttachment &&
+       ri->pStencilAttachment->imageView != VK_NULL_HANDLE)
+         ? ri->pStencilAttachment
+         : NULL;
+
+   /* Single color clear OR depth(/stencil) clear (not mixed). */
+   if (active_color_idx != UINT32_MAX && (z_att || s_att))
+      return false;
+   if (active_color_idx == UINT32_MAX && !z_att)
+      return false;
+
+   if (active_color_idx != UINT32_MAX) {
+      const VkRenderingAttachmentInfo *ca =
+         &ri->pColorAttachments[active_color_idx];
+      if (ca->pNext != NULL ||
+          ca->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          ca->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+          ca->resolveMode != VK_RESOLVE_MODE_NONE)
+         return false;
+      VK_FROM_HANDLE(panvk_image_view, iview, ca->imageView);
+      if (iview->vk.level_count != 1 || iview->vk.layer_count != 1 ||
+          ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
+          ri->renderArea.extent.width != iview->vk.extent.width ||
+          ri->renderArea.extent.height != iview->vk.extent.height)
+         return false;
+      *out = (struct panvk_deferred_clear){
+         .valid = true,
+         .is_depth = false,
+         .has_stencil = false,
+         .image = iview->vk.image,
+         .format = iview->vk.format,
+         .mip_level = iview->vk.base_mip_level,
+         .array_layer = iview->vk.base_array_layer,
+         .render_area = ri->renderArea,
+         .att = *ca,
+      };
+      out->att.pNext = NULL;
+      return true;
+   }
+
+   if (z_att->pNext != NULL ||
+       z_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+       z_att->resolveMode != VK_RESOLVE_MODE_NONE)
+      return false;
+   if (s_att &&
+       (s_att->pNext != NULL ||
+        s_att->imageView != z_att->imageView ||
+        s_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+        s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+        s_att->resolveMode != VK_RESOLVE_MODE_NONE))
+      return false;
+
+   VK_FROM_HANDLE(panvk_image_view, zview, z_att->imageView);
+   if (zview->vk.level_count != 1 || zview->vk.layer_count != 1 ||
+       ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
+       ri->renderArea.extent.width != zview->vk.extent.width ||
+       ri->renderArea.extent.height != zview->vk.extent.height)
+      return false;
+
+   *out = (struct panvk_deferred_clear){
+      .valid = true,
+      .is_depth = true,
+      .has_stencil = s_att != NULL,
+      .image = zview->vk.image,
+      .format = zview->vk.format,
+      .mip_level = zview->vk.base_mip_level,
+      .array_layer = zview->vk.base_array_layer,
+      .render_area = ri->renderArea,
+      .att = *z_att,
+   };
+   out->att.pNext = NULL;
+   if (s_att) {
+      out->s_att = *s_att;
+      out->s_att.pNext = NULL;
+   }
+   return true;
+}
+
+static void
+panvk_remove_deferred_clear(struct panvk_cmd_buffer *cmdbuf, uint32_t idx)
+{
+   assert(idx < cmdbuf->state.deferred_clear_count);
+   uint32_t last = --cmdbuf->state.deferred_clear_count;
+   if (idx != last)
+      cmdbuf->state.deferred_clears[idx] = cmdbuf->state.deferred_clears[last];
+   if (cmdbuf->state.deferred_clear_count == 0)
+      cmdbuf->state.deferred_clear_saw_barrier = false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                   const VkRenderingInfo *pRenderingInfo)
@@ -10011,6 +10189,126 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       pRenderingInfo = vk_android_get_efr_rendering_info(
          pRenderingInfo, &local_rendering_info, &local_color_att);
    }
+
+   /* Fold any matching deferred clear-only render passes into LOAD_OP_CLEAR
+    * on this render pass, eliminating redundant clear tile-writeback + reload. */
+   VkRenderingInfo dc_ri;
+   VkRenderingAttachmentInfo dc_colors[PAN_MAX_RTS];
+   VkRenderingAttachmentInfo dc_z_att, dc_s_att;
+   if (unlikely(cmdbuf->state.deferred_clear_count > 0)) {
+      bool patched = false;
+      dc_ri = *pRenderingInfo;
+      if (!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) &&
+          pRenderingInfo->viewMask == 0 && pRenderingInfo->layerCount == 1 &&
+          pRenderingInfo->colorAttachmentCount <= PAN_MAX_RTS) {
+         if (pRenderingInfo->colorAttachmentCount) {
+            memcpy(dc_colors, pRenderingInfo->pColorAttachments,
+                   pRenderingInfo->colorAttachmentCount * sizeof(dc_colors[0]));
+            dc_ri.pColorAttachments = dc_colors;
+         }
+         if (pRenderingInfo->pDepthAttachment) {
+            dc_z_att = *pRenderingInfo->pDepthAttachment;
+            dc_ri.pDepthAttachment = &dc_z_att;
+         }
+         if (pRenderingInfo->pStencilAttachment) {
+            dc_s_att = *pRenderingInfo->pStencilAttachment;
+            dc_ri.pStencilAttachment = &dc_s_att;
+         }
+
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+            VkRenderingAttachmentInfo *ca = &dc_colors[i];
+            if (ca->imageView == VK_NULL_HANDLE)
+               continue;
+            VK_FROM_HANDLE(panvk_image_view, iv, ca->imageView);
+            if (iv->vk.level_count != 1 || iv->vk.layer_count != 1)
+               continue;
+            for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
+               const struct panvk_deferred_clear *dc =
+                  &cmdbuf->state.deferred_clears[d];
+               if (dc->is_depth || dc->image != iv->vk.image ||
+                   dc->format != iv->vk.format ||
+                   dc->mip_level != iv->vk.base_mip_level ||
+                   dc->array_layer != iv->vk.base_array_layer ||
+                   !panvk_rect2d_equal(dc->render_area, pRenderingInfo->renderArea))
+                  continue;
+               if (ca->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                  ca->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                  ca->clearValue = dc->att.clearValue;
+                  patched = true;
+               }
+               panvk_remove_deferred_clear(cmdbuf, d);
+               break;
+            }
+         }
+
+         if (pRenderingInfo->pDepthAttachment &&
+             dc_z_att.imageView != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(panvk_image_view, zv, dc_z_att.imageView);
+            if (zv->vk.level_count == 1 && zv->vk.layer_count == 1) {
+               const bool has_s = pRenderingInfo->pStencilAttachment &&
+                                  dc_s_att.imageView != VK_NULL_HANDLE;
+               const struct panvk_image_view *sv = NULL;
+               if (has_s) {
+                  VK_FROM_HANDLE(panvk_image_view, sv_tmp, dc_s_att.imageView);
+                  sv = sv_tmp;
+               }
+               for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
+                  const struct panvk_deferred_clear *dc =
+                     &cmdbuf->state.deferred_clears[d];
+                  if (!dc->is_depth || dc->image != zv->vk.image ||
+                      dc->format != zv->vk.format ||
+                      dc->mip_level != zv->vk.base_mip_level ||
+                      dc->array_layer != zv->vk.base_array_layer ||
+                      !panvk_rect2d_equal(dc->render_area,
+                                          pRenderingInfo->renderArea))
+                     continue;
+                  if (dc->has_stencil &&
+                      (!sv || sv->vk.image != dc->image ||
+                       sv->vk.base_mip_level != dc->mip_level ||
+                       sv->vk.base_array_layer != dc->array_layer ||
+                       sv->vk.level_count != 1 || sv->vk.layer_count != 1))
+                     continue;
+                  if (dc_z_att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                     dc_z_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                     dc_z_att.clearValue = dc->att.clearValue;
+                     patched = true;
+                  }
+                  if (dc->has_stencil &&
+                      dc_s_att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                     dc_s_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                     dc_s_att.clearValue = dc->s_att.clearValue;
+                     patched = true;
+                  }
+                  panvk_remove_deferred_clear(cmdbuf, d);
+                  break;
+               }
+            }
+         }
+      }
+      if (patched)
+         pRenderingInfo = &dc_ri;
+   }
+
+   struct panvk_deferred_clear candidate = {0};
+   bool is_candidate = panvk_extract_clear_candidate(cmdbuf, pRenderingInfo, &candidate);
+
+   if (unlikely(cmdbuf->state.deferred_clear_count > 0)) {
+      bool must_flush = !is_candidate ||
+                        cmdbuf->state.deferred_clear_count >= PANVK_MAX_DEFERRED_CLEARS;
+      if (!must_flush) {
+         for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
+            if (cmdbuf->state.deferred_clears[d].image == candidate.image) {
+               must_flush = true;
+               break;
+            }
+         }
+      }
+      if (must_flush)
+         panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
+   }
+
+   cmdbuf->state.active_clear_candidate = candidate;
+   cmdbuf->state.in_rendering = true;
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    if (resuming)
@@ -10962,6 +11260,82 @@ handle_deferred_queries(struct panvk_cmd_buffer *cmdbuf)
    }
 }
 
+void
+panvk_per_arch(flush_deferred_clears_for_image)(struct panvk_cmd_buffer *cmdbuf,
+                                                const struct vk_image *image)
+{
+   if (!cmdbuf->state.deferred_clear_count)
+      return;
+
+   struct panvk_deferred_clear to_flush[PANVK_MAX_DEFERRED_CLEARS];
+   uint32_t flush_count = 0;
+   uint32_t keep_count = 0;
+
+   for (uint32_t i = 0; i < cmdbuf->state.deferred_clear_count; i++) {
+      struct panvk_deferred_clear *dc = &cmdbuf->state.deferred_clears[i];
+      if (!image || dc->image == image) {
+         to_flush[flush_count++] = *dc;
+      } else {
+         if (keep_count != i)
+            cmdbuf->state.deferred_clears[keep_count] = *dc;
+         keep_count++;
+      }
+   }
+
+   if (!flush_count)
+      return;
+
+   const bool saw_barrier = cmdbuf->state.deferred_clear_saw_barrier;
+   cmdbuf->state.deferred_clear_count = keep_count;
+   if (keep_count == 0)
+      cmdbuf->state.deferred_clear_saw_barrier = false;
+
+   const bool was_in_rendering = cmdbuf->state.in_rendering;
+   cmdbuf->state.in_rendering = true;
+   for (uint32_t i = 0; i < flush_count; i++) {
+      VkRenderingInfo ri;
+      panvk_deferred_clear_build_ri(&to_flush[i], &ri);
+      panvk_per_arch(cmd_init_render_state)(cmdbuf, &ri);
+      panvk_per_arch(cmd_select_tile_size)(cmdbuf);
+      if (get_fb_descs(cmdbuf) == VK_SUCCESS) {
+         flush_tiling(cmdbuf);
+         issue_fragment_jobs(cmdbuf);
+      }
+      memset(&cmdbuf->state.gfx.render.fbds, 0,
+             sizeof(cmdbuf->state.gfx.render.fbds));
+      memset(&cmdbuf->state.gfx.render.oq, 0,
+             sizeof(cmdbuf->state.gfx.render.oq));
+      cmdbuf->state.gfx.render.tiler = 0;
+      cmdbuf->state.gfx.render.flags = 0;
+      cmdbuf->state.gfx.render.suspended = false;
+   }
+   cmdbuf->state.in_rendering = was_in_rendering;
+
+   if (saw_barrier) {
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                          VK_ACCESS_2_MEMORY_WRITE_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      uint32_t saved_count = cmdbuf->state.deferred_clear_count;
+      cmdbuf->state.deferred_clear_count = 0;
+      panvk_per_arch(CmdPipelineBarrier2)(
+         panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+      cmdbuf->state.deferred_clear_count = saved_count;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdEndRendering2KHR)(
    VkCommandBuffer commandBuffer,
@@ -10972,6 +11346,28 @@ panvk_per_arch(CmdEndRendering2KHR)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
    VkResult result;
+
+   struct panvk_deferred_clear candidate = cmdbuf->state.active_clear_candidate;
+   cmdbuf->state.active_clear_candidate.valid = false;
+   cmdbuf->state.in_rendering = false;
+
+   if (candidate.valid && !suspending && !inherits_render_ctx(cmdbuf) &&
+       !cmdbuf->state.gfx.render.fbds.gpu && !cmdbuf->state.gfx.render.tiler &&
+       !cmdbuf->state.gfx.render.oq.last &&
+       !cmdbuf->state.gfx.occlusion_query.syncobj &&
+       !cmdbuf->state.contains_timestamp_queries &&
+       cmdbuf->state.deferred_clear_count < PANVK_MAX_DEFERRED_CLEARS) {
+      cmdbuf->state.deferred_clears[cmdbuf->state.deferred_clear_count++] =
+         candidate;
+      memset(&cmdbuf->state.gfx.render.fbds, 0,
+             sizeof(cmdbuf->state.gfx.render.fbds));
+      memset(&cmdbuf->state.gfx.render.oq, 0,
+             sizeof(cmdbuf->state.gfx.render.oq));
+      cmdbuf->state.gfx.render.tiler = 0;
+      cmdbuf->state.gfx.render.flags = 0;
+      cmdbuf->state.gfx.render.suspended = false;
+      return;
+   }
 
    if (!suspending) {
       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
