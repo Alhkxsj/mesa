@@ -359,6 +359,7 @@ cs_src_tuple(struct cs_builder *b, struct cs_index src, ASSERTED unsigned count,
 {
    unsigned reg = cs_to_reg_tuple(src, count);
 
+#ifndef NDEBUG
    if (unlikely(b->conf.reg_perm)) {
       for (unsigned i = reg; i < reg + count; i++) {
          if (mask & BITFIELD_BIT(i - reg)) {
@@ -367,6 +368,7 @@ cs_src_tuple(struct cs_builder *b, struct cs_index src, ASSERTED unsigned count,
          }
       }
    }
+#endif
 
    cs_flush_load_to(b, src, mask);
 
@@ -385,6 +387,18 @@ cs_src64(struct cs_builder *b, struct cs_index src)
    return cs_src_tuple(b, src, 2, BITFIELD_MASK(2));
 }
 
+static UNUSED ATTRIBUTE_NOINLINE void
+cs_mark_dirty_regs_slow(struct cs_dirty_tracker *dirty_tracker, unsigned reg,
+                        unsigned count, uint16_t mask)
+{
+   STATIC_ASSERT(BITSET_WORDBITS == 32);
+   unsigned word = reg >> 5;
+   unsigned shift = reg & 31;
+   dirty_tracker->regs[word] |= (uint32_t)mask << shift;
+   if (shift + count > 32)
+      dirty_tracker->regs[word + 1] |= (uint32_t)mask >> (32 - shift);
+}
+
 static inline unsigned
 cs_dst_tuple(struct cs_builder *b, struct cs_index dst, ASSERTED unsigned count,
              uint16_t mask)
@@ -398,6 +412,7 @@ cs_dst_tuple(struct cs_builder *b, struct cs_index dst, ASSERTED unsigned count,
     */
    cs_flush_load_to(b, dst, mask);
 
+#ifndef NDEBUG
    if (unlikely(b->conf.reg_perm)) {
       for (unsigned i = reg; i < reg + count; i++) {
          if (mask & BITFIELD_BIT(i - reg)) {
@@ -406,13 +421,10 @@ cs_dst_tuple(struct cs_builder *b, struct cs_index dst, ASSERTED unsigned count,
          }
       }
    }
+#endif
 
-   if (unlikely(b->conf.dirty_tracker)) {
-      for (unsigned i = reg; i < reg + count; i++) {
-         if (mask & BITFIELD_BIT(i - reg))
-            BITSET_SET(b->conf.dirty_tracker->regs, i);
-      }
-   }
+   if (unlikely(b->conf.dirty_tracker))
+      cs_mark_dirty_regs_slow(b->conf.dirty_tracker, reg, count, mask);
 
    return reg;
 }
@@ -761,13 +773,23 @@ cs_alloc_ins_slow(struct cs_builder *b)
 static inline void *
 cs_alloc_ins(struct cs_builder *b)
 {
-   if (likely(cs_cur_block(b) == NULL && cs_is_valid(b) &&
+   struct cs_block *cur_block = cs_cur_block(b);
+   if (likely(cur_block == NULL && cs_is_valid(b) &&
               b->cur_chunk.buffer.cpu != NULL &&
               (uint64_t)b->cur_chunk.pos + 1 + JUMP_SEQ_INSTR_COUNT <=
                  b->cur_chunk.buffer.capacity)) {
       uint32_t pos = b->cur_chunk.pos;
       b->cur_chunk.pos = pos + 1;
       return b->cur_chunk.buffer.cpu + pos;
+   }
+
+   if (likely(cur_block != NULL &&
+              cur_block != &b->blocks.pending_if.block &&
+              b->blocks.instrs.size + sizeof(uint64_t) <=
+                 b->blocks.instrs.capacity)) {
+      uint8_t *ptr = (uint8_t *)b->blocks.instrs.data + b->blocks.instrs.size;
+      b->blocks.instrs.size += sizeof(uint64_t);
+      return ptr;
    }
 
    return cs_alloc_ins_slow(b);
@@ -993,6 +1015,23 @@ cs_wait_slot(struct cs_builder *b, unsigned slot)
    cs_wait_slots(b, BITFIELD_BIT(slot));
 }
 
+static UNUSED ATTRIBUTE_NOINLINE void
+cs_flush_load_to_slow(struct cs_builder *b, struct cs_index to, uint16_t mask)
+{
+   struct cs_load_store_tracker *ls_tracker = b->cur_ls_tracker;
+   STATIC_ASSERT(BITSET_WORDBITS == 32);
+   unsigned count = util_last_bit(mask);
+   unsigned reg = cs_to_reg_tuple(to, count);
+   unsigned word = reg >> 5;
+   unsigned shift = reg & 31;
+   uint32_t hit = ls_tracker->pending_loads[word] & ((uint32_t)mask << shift);
+   if (shift + count > 32)
+      hit |= ls_tracker->pending_loads[word + 1] &
+             ((uint32_t)mask >> (32 - shift));
+   if (hit)
+      cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
+}
+
 static inline void
 cs_flush_load_to(struct cs_builder *b, struct cs_index to, uint16_t mask)
 {
@@ -1002,16 +1041,7 @@ cs_flush_load_to(struct cs_builder *b, struct cs_index to, uint16_t mask)
    if (likely(!ls_tracker->has_pending_loads))
       return;
 
-   unsigned count = util_last_bit(mask);
-   unsigned reg = cs_to_reg_tuple(to, count);
-
-   for (unsigned i = reg; i < reg + count; i++) {
-      if ((mask & BITFIELD_BIT(i - reg)) &&
-          BITSET_TEST(ls_tracker->pending_loads, i)) {
-         cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
-         break;
-      }
-   }
+   cs_flush_load_to_slow(b, to, mask);
 }
 
 static inline void
@@ -2170,10 +2200,13 @@ cs_load_to(struct cs_builder *b, struct cs_index dest, struct cs_index address,
    }
 
    if (mask) {
-      for (unsigned i = 0; i < count; i++) {
-         if (mask & BITFIELD_BIT(i))
-            BITSET_SET(b->cur_ls_tracker->pending_loads, base_reg + i);
-      }
+      STATIC_ASSERT(BITSET_WORDBITS == 32);
+      unsigned word = base_reg >> 5;
+      unsigned shift = base_reg & 31;
+      b->cur_ls_tracker->pending_loads[word] |= (uint32_t)mask << shift;
+      if (shift + count > 32)
+         b->cur_ls_tracker->pending_loads[word + 1] |=
+            (uint32_t)mask >> (32 - shift);
       b->cur_ls_tracker->has_pending_loads = true;
    }
 }
