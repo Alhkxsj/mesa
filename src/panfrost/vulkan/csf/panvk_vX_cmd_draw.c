@@ -6627,6 +6627,19 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static inline bool
+panvk_fast_indirect_patch_enabled(void)
+{
+   static int cached = -1;
+   int v = p_atomic_read_relaxed(&cached);
+   if (unlikely(v < 0)) {
+      const char *env = getenv("PANVK_FAST_INDIRECT_PATCH");
+      v = (env && *env && strcmp(env, "0") == 0) ? 0 : 1;
+      p_atomic_set(&cached, v);
+   }
+   return v != 0;
+}
+
 static void
 patch_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
                  const struct panvk_draw_info *draw)
@@ -6655,6 +6668,7 @@ patch_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
    struct cs_index multiplicand = cs_scratch_reg32(b, 6);
    struct cs_index draw_count = cs_scratch_reg32(b, 7);
    struct cs_index max_draw_count = cs_scratch_reg32(b, 8);
+   struct cs_index tmp_term = cs_scratch_reg32(b, 9);
 
    if (draw->indirect.count_buffer_dev_addr) {
       cs_move32_to(b, max_draw_count, draw->indirect.draw_count);
@@ -6667,6 +6681,99 @@ patch_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    cs_move64_to(b, vs_drv_set, vs_desc_state->driver_set.dev_addr);
    cs_move64_to(b, draw_params, draw->indirect.buffer_dev_addr);
+
+   if (panvk_fast_indirect_patch_enabled()) {
+      uint32_t binding_mask = 0;
+      u_foreach_bit(i, patch_attribs)
+         binding_mask |= BITFIELD_BIT(vi->attributes[i].binding);
+
+      cs_while(b, MALI_CS_CONDITION_GREATER, draw_count) {
+         cs_load32_to(b, first_instance, draw_params,
+                      draw->index.index_size ? 16 : 12);
+
+         /* If firstInstance=0, skip the offset adjustment. */
+         cs_if(b, MALI_CS_CONDITION_NEQUAL, first_instance) {
+            u_foreach_bit(b_idx, binding_mask) {
+               const uint32_t stride = dyns->vi_binding_strides[b_idx];
+               struct cs_index byte_offset = multiplicand;
+
+#if PAN_ARCH >= 13
+               if (util_is_power_of_two_nonzero(stride)) {
+                  unsigned shift = __builtin_ctz(stride);
+                  if (shift == 0)
+                     byte_offset = first_instance;
+                  else
+                     cs_lshift_imm32(b, byte_offset, first_instance, shift);
+               } else {
+                  bool first_bit = true;
+                  uint32_t rem = stride;
+                  u_foreach_bit(bit, rem) {
+                     if (first_bit) {
+                        if (bit == 0)
+                           cs_move_reg32(b, byte_offset, first_instance);
+                        else
+                           cs_lshift_imm32(b, byte_offset, first_instance, bit);
+                        first_bit = false;
+                     } else {
+                        cs_lshift_imm32(b, tmp_term, first_instance, bit);
+                        cs_add32(b, byte_offset, byte_offset, tmp_term);
+                     }
+                  }
+               }
+#else
+               cs_move32_to(b, byte_offset, 0);
+               cs_move_reg32(b, tmp_term, first_instance);
+               for (uint32_t bit = 31; bit > 0; bit--) {
+                  uint32_t add = stride << bit;
+                  if (bit < 31)
+                     cs_add_imm32(b, tmp_term, tmp_term, -(1 << bit));
+                  if (add) {
+                     cs_if(b, MALI_CS_CONDITION_LESS, tmp_term)
+                        cs_add_imm32(b, tmp_term, tmp_term, 1 << bit);
+                     cs_else(b)
+                        cs_add_imm32(b, byte_offset, byte_offset, add);
+                  } else {
+                     cs_if(b, MALI_CS_CONDITION_LESS, tmp_term)
+                        cs_add_imm32(b, tmp_term, tmp_term, 1 << bit);
+                  }
+               }
+               cs_if(b, MALI_CS_CONDITION_NEQUAL, tmp_term)
+                  cs_add_imm32(b, byte_offset, byte_offset, stride);
+#endif
+
+               u_foreach_bit(i, patch_attribs) {
+                  const struct vk_vertex_attribute_state *attrib_info =
+                     &vi->attributes[i];
+                  if (attrib_info->binding != b_idx)
+                     continue;
+
+                  const uint32_t base_offset =
+                     attrib_info->offset +
+                     cmdbuf->state.gfx.vi.base_instance * stride;
+                  if (base_offset == 0) {
+                     cs_store32(b, byte_offset, vs_drv_set,
+                                pan_size(ATTRIBUTE) * i +
+                                   (2 * sizeof(uint32_t)));
+                  } else {
+                     cs_add_imm32(b, attrib_offset, byte_offset,
+                                  (int32_t)base_offset);
+                     cs_store32(b, attrib_offset, vs_drv_set,
+                                pan_size(ATTRIBUTE) * i +
+                                   (2 * sizeof(uint32_t)));
+                  }
+               }
+            }
+         }
+
+         cs_add_imm32(b, draw_count, draw_count, -1);
+         cs_add_imm64(b, draw_params, draw_params, draw->indirect.stride);
+         cs_add_imm64(b, vs_drv_set, vs_drv_set,
+                      vs_desc_state->driver_set.size);
+      }
+
+      cs_flush_stores(b);
+      return;
+   }
 
    cs_while(b, MALI_CS_CONDITION_GREATER, draw_count) {
       cs_load32_to(b, first_instance, draw_params,
@@ -10799,7 +10906,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       panvk_extract_clear_candidate(cmdbuf, pRenderingInfo, candidates);
 
    if (unlikely(cmdbuf->state.deferred_clear_count > 0)) {
-      if (cmdbuf->state.deferred_clear_saw_barrier ||
+      if ((cmdbuf->state.deferred_clear_saw_barrier && candidate_count == 0) ||
           cmdbuf->state.deferred_clear_count + candidate_count >
              PANVK_MAX_DEFERRED_CLEARS) {
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);

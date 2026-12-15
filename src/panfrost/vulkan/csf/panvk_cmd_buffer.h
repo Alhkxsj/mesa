@@ -478,6 +478,8 @@ struct panvk_cs_state {
     * as having new unwaited work. */
    void *last_barrier_chunk;
    uint32_t last_barrier_pos;
+   void *last_inline_copy_chunk;
+   uint32_t last_inline_copy_pos;
 
    struct cs_tracing_ctx tracing;
 };
@@ -699,6 +701,7 @@ struct panvk_cmd_buffer {
       uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
       uint8_t barrier_ro_l1_dirty;
       uint8_t barrier_push_ubo_dirty;
+      bool ro_l1_populated;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;
@@ -1268,9 +1271,12 @@ panvk_cs_barrier_state_reset_dirty(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->state.barrier_unsynced_src[i] = all;
       cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
       cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+      cs_state->last_inline_copy_chunk = NULL;
+      cs_state->last_inline_copy_pos = 0;
    }
    cmdbuf->state.barrier_ro_l1_dirty = all;
    cmdbuf->state.barrier_push_ubo_dirty = all;
+   cmdbuf->state.ro_l1_populated = true;
 }
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);

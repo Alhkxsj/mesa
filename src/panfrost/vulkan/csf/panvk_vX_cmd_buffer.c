@@ -366,6 +366,32 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmdbuf->vk);
 }
 
+static inline bool
+panvk_skip_clean_rol1_enabled(void)
+{
+   static int cached = -1;
+   int v = p_atomic_read_relaxed(&cached);
+   if (unlikely(v < 0)) {
+      const char *env = getenv("PANVK_SKIP_CLEAN_ROL1");
+      v = (env && *env && strcmp(env, "0") == 0) ? 0 : 1;
+      p_atomic_set(&cached, v);
+   }
+   return v != 0;
+}
+
+static inline bool
+panvk_defer_clear_membar_enabled(void)
+{
+   static int cached = -1;
+   int v = p_atomic_read_relaxed(&cached);
+   if (unlikely(v < 0)) {
+      const char *env = getenv("PANVK_DEFER_CLEAR_MEMBAR");
+      v = (env && *env && strcmp(env, "0") == 0) ? 0 : 1;
+      p_atomic_set(&cached, v);
+   }
+   return v != 0;
+}
+
 static void
 panvk_cs_barrier_sync_activity(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -380,12 +406,23 @@ panvk_cs_barrier_sync_activity(struct panvk_cmd_buffer *cmdbuf)
       if (b->cur_chunk.buffer.cpu != cs_state->last_barrier_chunk ||
           b->cur_chunk.pos != cs_state->last_barrier_pos ||
           b->blocks.stack != NULL) {
+         const bool inline_copy_only =
+            s == PANVK_SUBQUEUE_COMPUTE &&
+            b->blocks.stack == NULL &&
+            cs_state->last_inline_copy_chunk != NULL &&
+            b->cur_chunk.buffer.cpu == cs_state->last_inline_copy_chunk &&
+            b->cur_chunk.pos == cs_state->last_inline_copy_pos;
+
          for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++)
             cmdbuf->state.barrier_unsynced_src[d] |= BITFIELD_BIT(s);
 
+         if (!inline_copy_only)
+            cmdbuf->state.ro_l1_populated = true;
+
          if (s != PANVK_SUBQUEUE_VERTEX_TILER || vt_can_write) {
-            cmdbuf->state.barrier_ro_l1_dirty =
-               BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+            if (cmdbuf->state.ro_l1_populated || !panvk_skip_clean_rol1_enabled())
+               cmdbuf->state.barrier_ro_l1_dirty =
+                  BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
             cmdbuf->state.barrier_push_ubo_dirty =
                BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
          }
@@ -969,6 +1006,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       const bool outside_rp =
          !cmdbuf->state.gfx.render.tiler && !inherits_render_ctx(cmdbuf);
 
+      bool any_flushed_ro = false;
       for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
          const bool drained =
             (deps.src[s].wait_sb_mask & all_iters) == all_iters;
@@ -993,6 +1031,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          }
 
          if (flushed_ro) {
+            any_flushed_ro = true;
             cmdbuf->state.barrier_ro_l1_dirty &= ~BITFIELD_BIT(s);
             for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++) {
                if (d != s && !deps.dst[d].conditional &&
@@ -1003,12 +1042,27 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          }
       }
 
+      if (any_flushed_ro && outside_rp &&
+          cmdbuf->state.barrier_ro_l1_dirty == 0) {
+         bool all_quiescent = true;
+         for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
+            if (cmdbuf->state.barrier_unsynced_src[s] & BITFIELD_BIT(s)) {
+               all_quiescent = false;
+               break;
+            }
+         }
+         if (all_quiescent)
+            cmdbuf->state.ro_l1_populated = false;
+      }
+
       /* Snapshot cursors AFTER barrier instructions so barrier ops themselves
        * are not mistaken for new GPU work by subsequent barriers. */
       for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
          struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
          cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
          cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+         cs_state->last_inline_copy_chunk = NULL;
+         cs_state->last_inline_copy_pos = 0;
       }
    }
 }
@@ -1316,10 +1370,30 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
    if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
                 !cmdbuf->state.in_rendering)) {
-      /* Global memory barriers can make deferred-cleared images visible to
-       * subsequent shader/transfer/host accesses without naming an image, so
-       * flush all deferred clears before emitting the barrier. */
-      bool flush_all = pDependencyInfo->memoryBarrierCount > 0;
+      /* Global memory barriers with HOST involvement (or dependencyFlags) flush
+       * immediately. Pure device-scope global memory barriers (e.g.
+       * ALL_COMMANDS/MEM_RW emitted between CmdClear*Image and
+       * CmdBeginRendering) set deferred_clear_saw_barrier so clears can still
+       * be superseded or folded into LOAD_OP_CLEAR; if they end up flushing
+       * without folding, flush_deferred_clears_for_image replays a full
+       * device-scope barrier right after emitting the clear passes. */
+      bool flush_all = pDependencyInfo->dependencyFlags != 0;
+      bool saw_dev_membar = false;
+      for (uint32_t i = 0; !flush_all && i < pDependencyInfo->memoryBarrierCount; i++) {
+         const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+         if (!panvk_defer_clear_membar_enabled() ||
+             mb->pNext != NULL ||
+             (mb->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (mb->srcAccessMask &
+              (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (mb->dstAccessMask &
+              (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))) {
+            flush_all = true;
+            break;
+         }
+         saw_dev_membar = true;
+      }
       for (uint32_t i = 0; !flush_all && i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
          const VkBufferMemoryBarrier2 *bb = &pDependencyInfo->pBufferMemoryBarriers[i];
          if (bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex ||
@@ -1333,6 +1407,8 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       if (flush_all) {
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
       } else {
+         if (saw_dev_membar)
+            cmdbuf->state.deferred_clear_saw_barrier = true;
          const VkAccessFlags2 att_access =
             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
