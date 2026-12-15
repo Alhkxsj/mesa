@@ -9,6 +9,7 @@
 #include "zink_screen.h"
 
 #include "util/u_blitter.h"
+#include "util/u_gen_mipmap.h"
 #include "util/u_rect.h"
 #include "util/u_surface.h"
 #include "util/format/u_format.h"
@@ -716,6 +717,72 @@ zink_blit_barriers(struct zink_context *ctx, struct zink_resource *src, struct z
    }
    if (!ctx->unordered_blitting)
       zink_resource_disable_unordered(dst, true);
+}
+
+bool
+zink_generate_mipmap(struct pipe_context *pctx,
+                     struct pipe_resource *pt,
+                     enum pipe_format format,
+                     unsigned base_level,
+                     unsigned last_level,
+                     unsigned first_layer,
+                     unsigned last_layer)
+{
+   struct pipe_screen *screen = pctx->screen;
+   bool is_zs = util_format_is_depth_or_stencil(format);
+
+   if (is_zs || util_format_is_pure_integer(format) ||
+       util_format_is_srgb(format) ||
+       pt->target != PIPE_TEXTURE_2D ||
+       pt->nr_samples > 1 ||
+       first_layer != last_layer ||
+       last_level <= base_level) {
+      return util_gen_mipmap(pctx, pt, format, base_level, last_level,
+                             first_layer, last_layer, PIPE_TEX_FILTER_LINEAR);
+   }
+
+   if (!screen->is_format_supported(screen, format, pt->target,
+                                    pt->nr_samples, pt->nr_storage_samples,
+                                    PIPE_BIND_SAMPLER_VIEW |
+                                    PIPE_BIND_RENDER_TARGET)) {
+      return false;
+   }
+
+   struct pipe_blit_info blit = {0};
+   blit.src.resource = blit.dst.resource = pt;
+   blit.src.format = blit.dst.format = format;
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_LINEAR;
+   blit.src.box.z = blit.dst.box.z = first_layer;
+   blit.src.box.depth = blit.dst.box.depth = 1;
+
+   /* OpenGL 4.6 §8.14.4 permits 2x2 box downsampling for glGenerateMipmap.
+    * On PanVK CSF, emitting an exact [0,0]->[2*dst_w,2*dst_h] source box for
+    * the second mip of each 2-level pair lets PanVK coalesce pairs into a
+    * single hardware MALI_RT_DOWNSCALE_2X render pass even on NPOT textures. */
+   for (unsigned dst_level = base_level + 1; dst_level <= last_level; dst_level++) {
+      unsigned src_level = dst_level - 1;
+      unsigned src_w = u_minify(pt->width0, src_level);
+      unsigned src_h = u_minify(pt->height0, src_level);
+      unsigned dst_w = u_minify(pt->width0, dst_level);
+      unsigned dst_h = u_minify(pt->height0, dst_level);
+
+      blit.src.level = src_level;
+      blit.dst.level = dst_level;
+      blit.src.box.width = src_w;
+      blit.src.box.height = src_h;
+      if (((dst_level - base_level) & 1) == 0 &&
+          dst_w * 2 <= src_w && dst_h * 2 <= src_h) {
+         blit.src.box.width = dst_w * 2;
+         blit.src.box.height = dst_h * 2;
+      }
+      blit.dst.box.width = dst_w;
+      blit.dst.box.height = dst_h;
+
+      pctx->blit(pctx, &blit);
+   }
+
+   return true;
 }
 
 bool

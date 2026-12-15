@@ -10673,6 +10673,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    panvk_diag_render_target(pRenderingInfo);
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
+   panvk_per_arch(cmd_flush_deferred_blit)(cmdbuf);
+
    /* patch rendering info in-place for Android efr support */
    VkRenderingInfo local_rendering_info;
    VkRenderingAttachmentInfo local_color_att;
@@ -10840,15 +10842,42 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       memcpy(cmdbuf->state.active_clear_candidates, candidates,
              candidate_count * sizeof(candidates[0]));
    }
-   panvk_extract_mergeable_rp(cmdbuf, pRenderingInfo,
-                              &cmdbuf->state.deferred_rp);
+   VkRenderingInfo ds_ri;
+   VkRenderingAttachmentInfo ds_colors[2];
+   bool is_downscale_rp = false;
+   if (unlikely(cmdbuf->state.meta_downscale_dst_view != VK_NULL_HANDLE)) {
+      assert(pRenderingInfo->colorAttachmentCount == 1);
+      ds_ri = *pRenderingInfo;
+      ds_colors[0] = pRenderingInfo->pColorAttachments[0];
+      ds_colors[1] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = cmdbuf->state.meta_downscale_dst_view,
+         .imageLayout = cmdbuf->state.meta_downscale_dst_layout,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      ds_ri.colorAttachmentCount = 2;
+      ds_ri.pColorAttachments = ds_colors;
+      pRenderingInfo = &ds_ri;
+      cmdbuf->state.meta_downscale_dst_view = VK_NULL_HANDLE;
+      is_downscale_rp = true;
+   }
+
+   if (!is_downscale_rp) {
+      panvk_extract_mergeable_rp(cmdbuf, pRenderingInfo,
+                                 &cmdbuf->state.deferred_rp);
+   } else {
+      cmdbuf->state.deferred_rp.mergeable = false;
+   }
    cmdbuf->state.in_rendering = true;
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    if (resuming)
       cmdbuf->state.frag_lsc_dirty = true;
 
+   cmdbuf->state.meta_downscale_active = is_downscale_rp;
    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+   cmdbuf->state.meta_downscale_active = false;
 
    /* Renderpass lowering can fold an initial layout transition into
     * CmdBeginRendering() and report the old layout through

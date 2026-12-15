@@ -659,6 +659,16 @@ struct panvk_deferred_rp {
    struct panvk_deferred_rp_att stencil;
 };
 
+#define PANVK_MAX_DEFERRED_BLIT_BARRIERS 2
+
+struct panvk_deferred_blit {
+   bool active;
+   VkBlitImageInfo2 info;
+   VkImageBlit2 region;
+   uint32_t barrier_count;
+   VkImageMemoryBarrier2 barriers[PANVK_MAX_DEFERRED_BLIT_BARRIERS];
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
    VkCommandBufferUsageFlags flags;
@@ -704,6 +714,10 @@ struct panvk_cmd_buffer {
       struct panvk_deferred_clear active_clear_candidates[2];
       uint32_t active_clear_candidate_count;
       struct panvk_deferred_rp deferred_rp;
+      struct panvk_deferred_blit deferred_blit;
+      VkImageView meta_downscale_dst_view;
+      VkImageLayout meta_downscale_dst_layout;
+      bool meta_downscale_active;
    } state;
 };
 
@@ -711,6 +725,8 @@ void panvk_per_arch(flush_deferred_clears_for_image)(
    struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image);
 
 void panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf);
+
+void panvk_per_arch(flush_deferred_blit)(struct panvk_cmd_buffer *cmdbuf);
 
 static inline bool
 panvk_deferred_rp_uses_image(const struct panvk_deferred_rp *rp,
@@ -730,10 +746,19 @@ panvk_deferred_rp_uses_image(const struct panvk_deferred_rp *rp,
 }
 
 static inline void
+panvk_per_arch(cmd_flush_deferred_blit)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(cmdbuf->state.deferred_blit.active))
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
+}
+
+static inline void
 panvk_per_arch(cmd_flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
 {
    if (unlikely(cmdbuf->state.deferred_rp.active))
       panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   if (unlikely(cmdbuf->state.deferred_blit.active))
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
 }
 
 static inline void

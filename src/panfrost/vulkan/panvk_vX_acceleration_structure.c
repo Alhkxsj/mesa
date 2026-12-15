@@ -574,6 +574,7 @@ panvk_per_arch(CmdBuildAccelerationStructuresKHR)(
    if (infoCount == 0)
       return;
 
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
    panvk_per_arch(meta_compute_start)(cmdbuf, &save);
    cs_wait_slots(panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE),
                  dev->csf.sb.all_iters_mask);

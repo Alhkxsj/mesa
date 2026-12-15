@@ -884,6 +884,9 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
        * value if we don't set it here already.
        */
       .sample_count = 0,
+#if PAN_ARCH >= 10
+      .downscale_rts = cmdbuf->state.meta_downscale_active,
+#endif
 
       /* The hardware requires us to have at least one color target, even if
        * it's a dummy.
@@ -913,8 +916,10 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
          continue;
 
       render_state_set_color_attachment(cmdbuf, att, i);
-      att_width = MIN2(iview->vk.extent.width, att_width);
-      att_height = MIN2(iview->vk.extent.height, att_height);
+      if (!render->fb.layout.downscale_rts || i == 0) {
+         att_width = MIN2(iview->vk.extent.width, att_width);
+         att_height = MIN2(iview->vk.extent.height, att_height);
+      }
    }
 
    const VkRenderingAttachmentInfo *z_att = NULL, *s_att = NULL;

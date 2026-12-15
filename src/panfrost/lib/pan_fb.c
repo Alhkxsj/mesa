@@ -26,7 +26,8 @@ void
 GENX(pan_select_fb_tile_size)(struct pan_fb_layout *fb)
 {
    uint32_t rt_B_per_sa = 0;
-   for (unsigned rt = 0; rt < fb->rt_count; rt++) {
+   const unsigned tib_rt_count = fb->downscale_rts ? MIN2(fb->rt_count, 1) : fb->rt_count;
+   for (unsigned rt = 0; rt < tib_rt_count; rt++) {
       enum pipe_format format = fb->rt_formats[rt];
       if (format == PIPE_FORMAT_NONE)
          continue;
@@ -57,8 +58,10 @@ GENX(pan_select_fb_tile_size)(struct pan_fb_layout *fb)
     *
     * On v6 GPUs, doing this is not allowed; they *have* to pipeline.
     */
-    if (PAN_ARCH != 6 && fb->tile_size_px < 4 * 4)
-       fb->tile_size_px *= 2;
+   if (PAN_ARCH != 6 &&
+       (fb->tile_size_px < 4 * 4 ||
+        (fb->downscale_rts && fb->tile_size_px < 32 * 32)))
+      fb->tile_size_px *= 2;
 
    /* Clamp tile size to hardware limits */
    fb->tile_size_px =
@@ -653,6 +656,11 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
                                    store->rts[rt].msaa);
       }
 
+#if PAN_ARCH >= 10
+      if (fb->downscale_rts && rt == 1)
+         cfg.downscale_mode = MALI_RT_DOWNSCALE_2X;
+#endif
+
 #if PAN_ARCH >= 6
       cfg.clean_tile_write_enable = !!(ct.rts & BITFIELD_BIT(rt));
 #else
@@ -710,7 +718,7 @@ emit_rts(const struct pan_fb_desc_info *info,
       }
       rts++;
 
-      if (fb->rt_formats[rt] != PIPE_FORMAT_NONE) {
+      if (!fb->downscale_rts && fb->rt_formats[rt] != PIPE_FORMAT_NONE) {
          tile_rt_offset_B += pan_bytes_per_pixel_tib(fb->rt_formats[rt]) *
                              fb->tile_size_px * fb->sample_count;
       }
@@ -749,7 +757,7 @@ pan_fb_select_crc_rt(const struct pan_fb_desc_info *info, unsigned tile_size)
     */
    int best_rt = -1;
    unsigned best_bpp = 0;
-   if (!info->store || tile_size < 16 * 16)
+   if (!info->store || tile_size < 16 * 16 || info->fb->downscale_rts)
       return -1;
 
    for (unsigned i = 0; i < info->fb->rt_count; i++) {
