@@ -1223,7 +1223,15 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
    if (!total_bytes)
       return true;
 
-   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct panvk_cs_state *cs_state = &cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE];
+   struct cs_builder *b = &cs_state->builder;
+   const bool was_inline_only =
+      b->blocks.stack == NULL &&
+      ((b->cur_chunk.buffer.cpu == cs_state->last_barrier_chunk &&
+        b->cur_chunk.pos == cs_state->last_barrier_pos) ||
+       (cs_state->last_inline_copy_chunk != NULL &&
+        b->cur_chunk.buffer.cpu == cs_state->last_inline_copy_chunk &&
+        b->cur_chunk.pos == cs_state->last_inline_copy_pos));
    struct cs_index src_ptr = cs_scratch_reg64(b, 0);
    struct cs_index dst_ptr = cs_scratch_reg64(b, 2);
 
@@ -1307,6 +1315,14 @@ csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
          cs_flush_stores(b);
          off += c0;
       }
+   }
+
+   if (was_inline_only && b->blocks.stack == NULL) {
+      cs_state->last_inline_copy_chunk = b->cur_chunk.buffer.cpu;
+      cs_state->last_inline_copy_pos = b->cur_chunk.pos;
+   } else {
+      cs_state->last_inline_copy_chunk = NULL;
+      cs_state->last_inline_copy_pos = 0;
    }
 
    return true;
