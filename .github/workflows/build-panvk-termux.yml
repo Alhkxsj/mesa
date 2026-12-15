@@ -1,0 +1,388 @@
+name: Build PanVK kbase (Termux aarch64)
+
+on:
+  push:
+    branches:
+      - termux
+  workflow_dispatch:
+    inputs:
+      deb_date:
+        description: "Optional YYYYMMDD date tag for .deb version (defaults to UTC date)"
+        required: false
+        default: ""
+      deb_revision:
+        description: "Optional revision suffix for .deb version (defaults to run number)"
+        required: false
+        default: ""
+      enable_kraid:
+        description: "Enable KRAID Rust shader compiler (-Dpanfrost-rust=true)"
+        required: false
+        type: boolean
+        default: true
+      publish_release_tag:
+        description: "Optional GitHub Release tag to upload panvk-vulkan-termux-aarch64.deb (e.g. kbase-20261208)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-termux:
+    name: Build PanVK kbase Termux aarch64 (.deb)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git pkg-config build-essential ninja-build \
+            bison flex cmake python3 python3-pip python3-mako python3-yaml python3-ply \
+            glslang-tools spirv-tools \
+            llvm-19-dev libclang-19-dev libclang-cpp19-dev libclc-19-dev libllvmspirvlib-19-dev clang-19 \
+            libdrm-dev libelf-dev libexpat1-dev zlib1g-dev libzstd-dev dpkg-dev
+          python3 -m pip install --break-system-packages 'meson>=1.7.0'
+          meson --version
+          rustc --version
+          rustup target add aarch64-linux-android
+
+      - name: Install bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bindgen-cli@0.71.1
+
+      - name: Locate Android NDK and LLVM libclang
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "ERROR: Android NDK not found on runner" >&2
+            exit 1
+          fi
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          LIBCLANG_DIR="$(dirname "$(find /usr/lib/llvm-19/lib /usr/lib -name 'libclang.so*' -o -name 'libclang-19.so*' 2>/dev/null | head -n 1)")"
+          echo "NDK=$NDK"
+          echo "NDK_BIN=$NDK_BIN"
+          echo "NDK_SYSROOT=$NDK_SYSROOT"
+          echo "LIBCLANG_DIR=$LIBCLANG_DIR"
+          test -x "$NDK_BIN/aarch64-linux-android24-clang"
+          {
+            echo "NDK=$NDK"
+            echo "NDK_BIN=$NDK_BIN"
+            echo "NDK_SYSROOT=$NDK_SYSROOT"
+            echo "LIBCLANG_PATH=$LIBCLANG_DIR"
+          } >> "$GITHUB_ENV"
+
+      - name: Stage 1 - Build native host precompilers (mesa_clc, vtn_bindgen2, panfrost_compile)
+        run: |
+          meson setup build-host \
+            -Doptimization=2 \
+            -Ddebug=false \
+            -Dvulkan-drivers=panfrost \
+            -Dgallium-drivers= \
+            -Dpanfrost-kmds=kbase \
+            -Dpanfrost-rust=false \
+            -Dpanfrost-disassemble=false \
+            -Dplatforms= \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=enabled \
+            -Dmesa-clc=enabled \
+            -Dinstall-mesa-clc=true \
+            -Dprecomp-compiler=enabled \
+            -Dinstall-precomp-compiler=true \
+            -Dbuild-tests=false \
+            -Dvalgrind=disabled
+          ninja -C build-host -j"$(nproc)" \
+            src/compiler/clc/mesa_clc \
+            src/compiler/spirv/vtn_bindgen2 \
+            src/panfrost/clc/panfrost_compile
+          mkdir -p "$PWD/host-tools/bin"
+          cp build-host/src/compiler/clc/mesa_clc "$PWD/host-tools/bin/"
+          cp build-host/src/compiler/spirv/vtn_bindgen2 "$PWD/host-tools/bin/"
+          cp build-host/src/panfrost/clc/panfrost_compile "$PWD/host-tools/bin/"
+          chmod +x "$PWD/host-tools/bin/"*
+          echo "$PWD/host-tools/bin" >> "$GITHUB_PATH"
+          ls -lh "$PWD/host-tools/bin/"
+
+      - name: Stage 2 - Fetch Termux aarch64 sysroot and termux-elf-cleaner
+        run: |
+          sudo mkdir -p /data/data/com.termux/files/usr
+          sudo chown -R "$(id -u):$(id -g)" /data/data/com.termux
+          python3 - <<'PYEOF'
+          import gzip, os, subprocess, tempfile, urllib.request
+
+          REPOS = [
+              ("https://packages-cf.termux.dev/apt/termux-main/",
+               "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages.gz"),
+              ("https://packages-cf.termux.dev/apt/termux-x11/",
+               "https://packages-cf.termux.dev/apt/termux-x11/dists/x11/main/binary-aarch64/Packages.gz"),
+          ]
+
+          index = {}
+          for base, url in REPOS:
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              raw = gzip.decompress(urllib.request.urlopen(req, timeout=30).read()).decode("utf-8", "replace")
+              for block in raw.strip().split("\n\n"):
+                  info = {}
+                  for line in block.splitlines():
+                      if ": " in line:
+                          k, v = line.split(": ", 1)
+                          info[k] = v
+                  if "Package" in info and "Filename" in info:
+                      index[info["Package"]] = (base, info["Filename"])
+
+          PACKAGES = [
+              "libandroid-shmem",
+              "libandroid-support",
+              "libdrm",
+              "xorgproto",
+              "xorg-util-macros",
+              "libx11",
+              "libxcb",
+              "libxau",
+              "libxdmcp",
+              "libxshmfence",
+              "xcb-util-keysyms",
+              "libdisplay-info",
+              "zlib",
+              "zstd",
+              "liblzma",
+              "libexpat",
+              "libxext",
+              "libxfixes",
+              "libxrandr",
+              "libxrender",
+              "libxdamage",
+              "libxxf86vm",
+              "vulkan-headers",
+              "libc++",
+          ]
+
+          with tempfile.TemporaryDirectory() as tmp:
+              for pkg in PACKAGES:
+                  if pkg not in index:
+                      raise SystemExit(f"Missing Termux package in index: {pkg}")
+                  base, rel = index[pkg]
+                  deb_url = base + rel
+                  deb_path = os.path.join(tmp, os.path.basename(rel))
+                  print(f"Downloading {pkg}: {deb_url}", flush=True)
+                  req = urllib.request.Request(deb_url, headers={"User-Agent": "Mozilla/5.0"})
+                  with urllib.request.urlopen(req, timeout=60) as resp, open(deb_path, "wb") as f:
+                      f.write(resp.read())
+                  extract_dir = os.path.join(tmp, f"x_{pkg}")
+                  os.makedirs(extract_dir, exist_ok=True)
+                  subprocess.run(["dpkg-deb", "-x", deb_path, extract_dir], check=True)
+                  src_usr = os.path.join(extract_dir, "data/data/com.termux/files/usr")
+                  if os.path.isdir(src_usr):
+                      subprocess.run(["cp", "-a", src_usr + "/.", "/data/data/com.termux/files/usr/"], check=True)
+          PYEOF
+
+          # Build termux-elf-cleaner from upstream source
+          git clone --depth 1 https://github.com/termux/termux-elf-cleaner.git /tmp/termux-elf-cleaner
+          cmake -S /tmp/termux-elf-cleaner -B /tmp/termux-elf-cleaner/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/termux-elf-cleaner/build -j"$(nproc)"
+          cp /tmp/termux-elf-cleaner/build/termux-elf-cleaner "$PWD/host-tools/bin/"
+          "$PWD/host-tools/bin/termux-elf-cleaner" --version || true
+
+          # Sanity check pkg-config against Termux sysroot
+          PKG_CONFIG_LIBDIR=/data/data/com.termux/files/usr/lib/pkgconfig:/data/data/com.termux/files/usr/share/pkgconfig \
+            pkg-config --modversion libdrm x11 xcb xcb-dri3 xcb-present xcb-keysyms xshmfence libdisplay-info expat zlib libzstd
+
+      - name: Stage 3 - Cross-compile PanVK kbase for Termux aarch64
+        env:
+          ENABLE_KRAID: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_kraid == false && 'false' || 'true' }}
+        run: |
+          cat > termux-aarch64.cross <<EOF
+          [binaries]
+          c = ['${NDK_BIN}/aarch64-linux-android24-clang']
+          cpp = ['${NDK_BIN}/aarch64-linux-android24-clang++']
+          ar = '${NDK_BIN}/llvm-ar'
+          strip = '${NDK_BIN}/llvm-strip'
+          pkg-config = 'pkg-config'
+          rust = ['rustc', '--target=aarch64-linux-android', '-C', 'linker=${NDK_BIN}/aarch64-linux-android24-clang']
+
+          [built-in options]
+          c_args = ['-U__ANDROID__', '-DMESA_DETECT_OS_NO_ANDROID', '-D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__', '-I/data/data/com.termux/files/usr/include', '-Wno-unused-command-line-argument']
+          cpp_args = ['-U__ANDROID__', '-DMESA_DETECT_OS_NO_ANDROID', '-D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__', '-I/data/data/com.termux/files/usr/include', '-Wno-unused-command-line-argument']
+          c_link_args = ['-L/data/data/com.termux/files/usr/lib', '-Wl,-rpath=/data/data/com.termux/files/usr/lib', '-Wl,-rpath-link=/data/data/com.termux/files/usr/lib', '-landroid-shmem', '-Wl,--no-undefined-version']
+          cpp_link_args = ['-L/data/data/com.termux/files/usr/lib', '-Wl,-rpath=/data/data/com.termux/files/usr/lib', '-Wl,-rpath-link=/data/data/com.termux/files/usr/lib', '-landroid-shmem', '-Wl,--no-undefined-version']
+
+          [properties]
+          pkg_config_libdir = '/data/data/com.termux/files/usr/lib/pkgconfig:/data/data/com.termux/files/usr/share/pkgconfig'
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+          export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android24 --sysroot=${NDK_SYSROOT} -I/data/data/com.termux/files/usr/include"
+          echo "ENABLE_KRAID=${ENABLE_KRAID}"
+          echo "LIBCLANG_PATH=${LIBCLANG_PATH}"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=${BINDGEN_EXTRA_CLANG_ARGS}"
+
+          meson setup build-termux \
+            --cross-file termux-aarch64.cross \
+            -Doptimization=3 \
+            -Ddebug=false \
+            -Db_ndebug=true \
+            -Dprefix=/data/data/com.termux/files/usr \
+            -Dlibdir=lib \
+            -Dplatforms=x11 \
+            -Dvulkan-drivers=panfrost \
+            -Dpanfrost-kmds=kbase \
+            -Dgallium-drivers= \
+            -Dpanfrost-rust="${ENABLE_KRAID}" \
+            -Dpanfrost-disassemble=false \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dmesa-clc=system \
+            -Dprecomp-compiler=system \
+            -Dbuild-tests=false \
+            -Dvalgrind=disabled
+
+          ninja -C build-termux -j"$(nproc)" \
+            src/panfrost/vulkan/libvulkan_panfrost.so \
+            src/panfrost/vulkan/panvk-kbase-powerd
+
+      - name: Stage 4 - Clean ELF, verify ABI, and package Termux .deb
+        env:
+          DEB_DATE_INPUT: ${{ inputs.deb_date }}
+          DEB_REV_INPUT: ${{ inputs.deb_revision }}
+          ENABLE_KRAID: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_kraid == false && 'false' || 'true' }}
+        run: |
+          PREFIX_REL="data/data/com.termux/files/usr"
+          PKG_ROOT="$PWD/pkg-termux"
+          rm -rf "$PKG_ROOT" out
+          mkdir -p \
+            "$PKG_ROOT/DEBIAN" \
+            "$PKG_ROOT/$PREFIX_REL/lib" \
+            "$PKG_ROOT/$PREFIX_REL/bin" \
+            "$PKG_ROOT/$PREFIX_REL/etc/profile.d" \
+            "$PKG_ROOT/$PREFIX_REL/share/vulkan/icd.d" \
+            out
+
+          cp build-termux/src/panfrost/vulkan/libvulkan_panfrost.so \
+             "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so"
+          cp build-termux/src/panfrost/vulkan/panvk-kbase-powerd \
+             "$PKG_ROOT/$PREFIX_REL/bin/panvk-kbase-powerd"
+
+          "${NDK_BIN}/llvm-strip" --strip-unneeded \
+            "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so" \
+            "$PKG_ROOT/$PREFIX_REL/bin/panvk-kbase-powerd"
+          termux-elf-cleaner --api-level 24 \
+            "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so" \
+            "$PKG_ROOT/$PREFIX_REL/bin/panvk-kbase-powerd"
+
+          echo "=== ELF check: libvulkan_panfrost.so ==="
+          file "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so"
+          readelf -d "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH'
+          if readelf -d "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so" | grep -qE 'libc\.so\.6|libstdc\+\+\.so\.6|ld-linux'; then
+            echo "ERROR: glibc runtime dependency leaked into Termux binary!" >&2
+            exit 1
+          fi
+          if [ "${ENABLE_KRAID}" = "true" ]; then
+            strings "$PKG_ROOT/$PREFIX_REL/lib/libvulkan_panfrost.so" | grep -q "KRAID_DEBUG"
+            echo "Verified KRAID Rust compiler embedded in libvulkan_panfrost.so"
+          fi
+
+          echo "=== ELF check: panvk-kbase-powerd ==="
+          file "$PKG_ROOT/$PREFIX_REL/bin/panvk-kbase-powerd"
+          readelf -d "$PKG_ROOT/$PREFIX_REL/bin/panvk-kbase-powerd" | grep -E 'NEEDED|RPATH|RUNPATH'
+
+          cat > "$PKG_ROOT/$PREFIX_REL/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json" <<'EOF'
+          {
+            "file_format_version": "1.0.1",
+            "ICD": {
+              "library_path": "/data/data/com.termux/files/usr/lib/libvulkan_panfrost.so",
+              "api_version": "1.4.0"
+            }
+          }
+          EOF
+
+          cat > "$PKG_ROOT/$PREFIX_REL/etc/profile.d/panvk-kbase.sh" <<'EOF'
+          # panvk-kbase (Alhkxsj/mesa) for Termux native bionic
+          export PANVK_KBASE_DEVICE=${PANVK_KBASE_DEVICE:-/dev/mali0}
+          export PAN_KMOD_RESTRICT_TO_BACKENDS=${PAN_KMOD_RESTRICT_TO_BACKENDS:-kbase}
+          export PANVK_KBASE_WSI_NATIVE=${PANVK_KBASE_WSI_NATIVE:-1}
+          export PANVK_KBASE_DRI3=${PANVK_KBASE_DRI3:-raw}
+
+          _ICD=/data/data/com.termux/files/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json
+          if [ -f "$_ICD" ]; then
+            export VK_ICD_FILENAMES="$_ICD"
+            export VK_DRIVER_FILES="$_ICD"
+          fi
+          unset _ICD
+          EOF
+
+          MESA_VER="$(tr -d '[:space:]' < VERSION)"
+          DEB_DATE="${DEB_DATE_INPUT:-$(date -u +%Y%m%d)}"
+          DEB_REV="${DEB_REV_INPUT:-${GITHUB_RUN_NUMBER}}"
+          GIT_SHA="$(git rev-parse --short=10 HEAD)"
+          DEB_VER="${MESA_VER}-termux${DEB_DATE}.${DEB_REV}"
+          INSTALLED_KB="$(du -sk "$PKG_ROOT/data" | awk '{print $1}')"
+
+          cat > "$PKG_ROOT/DEBIAN/control" <<EOF
+          Package: mesa-panvk-kbase
+          Version: ${DEB_VER}
+          Architecture: aarch64
+          Maintainer: Alhkxsj <Alhkxsj@users.noreply.github.com>
+          Installed-Size: ${INSTALLED_KB}
+          Depends: libandroid-shmem, libdrm, libx11, libxcb, libxshmfence, xcb-util-keysyms, libdisplay-info, libexpat, zlib, zstd, libc++
+          Section: graphics
+          Priority: optional
+          Description: Mesa PanVK kbase Vulkan 1.4 driver for Mali CSF GPUs (Termux native bionic)
+           PanVK Vulkan 1.4 driver over vendor mali_kbase CSF UAPI (/dev/mali0)
+           with KRAID Rust compiler, BVH4 ray tracing, and multi-SoC support.
+           Source: Alhkxsj/mesa termux (${GIT_SHA}).
+          EOF
+
+          cat > "$PKG_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/data/data/com.termux/files/usr/bin/sh
+          set -e
+          P=/data/data/com.termux/files/usr
+          if [ -x "$P/bin/termux-elf-cleaner" ]; then
+            "$P/bin/termux-elf-cleaner" "$P/lib/libvulkan_panfrost.so" "$P/bin/panvk-kbase-powerd" >/dev/null 2>&1 || true
+          fi
+          echo "mesa-panvk-kbase installed. Restart your Termux shell or run: source $P/etc/profile.d/panvk-kbase.sh"
+          EOF
+          chmod 0755 "$PKG_ROOT/DEBIAN/postinst"
+
+          dpkg-deb --root-owner-group --build "$PKG_ROOT" out/panvk-vulkan-termux-aarch64.deb
+          dpkg-deb -I out/panvk-vulkan-termux-aarch64.deb
+          dpkg-deb -c out/panvk-vulkan-termux-aarch64.deb
+          (cd out && sha256sum panvk-vulkan-termux-aarch64.deb > SHA256SUMS.termux.txt && cat SHA256SUMS.termux.txt)
+          ls -lh out/
+
+      - name: Upload Termux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-vulkan-termux-aarch64
+          path: out/
+          retention-days: 14
+
+      - name: Publish to GitHub Release (optional)
+        if: ${{ inputs.publish_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" out/panvk-vulkan-termux-aarch64.deb --clobber
+          echo "Uploaded panvk-vulkan-termux-aarch64.deb to release $RELEASE_TAG"
