@@ -120,6 +120,9 @@ struct pan_fb_layout {
    /** Sample count for this framebuffer */
    uint8_t sample_count;
 
+   /** Downscale RT0 tile buffer 2x into RT1 during writeback (v10+ mipmap gen) */
+   bool downscale_rts;
+
    /** Color render target formats
     *
     * If a render target is unused, set it to PIPE_FORMAT_NONE.

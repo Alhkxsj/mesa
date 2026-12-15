@@ -6014,6 +6014,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.resource_copy_region = zink_resource_copy_region;
    ctx->base.image_copy_buffer = zink_image_copy_buffer;
    ctx->base.blit = zink_blit;
+   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_PANVK)
+      ctx->base.generate_mipmap = zink_generate_mipmap;
    ctx->base.create_stream_output_target = zink_create_stream_output_target;
    ctx->base.stream_output_target_destroy = zink_stream_output_target_destroy;
 

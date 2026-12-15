@@ -1124,6 +1124,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       caps->max_texture_array_layers : 0;
    caps->sparse_texture_full_array_cube_mipmaps =
       screen->info.feats.features.sparseResidencyImage2D;
+   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_PANVK)
+      caps->generate_mipmap = true;
    caps->query_sparse_texture_residency =
       screen->info.feats.features.sparseResidency2Samples &&
       screen->info.feats.features.shaderResourceResidency;

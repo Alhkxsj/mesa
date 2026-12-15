@@ -284,6 +284,15 @@ zink_blit(struct pipe_context *pctx,
           const struct pipe_blit_info *info);
 
 bool
+zink_generate_mipmap(struct pipe_context *pctx,
+                     struct pipe_resource *pt,
+                     enum pipe_format format,
+                     unsigned base_level,
+                     unsigned last_level,
+                     unsigned first_layer,
+                     unsigned last_layer);
+
+bool
 zink_blit_region_fills(struct u_rect region, unsigned width, unsigned height);
 
 bool

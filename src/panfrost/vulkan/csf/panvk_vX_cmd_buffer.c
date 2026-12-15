@@ -1118,6 +1118,53 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   if (unlikely(cmdbuf->state.deferred_blit.active)) {
+      const VkPipelineStageFlags2 xfer_stages =
+         VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+         VK_PIPELINE_STAGE_2_BLIT_BIT |
+         VK_PIPELINE_STAGE_2_COPY_BIT |
+         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+      const VkAccessFlags2 xfer_access =
+         VK_ACCESS_2_TRANSFER_READ_BIT |
+         VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      bool can_defer =
+         pDependencyInfo->dependencyFlags == 0 &&
+         pDependencyInfo->memoryBarrierCount == 0 &&
+         pDependencyInfo->bufferMemoryBarrierCount == 0 &&
+         pDependencyInfo->imageMemoryBarrierCount > 0 &&
+         cmdbuf->state.deferred_blit.barrier_count +
+               pDependencyInfo->imageMemoryBarrierCount <=
+            PANVK_MAX_DEFERRED_BLIT_BARRIERS;
+
+      for (uint32_t i = 0; can_defer && i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
+         const bool valid_layout =
+            ib->newLayout == VK_IMAGE_LAYOUT_GENERAL ||
+            ib->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+            ib->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         if (ib->pNext != NULL ||
+             ib->image != cmdbuf->state.deferred_blit.info.dstImage ||
+             ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
+             ib->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+             !valid_layout ||
+             (ib->srcStageMask & ~xfer_stages) ||
+             (ib->dstStageMask & ~xfer_stages) ||
+             (ib->srcAccessMask & ~xfer_access) ||
+             (ib->dstAccessMask & ~xfer_access))
+            can_defer = false;
+      }
+
+      if (can_defer) {
+         for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+            cmdbuf->state.deferred_blit.barriers[cmdbuf->state.deferred_blit.barrier_count++] =
+               pDependencyInfo->pImageMemoryBarriers[i];
+         }
+         return;
+      }
+
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
+   }
    if (unlikely(cmdbuf->state.deferred_rp.active)) {
       const VkPipelineStageFlags2 att_stages =
          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
