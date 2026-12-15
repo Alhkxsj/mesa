@@ -2660,7 +2660,8 @@ get_render_ctx(struct panvk_cmd_buffer *cmdbuf)
       memcpy(cur, cmdbuf->state.active_clear_candidates,
              cur_count * sizeof(cur[0]));
       cmdbuf->state.active_clear_candidate_count = 0;
-      if (cmdbuf->state.deferred_clear_count > 0) {
+      if (cmdbuf->state.deferred_clear_count > 0 &&
+          cmdbuf->state.deferred_clear_saw_barrier) {
          cmdbuf->state.in_rendering = false;
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
          VkRenderingInfo ri;
@@ -10681,23 +10682,42 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       panvk_extract_clear_candidate(cmdbuf, pRenderingInfo, candidates);
 
    if (unlikely(cmdbuf->state.deferred_clear_count > 0)) {
-      bool must_flush =
-         candidate_count == 0 ||
-         cmdbuf->state.deferred_clear_count + candidate_count >
-            PANVK_MAX_DEFERRED_CLEARS;
-      if (!must_flush) {
-         for (uint32_t c = 0; !must_flush && c < candidate_count; c++) {
-            for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
-               if (cmdbuf->state.deferred_clears[d].image ==
-                   candidates[c].image) {
-                  must_flush = true;
-                  break;
-               }
+      if (cmdbuf->state.deferred_clear_saw_barrier ||
+          cmdbuf->state.deferred_clear_count + candidate_count >
+             PANVK_MAX_DEFERRED_CLEARS) {
+         panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
+      } else {
+         /* Flush only deferred clears whose image overlaps an attachment of
+          * this render pass (and wasn't already folded/superseded above). */
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+            const VkRenderingAttachmentInfo *ca =
+               &pRenderingInfo->pColorAttachments[i];
+            if (ca->imageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(panvk_image_view, iv, ca->imageView);
+               panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf,
+                                                               iv->vk.image);
+            }
+            if (ca->resolveImageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(panvk_image_view, riv, ca->resolveImageView);
+               panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf,
+                                                               riv->vk.image);
             }
          }
+         if (pRenderingInfo->pDepthAttachment &&
+             pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(panvk_image_view, zv,
+                           pRenderingInfo->pDepthAttachment->imageView);
+            panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf,
+                                                            zv->vk.image);
+         }
+         if (pRenderingInfo->pStencilAttachment &&
+             pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(panvk_image_view, sv,
+                           pRenderingInfo->pStencilAttachment->imageView);
+            panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf,
+                                                            sv->vk.image);
+         }
       }
-      if (must_flush)
-         panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
    }
 
    cmdbuf->state.active_clear_candidate_count = candidate_count;

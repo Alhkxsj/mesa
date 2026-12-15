@@ -818,10 +818,11 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 #if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
-#if PAN_ARCH >= 10
+   VK_FROM_HANDLE(panvk_image, src_img, pBlitImageInfo->srcImage);
+   VK_FROM_HANDLE(panvk_image, dst_img, pBlitImageInfo->dstImage);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
    panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
-#endif
 #endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
@@ -837,10 +838,11 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 #if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
-#if PAN_ARCH >= 10
+   VK_FROM_HANDLE(panvk_image, src_img, pResolveImageInfo->srcImage);
+   VK_FROM_HANDLE(panvk_image, dst_img, pResolveImageInfo->dstImage);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
    panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
-#endif
 #endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};

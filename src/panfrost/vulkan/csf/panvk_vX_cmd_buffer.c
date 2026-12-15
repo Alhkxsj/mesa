@@ -1269,16 +1269,10 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
    if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
                 !cmdbuf->state.in_rendering)) {
-      bool flush_all = false;
-      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
-         const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
-         if ((mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
-             (mb->dstAccessMask &
-              (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))) {
-            flush_all = true;
-            break;
-         }
-      }
+      /* Global memory barriers can make deferred-cleared images visible to
+       * subsequent shader/transfer/host accesses without naming an image, so
+       * flush all deferred clears before emitting the barrier. */
+      bool flush_all = pDependencyInfo->memoryBarrierCount > 0;
       for (uint32_t i = 0; !flush_all && i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
          const VkBufferMemoryBarrier2 *bb = &pDependencyInfo->pBufferMemoryBarriers[i];
          if (bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex ||
@@ -1292,6 +1286,17 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       if (flush_all) {
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
       } else {
+         const VkAccessFlags2 att_access =
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+         const VkPipelineStageFlags2 att_stages =
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
          for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
             const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
             const bool layout_leaves_att =
@@ -1302,17 +1307,15 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                ib->newLayout != VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL &&
                ib->newLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
                ib->newLayout != VK_IMAGE_LAYOUT_GENERAL;
+            const bool non_att_dst =
+               (ib->dstAccessMask & ~att_access) != 0 ||
+               (ib->dstStageMask & ~att_stages) != 0;
             if (ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
-                (ib->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
-                (ib->dstAccessMask &
-                 (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
-                layout_leaves_att) {
+                layout_leaves_att || non_att_dst) {
                VK_FROM_HANDLE(panvk_image, img, ib->image);
                panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, &img->vk);
             }
          }
-         if (cmdbuf->state.deferred_clear_count > 0)
-            cmdbuf->state.deferred_clear_saw_barrier = true;
       }
    }
    struct panvk_cs_deps deps = {0};
