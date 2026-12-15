@@ -9,6 +9,8 @@ VALID_COMMON_VK_OPTIONS = {
     "force_vk_devicename",
     "force_vk_vendor",
     "heap_memory_percent",
+    "vk_lower_terminate_to_discard",
+    "vk_zero_vram",
 }
 
 def declare_options():
@@ -38,7 +40,13 @@ def declare_options():
           c_name="force_enable_shader_atomics"),
     ]
 
-    debug_options = []
+    debug_options = [
+        B("pan_dont_care_as_load", False,
+          "Treat VK_ATTACHMENT_LOAD_OP_DONT_CARE as LOAD on tile-based GPUs "
+          "(workaround for engines such as Kex Engine / Unity that rely on "
+          "previous attachment contents).",
+          c_name="dont_care_as_load"),
+    ]
     features_options = []
     performance_options = []
 

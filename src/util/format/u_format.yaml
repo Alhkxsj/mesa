@@ -1485,6 +1485,76 @@
   block: {width: 12, height: 12, depth: 1}
   channels: [X128]
   swizzles: [X, Y, Z, W]
+- name: ASTC_3x3x3_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 3, height: 3, depth: 3}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_4x3x3_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 4, height: 3, depth: 3}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_4x4x3_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 4, height: 4, depth: 3}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_4x4x4_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 4, height: 4, depth: 4}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_5x4x4_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 5, height: 4, depth: 4}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_5x5x4_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 5, height: 5, depth: 4}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_5x5x5_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 5, height: 5, depth: 5}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_6x5x5_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 6, height: 5, depth: 5}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_6x6x5_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 6, height: 6, depth: 5}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
+- name: ASTC_6x6x6_FLOAT
+  layout: astc
+  sublayout: astc_hdr
+  colorspace: RGB
+  block: {width: 6, height: 6, depth: 6}
+  channels: [X128]
+  swizzles: [X, Y, Z, W]
 
 
 - name: ATC_RGB

@@ -29,6 +29,18 @@ enum panvk_perf_knob {
    PANVK_PERF_LOGICOP_FPK = 1 << 5,
    /* Device-wide command buffer CS/descriptor/TLS slab cache. */
    PANVK_PERF_CMD_SLAB_CACHE = 1 << 6,
+   /* Skip vk_check_printf_status/u_printf drain when no shader uses printf. */
+   PANVK_PERF_PRINTF_FAST_SKIP = 1 << 7,
+   /* Promote small static Valhall CSF UBO loads into unused FAU slots. */
+   PANVK_PERF_CSF_FAU_PUSH_UBO = 1 << 8,
+   /* Batch multi-cmdbuf kbase CSF submits and move L2+LSC clean to submit end. */
+   PANVK_PERF_KBASE_SUBMIT_BATCH = 1 << 9,
+   /* Enable 5th-Gen Valhall (arch >= 12) Deferred Vertex Shading (DVS). */
+   PANVK_PERF_KBASE_DVS = 1 << 10,
+   /* Lazily compile auxiliary FS variants (DEPTH_BOUNDS / STATISTICS). */
+   PANVK_PERF_FS_LAZY_VARIANTS = 1 << 11,
+   /* Use U_INTERLEAVED + direct GPU copy for ASTC/ETC2 compressed images. */
+   PANVK_PERF_COMPRESSED_U_TILED = 1 << 12,
 };
 
 extern uint32_t panvk_perf_knobs;

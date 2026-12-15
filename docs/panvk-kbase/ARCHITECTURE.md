@@ -1,75 +1,167 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](ARCHITECTURE.md) | [简体中文](ARCHITECTURE.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
 
-# PanVK kbase 架构与环境变量参考
+# Architecture, Subsystems & Environment Variables
 
-## 1. 核心架构概览
-
-本驱动在 Mesa PanVK 基础上实现了独立的 `pan_kmod` kbase CSF 后端（`src/panfrost/lib/kmod/kbase_*.c` 与 `src/panfrost/vulkan/panvk_kbase_*.c`），直接经 `/dev/mali0`（闭源 `mali_kbase` CSF UAPI 1.30）驱动 Mali-G925，不依赖内核 DRM/panthor。
-
-### 关键子系统
-
-1. **单 CSG + 固件 Tiler-OOM 增量渲染**（默认开启）：
-   - 每条 Vulkan 队列使用单个持久 kbase CSG（Queue Group），启用 `BASE_CSF_TILER_OOM_EXCEPTION_FLAG` 与命令流驱动的 tiler heap 维护，由固件自动触发增量 fragment pass 并回收 chunk，取代旧版用户态整堆重建。
-   - **DVS 物理核缓冲尺寸**（`csf/panvk_kbase_compute_queue.inc`）：按 `util_last_bit64(shader_present)`（而非 `util_bitcount64`）分配 `dvs_buf` 槽位。Mali-G925 `shader_present=0xee0077` 虽仅 12 个活跃核，但最高物理核号为 23，必须按 24 个槽位分配（145 页），否则高编号核心（如 Core 19）写入时会触发 L3 `TRANSLATION_FAULT` / `CS_BUS_FAULT`。
-2. **全 GPU 原生同步（Timeline / Binary / External）**：
-   - 跨 Vulkan 队列 Timeline Semaphore 与同队列 Binary Semaphore 在命令流中走 `SYNC_WAIT` / `SYNC_ADD` + CSF event memory，避免 CPU 串行轮询阻塞。
-   - `VK_KHR_external_fence_fd` / `VK_KHR_external_semaphore_fd` 接入 kbase KCPU `sync_file` 导入导出路径。
-3. **非 IO 一致性设备的缓存与 X11 DRI3 WSI**：
-   - Swapchain 缓冲通过 `/dev/dma_heap/system` 分配，支持 Termux:X11 原生 DRI3（`raw` / `std`）呈现与 Present Fence 等待。
-   - 在 `src/vulkan/wsi/wsi_common_x11.c`（`x11_present_to_x11_dri3`）中，对启用 `wait_present_before_queue` 且携带 `dma_buf_fd` 的缓冲执行 `DMA_BUF_IOCTL_SYNC`（`START|READ` → `END|READ`，含 `EINTR` 重试），修复非 IO 一致性平台上 Termux:X11 CPU `mmap` 读取到陈旧/全零像素的问题（零拷贝、原生性能）。
-4. **CSF 原生二级命令缓冲遮挡查询继承（`inheritedQueries`）**：
-   - `panvk_cmd_query.h` / `csf/panvk_cmd_buffer.h` / `csf/panvk_vX_cmd_buffer.c` / `csf/panvk_vX_cmd_draw.c` / `csf/panvk_vX_cmd_query.c`：二级 CB 声明 `occlusionQueryEnable` 时，直接配置 `MALI_OCCLUSION_MODE_COUNTER`，绘制阶段保留主 CB 的 `IDVS.OQ` 寄存器；若主 CB 未开启遮挡查询，则安全重定向至子队列 `dummy_oq` 地址。
-5. **Arch 12+ 编译器修复（`bifrost_nir.c`）**：
-   - 修复 `bifrost_make_unified_idvs_shader` 漏遍历控制流后的 `load_shader_output_pan`，以及 `bifrost_compile_shader_nir` 对带 `writes_memory` 的顶点着色器在 `POSITION`/`ATTRIB`/`VARY` 间误克隆 3 份的问题。
-6. **GPU 原生多视口与视口索引（`multiViewport` / `VK_EXT_shader_viewport_index_layer`）**：
-   - 在 CSF（`PAN_ARCH >= 10`）上启用 `maxViewports=16`、`multiViewport`、`shaderOutputViewportIndex` 和 `VK_EXT_shader_viewport_index_layer`；低于 Vulkan 1.4 时回退到单视口。
-   - 顶点着色器写 `gl_ViewportIndex` 时，在收集 varying 格式前从硬件输出中移除 `VARYING_SLOT_VIEWPORT`，避免它和 `VARYING_SLOT_LAYER` 在 Position FIFO 偏移 2 处冲突；同时编译 `PANVK_VS_VARIANT_POLY_POS`，把每顶点视口索引写入 GPU 缓冲。
-   - 片元着色器读取 `VARYING_SLOT_VIEWPORT` 时，改为读 `sysvals.vs.viewport_index`，复用原来的 4 字节 `_pad_xfb` 槽位。
-   - GPU 图元提取/剔除管线按 provoking vertex 的 `gl_ViewportIndex` 过滤图元，越界值映射到视口 0，然后按视口逐个发起 IDVS 绘制，并为每个视口设置变换、scissor、深度范围和负高度时的绕序符号。
+Technical reference for the PanVK `mali_kbase` CSF backend, its runtime environment variables, and verified hardware/kernel limits.
 
 ---
 
-## 2. 运行时环境变量全表（按源码核实）
+## 1. Overview
 
-### 常用运行配置
-
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `PANVK_KBASE_DEVICE` | 无（`/etc/profile.d` 设为 `/dev/mali0`） | 指定 kbase 设备节点路径（须匹配 `/dev/mali<N>`）。 |
-| `PAN_KMOD_RESTRICT_TO_BACKENDS` | 无（`/etc/profile.d` 设为 `kbase`） | 限制 `pan_kmod` 仅使用 `kbase` 后端，跳过 DRM 探测。 |
-| `PANVK_KBASE_WSI_NATIVE` | 未设置（`/etc/profile.d` 设为 `1`） | 启用原生 X11 DRI3/Present WSI 与 swapchain 扩展。注意：运行无窗口 CTS 时须取消该变量（见 `DEVELOPMENT.md`）。 |
-| `PANVK_KBASE_DRI3` | `std`（`/etc/profile.d` 设为 `raw`） | X11 DRI3 呈现模式：`raw`（Termux:X11 raw-FD 路径）或 `std`（标准 DRI3）。 |
-| `PANVK_KBASE_WSI_SW` | 未设置 | 仅在无 `PANVK_KBASE_WSI_NATIVE` 时启用软件 X11 WSI（如 Xvfb 调试）。 |
-| `PANVK_KBASE_DMA_HEAP` | `/dev/dma_heap/system` | 覆盖 swapchain / 外部内存使用的 dma-heap 设备路径。 |
-| `PANVK_KBASE_DVFS` | 默认启用 | 调整或禁用 kbase DVFS 提示策略（`panvk_kbase_dvfs.c`）。 |
-
-### 调试、回退与实验开关（`PANVK_KBASE_EXPERIMENT` 逗号分隔）
-
-| 环境变量 / Token | 作用 |
-|---|---|
-| `PANVK_KBASE_EXPERIMENT=apiVersion1.3` / `1.2` / `1.1` / `1.0` | 显式逐级回退对外报告的 Vulkan API 版本与对应特性面（4 档回退校验）。 |
-| `PANVK_KBASE_EXPERIMENT=csgPerSubqueue` | 回退到旧版每 subqueue 独立 CSG 布局（同时关闭 tiler heap ops）。 |
-| `PANVK_KBASE_EXPERIMENT=noTilerHeapOps` | 保持单 CSG，关闭命令流 tiler heap ops（回退用户态换堆）。 |
-| `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` | 实验性开启 `vertexPipelineStoresAndAtomics`（详见 `STATUS.md` 中硬件重复执行限制）。 |
-| `PANVK_KBASE_USER_CACHE_SYNC` | 覆盖用户态缓存同步行为（`kbase_kmod.c`）。 |
-| `PANVK_KBASE_WSI_KCPU_FENCES` | 控制 WSI KCPU fence 路径（`panvk_wsi.c`）。 |
-| `PANVK_KBASE_DRI3_IDLE_FENCE` / `MESA_X11_NO_PRESENT_IDLE_FENCE` | 调试 X11 DRI3 present idle fence 行为。 |
-| `PANVK_KBASE_WAIT_SPIN_US` | 设置等待完成前的用户态短自旋微秒数（`kbase_csf.c`）。 |
-| `PANVK_KBASE_DIAG_CSF` | 输出 CSF 队列诊断日志（`kbase_csf.c`）。 |
-| `PANVK_KBASE_TIMELINE_NO_WAKE` | 调试开关：禁用 timeline 主动唤醒（`panvk_kbase_timeline.c`）。 |
+```text
+  Vulkan Apps / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / Engines
+                             │
+               libvulkan_panfrost_kbase.so
+    ┌────────────────────────┴────────────────────────┐
+    │ PanVK Vulkan 1.4 Frontend + NIR Lowering        │
+    │  • BVH4/HPLOC/Refit RT · BC1-7 Decode · VRS     │
+    │  • FAU Push-UBO · FS Lazy Variants · TBDR       │
+    ├────────────────────────┬────────────────────────┤
+    │ Bifrost (C, default)   │ KRAID (Rust, opt-in)   │
+    └───────────┬────────────┴────────────┬───────────┘
+                ▼                         ▼
+┌─────────────────────────────┐  ┌─────────────────────────────┐
+│ pan_kmod kbase CSF Backend  │  │ WSI (X11 DRI3 / Wayland)    │
+│  • Dual Queues (CS / GFX)   │  │  • DRI3 raw / std           │
+│  • Multi-CmdBuf Batching    │  │  • DRM-less Wayland kopper  │
+│  • 12-Bucket LIFO/LRU Cache │  │  • KCPU sync_file fences    │
+│  • WFE / Adaptive-ISB Wait  │  └─────────────────────────────┘
+│  • MTK SLC (group 6)        │
+└──────────────┬──────────────┘
+               │ ioctl / mmap
+      /dev/mali0 (mali_kbase)      @panvk-kbase-powerd (SOCK_SEQPACKET)
+                                     └─ panvk-kbase-powerd + guardian
+                                        52-OPP Energy Model / 40Hz / IPA PID
+                                        GED GPU + DCS + DVFSRC DDR
+```
 
 ---
 
-## 3. 本地验证资料（不随仓库分发）
+## 2. Subsystems
 
-以下目录只存在于开发机，公开构建不需要它们。`$WORKSPACE` 指开发机
-放置这些同级仓库的目录，不是仓库内的变量。仓库文档和脚本不应依赖这些
-路径；需要复现时，用 `PANVK_BUILD_ROOT` 或命令参数显式指定。
+### 2.1 `kbase` Kernel Interface, CSF Submission & Caching
 
-| 资源 | 示例路径 | 用途 |
+- **UAPI & queues** (`src/panfrost/lib/kmod/kbase_{kmod,csf}.c`, `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc`):
+  - Talks directly to `/dev/mali0` (`mali_kbase` CSF, UAPI `1.18`–`1.30`, covering r44 G720 and r49p1 G925), exposing Compute and Graphics queue families.
+  - Fixes `KBASE_GPUPROP_RAW_THREAD_FEATURES` masking (`& 0x3fffff`, 65,536 regs/core) and upstream `pan_compute_max_threads_per_core()` truncation, restoring 2048 threads/core occupancy on Valhall.
+  - Batches up to 32 command buffers per `vkQueueSubmit` into one ring entry / doorbell per active subqueue (`PANVK_KBASE_SUBMIT_BATCH=1`), skips full-chip `L2+LSC` clean at secondary command buffer boundaries, and fuses pure-graphics timeline semaphore signals into the trailing batch to avoid extra doorbells.
+  - Per-subqueue cache flush attribution (`collect_subqueue_cache_flushes()`): `HOST_WRITE` flushes only target subqueues and RO L1 `OTHERS=INVALIDATE` filters by destination stages, avoiding waking idle `COMPUTE` subqueues on graphics RTT barriers.
+- **Low-overhead waiting**:
+  - `kbase_csf_wait()` atomically polls `seqno_map` on `IO_COHERENT` BOs using `CNTVCT_EL0` with adaptive `1× / 4× / 8× ISB` backoff by default (`PANVK_KBASE_WAIT_WFE=0`; opt-in `=1` uses AArch64 `sevl/wfe/ldaxr`, which adds ~20 µs kernel IRQ wakeup latency on ultra-short submits). Timeline semaphore waits in `panvk_kbase_timeline.c` use `sevl/wfe/ldaxr` up to 2 ms by default (`PANVK_KBASE_NO_WFE=1` disables) to avoid the condvar/timer-slack cliff on `glFinish`/`vkWaitSemaphores`.
+- **12-bucket BO cache & MediaTek SLC**:
+  - `kbase_kmod.c` implements a 12-bucket power-of-2 BO cache (`4 KiB`–`8 MiB`), exact `(vm, size, req_flags)` matching, per-bucket LIFO (warm TLB/SLC) + global LRU (64 MiB cap / 2 s TTL, `munmap`/`MEM_FREE` outside locks, automatic flush-and-retry on OOM).
+  - `kbase_kmod_dev_gpu_mem_group()` detects `/sys/devices/platform/mgm` and `prod_id` to bind GPU-only memory and tiler heaps to MTK SLC `group 6` on Dimensity G720/G925 (falling back to `group 0` on error). Internal control/sync BOs (CSF rings, seqno, timeline, `priv_bo`) use hardware ACE-Lite `IO_COHERENT`.
+
+### 2.2 Power, DVFS & Thermal Arbiter (`panvk-kbase-powerd`)
+
+Implemented in `src/panfrost/vulkan/panvk_kbase_powerd.c`, `panvk_kbase_dvfs.c`, and `panvk_kbase_power_proto.h`:
+
+- **Process isolation & crash recovery**:
+  - Vulkan processes do not write GED/DVFSRC sysfs directly. They connect to `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` (depends only on `libc.so.6`, auto-spawned on demand) over abstract `SOCK_SEQPACKET` (`@panvk-kbase-powerd`) with `SO_PEERCRED` auth (max 8 conns/PID, 64 clients).
+  - If a client crashes or receives `SIGKILL`, the kernel closes the socket and the arbiter immediately drops its vote. A pipe-watched guardian child (`panvk-powerd-g`) restores hardware baseline if the arbiter itself is killed with `SIGKILL`.
+- **52-OPP Energy Model & 40 Hz hardware busy telemetry**:
+  - Parses `/proc/gpufreqv2/stack_working_opp_table` (52 OPPs on MT6991, `338..1612 MHz`) and `/sys/class/devfreq/mtk-dvfsrc-devfreq/available_frequencies` (10 DDR OPPs, `754..9594 MHz`). Computes normalized dynamic power $P(f) \propto f \cdot V(f)^2$ to find the core-first DCS knee (~`572 MHz`) and the `balanced` 55% efficiency knee (~`1,170 MHz`).
+  - Clients sample `IO_COHERENT` CSF `seqno_map` at 4 ms granularity via `kbase_csf_queue_is_busy()` (zero syscalls, parks when idle) and report `gpu_busy_us / gpu_wall_us`. The arbiter runs a 40 Hz (25 ms) proportional loop $f_{\text{next}} = f_{\text{cur}} \cdot (U / U_{\text{target}})$ and scales DDR independently from GPU ratio and stall pressure.
+- **ARM IPA thermal PID**:
+  - 250 ms PD loop (`74°C` switch-on, `82°C` target, `92°C` critical) stepping 1–3 OPPs smoothly instead of cliff-throttling.
+- **Profiles** (`PANVK_KBASE_MTK_PROFILE`): `auto` (default continuous loop), `balanced` (capped at 55% power knee, ~`1,170 MHz`), `max` (locked max OPP / 12-core / max DDR for fixed-clock benchmarking), `off` (disabled).
+
+### 2.3 Shader Pipeline, TBDR & Hot-Path Optimizations
+
+- **FAU Push-UBO (VS / FS / Compute)**: `lower_fau_push_ubos()` promotes static-offset UBO loads up to `16 KiB` into 0-cycle FAU push constants (multi-range split, sorted by `load_count`). `cmd_emit_fau_push_ubos()` uses `r16..r31` 64B cacheline bursts on Mali v12+ with per-set dirty tracking.
+- **Draw/Dispatch hot path**: `CmdPushConstants2KHR` `memcmp` early-out, redundant pipeline/descriptor bind skips, fine-grained dirty bits (`PANVK_CSF_DESC_DIRTY`, `PANVK_VB_DIRTY_CMP`, `PANVK_CSF_FS_IDLE_CLEAN`), 64 KiB device-wide command buffer slab cache (`PANVK_CMD_SLAB_CACHE`), and compute WLS reuse when `size <= wls_size`.
+- **TBDR & Valhall features**: v13 HSR prepass (`PANVK_DEBUG=no_hsr_prepass`), 5th-gen DVS (`PANVK_KBASE_DVS=1`), lazy FS variants (`PANVK_FS_LAZY_VARIANTS=1`), `LOAD_OP_DONT_CARE/NONE` + `STORE_OP_NONE` DRAM elimination, `U_INTERLEAVED` ASTC/ETC2 (`PANVK_COMPRESSED_U_TILED=1`), CRC transaction elimination on mutable & `<= 8 Bpp` formats, native ASTC 3D (30 formats), native HW VRS (7 rates), 4-stream GS/XFB, multiview GS/TES, patch-list restart, and dual-plane GPU compute BC1–BC7 decode.
+
+### 2.4 Dual Valhall Compilers (Bifrost C & KRAID Rust)
+
+- **Shared NIR**: `nir_opt_peephole_select(limit=8, expensive_alu_ok=false)` and `pan_nir_opt_sink_alu_of_phi()` for `arch >= 9`.
+- **Bifrost (default)**: O(V+E) `bi_find_loop_blocks()`, pressure-safe input message latency hiding, 64-bit split dedup, and small-constant `fpow` expansion.
+- **KRAID (Rust, `PAN_USE_KRAID=all|cs|vs,fs`)**: Valhall NIR opts, global CFG scoreboard (`assign_sb`), 32-reg remat + helper discard, and `spill.rs` `edge_temp_bytes` headroom reservation for spilled `PhiDst` edge staging copies.
+
+### 2.5 Compute Ray Tracing (`panvk-bvh-v2`)
+
+Implemented in `src/panfrost/vulkan/bvh/`, `panvk_vX_acceleration_structure.c`, `panvk_nir_ray_tracing.{h,c}`, and `panvk_nir_lower_ray_queries.c`:
+
+- **Node layout**: 128B 4-wide AoS BVH4 (`panvk_bvh_box_node`), 64B header (`panvk_bvh_header`), compat UUID `panvk-bvh-v2`. Leaves sit right after the root box (offset 192) and non-root boxes follow leaves so `COMPACT` trims unused box slots cleanly.
+- **Build & collapse**: Lock-free HPLOC (`!PREFER_FAST_BUILD && leaf_node_count > 4`, with upstream `hploc_internal.comp` negative-index and WLS `barrier()` fixes) or LBVH; 64-bit Morton keys for `leaf_node_count > 4096` or non-fast TLAS; CSF-driven lock-free ping-pong level-by-level SAH BVH4 collapse (`encode_init`/`level`/`finalize`, zero extra build scratch, using `PANVK_CSF_BARRIER_WAIT` inside dynamic `cs_while`).
+- **BLAS Refit**: Lock-free bottom-up `panvk_bvh_update.comp` (`has_update = true`, deterministic leaf slots via `VK_BUILD_FLAG_ALWAYS_ACTIVE`, triangles + AABBs, in-place and out-of-place, NaN-safe inactive handling).
+- **Traversal**: Scalar-SIMT-friendly pair-wise 128-bit AoS bounds streaming, 6-CAS stable adjacent-swap sort, 16-entry (64B) short stack + `panvk_rt_find_next_sibling` underflow restart, cull-flag + TLAS `inv_cull_mask` pruning, and single-`rcp_det` early-reject Woop triangle intersection.
+
+### 2.6 WSI & Zink
+
+- **X11 DRI3**: `raw` (Termux:X11) and `std` (Xorg). `x11_use_composited_immediate()` scopes drop-mode + 6-image pool to composited/raw-fd/no-idle-fence proxies; native Xorg keeps spec `ASYNC_MAY_TEAR` + 4-buf `MAILBOX`. Unlocked `DMA_BUF_IOCTL_SYNC` avoids stalling Present event handling.
+- **Wayland**: DRM-less EGL `kopper` zero-copy (`zwp_linux_dmabuf_v1` with AFBC/U-interleaved/LINEAR) and KCPU `sync_file` fences (default ON for UAPI `>= 1.30`).
+- **Zink**: Lazy `reordered_cmdbuf` (`zink_can_reorder()`), Sector A UMA zero-stall `shadow_readonly_busy_buffer()` + `HOST_CACHED` CPU copy + ranged non-coherent flush + gated `TRANSFER_WRITE→HOST_READ` barrier, and Sector B static provoking-vertex decoupling unlocking full EDS3 / `full_ds3` / 32-bit `optimal_keys` / GPL fast-linking + merged FBO barriers.
+
+---
+
+## 3. Runtime Environment Variables
+
+Defaults match `main` source.
+
+### 3.1 Device & Kernel Backend
+
+| Variable | Default | Description |
 |---|---|---|
-| 发布、验证资产与历史归档 | `$WORKSPACE/mesa-port-backups/` | `release/current`、`release/frozen`（不可覆盖）、`validation/`（CTS 与探针）、`archive/`（仅历史追溯）。 |
-| r49p1 原厂内核参考源码 | `$WORKSPACE/mt6991-kernel-src/` | 核对 kbase UAPI、CSF 寄存器（如 `CSG_DVS_BUF`）、OOM/sync 内核语义。 |
-| 本机厂商 ABI 逆向资料 | `$WORKSPACE/mali-re/` | 同机闭源 r49p1 库与 ioctl 抓包对照（仅供本机研究，不分发）。 |
-| Manet 对照树 | `$WORKSPACE/mesa-manet/` | 独立历史对照实现（`c6ffbdc5…`）。 |
-| 逆向工具链 | `$WORKSPACE/re-tools/` | Ghidra / JADX / Rizin 本地路径与版本说明。 |
+| `PANVK_KBASE_DEVICE` | unset (`/etc/profile.d/panvk-kbase.sh` sets `/dev/mali0`) | Explicit `mali_kbase` device node |
+| `PAN_KMOD_RESTRICT_TO_BACKENDS` | `all` (profile sets `kbase`) | Restrict `pan_kmod` backend list |
+| `PANVK_KBASE_MEM_GROUP` | auto (`6` on Dimensity G720/G925, else `0`) | Override MTK SLC memory group (`0..15`; `0` disables SLC) |
+| `PANVK_KBASE_IO_COHERENT` | `1` | Hardware ACE-Lite on internal control/sync BOs (`0` disables) |
+| `PANVK_KBASE_BO_CACHE` | `1` | Enable 12-bucket userland BO cache (`0` disables) |
+| `PANVK_KBASE_BO_CACHE_MB` | `64` | BO cache size cap in MiB (max `512`) |
+| `PANVK_KBASE_USER_CACHE_SYNC` | `1` | ARM64 userland `dc civac` cache maintenance (`0` forces kernel ioctl) |
+| `PANVK_KBASE_DMA_HEAP` | `/dev/dma_heap/system` | DMA-HEAP path for dma-buf export |
+| `PANVK_KBASE_WAIT_WFE` | `0` (opt-in) | Set `1` to use `sevl/wfe/ldaxr` in `kbase_csf_wait()`; default `0` uses `CNTVCT_EL0` + adaptive ISB |
+| `PANVK_KBASE_NO_WFE` | `0` | Set `1` to disable `ldaxr/wfe` in `panvk_kbase_timeline.c` timeline waits |
+| `PANVK_KBASE_WAIT_SPIN_US` | `250` | Userland spin budget (µs) before `ppoll` |
+| `PANVK_KBASE_ASYNC_SUBMIT` | `1` | Async doorbell submission (`0` forces sync wait per submit) |
+
+### 3.2 Power, DVFS & `panvk-kbase-powerd`
+
+| Variable | Default | Description |
+|---|---|---|
+| `PANVK_KBASE_MTK_PROFILE` | `auto` | MTK governor profile: `auto` / `balanced` / `max` / `off` |
+| `PANVK_KBASE_MTK_BOOST` | `1` | Legacy toggle; `0` is equivalent to `PANVK_KBASE_MTK_PROFILE=off` |
+| `PANVK_KBASE_DDR_BOOST` | `1` | Allow arbiter to scale `mtk-dvfsrc-devfreq` DDR (`0` = GPU only) |
+| `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `250` | Idle hold time (ms) before decay |
+| `PANVK_KBASE_POWERD` | auto-discovered beside ICD or `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` | Override `panvk-kbase-powerd` binary path |
+| `PANVK_KBASE_POWERD_SOCKET` | `panvk-kbase-powerd` (`@panvk-kbase-powerd`) | Override abstract socket name |
+| `PANVK_KBASE_POWERD_VERBOSE` | unset | Set `1` to enable verbose logs on auto-spawned arbiter |
+| `PANVK_KBASE_DVFS` | unset | Generic non-MTK devfreq fallback governor |
+
+### 3.3 Compilers, Features & Performance Knobs
+
+| Variable | Default | Description |
+|---|---|---|
+| `PAN_USE_KRAID` | `0` (Bifrost C) | Select KRAID Rust compiler: `0` / `all` / `cs` / `vs,fs` |
+| `PANVK_KBASE_BC_EMULATION` / `PANVK_EMULATE_BC` | `1` | Set `0` to disable compute BC1–BC7 decode and hide `textureCompressionBC` |
+| `PANVK_KBASE_EXPERIMENT` | unset | Comma-separated flags: `apiVersion1.3`/`1.2`/`1.1`/`1.0`, `vertexPipelineStoresAndAtomics` |
+| `PANVK_DEBUG` | unset | Upstream + fork debug tokens (`no_hsr_prepass`, `startup`, `alias_writeback`, `first_frame`, `alias_geometry`, `kcpu_event`) |
+
+All 13 `panvk_perf_knobs` (`src/panfrost/vulkan/panvk_perf_knobs.h`) default to **`1`**; set `<NAME>=0` to disable individually for A/B testing:
+`PANVK_CSF_FS_IDLE_CLEAN`, `PANVK_CSF_DESC_DIRTY`, `PANVK_VB_DIRTY_CMP`, `PANVK_DESC_POOL_HINT`, `PANVK_PRELOAD_BARRIER_TRACK`, `PANVK_LOGICOP_FPK`, `PANVK_CMD_SLAB_CACHE`, `PANVK_PRINTF_FAST_SKIP`, `PANVK_CSF_FAU_PUSH_UBO`, `PANVK_KBASE_SUBMIT_BATCH`, `PANVK_KBASE_DVS`, `PANVK_FS_LAZY_VARIANTS`, `PANVK_COMPRESSED_U_TILED`.
+
+### 3.4 WSI & Display
+
+| Variable | Default | Description |
+|---|---|---|
+| `PANVK_KBASE_WSI_NATIVE` | unset (profile sets `1`) | Enable native X11 DRI3 / Wayland WSI |
+| `PANVK_KBASE_WSI_SW` | unset | Software WSI fallback (when `PANVK_KBASE_WSI_NATIVE` is unset) |
+| `PANVK_KBASE_DRI3` | unset (profile sets `raw`) | `raw`/`termux` for Termux:X11 raw-fd path; `std` for standard Xorg DRI3 (alias: `WSI_X11_TERMUX=1`) |
+| `PANVK_KBASE_DRI3_IDLE_FENCE` | auto | Override X11 DRI3 Present idle fence (`0` / `1`) |
+| `PANVK_KBASE_WSI_KCPU_FENCES` | `1` on UAPI `>= 1.30`; `0` on `1.18..1.29` | Enable/disable KCPU `sync_file` fences |
+| `PANVK_KBASE_WSI_NO_MODIFIERS` | `0` | Set `1` to force linear swapchains without DRM format modifiers |
+
+---
+
+## 4. Verified Hardware & Kernel Limits
+
+| Item | Status | Evidence |
+|---|---|---|
+| **Valhall / 5th-Gen HW RTU** | Unsupported | Mali-G925 exposes `GPU_FEAT_RAY_INTERSECTION` only for SKU naming; Arm has not published RTU ISA encodings or HW BVH node formats in docs or upstream Mesa. All RT runs on compute shaders. |
+| **Sparse Binding / Residency** (10 core + 3 sparse atomics) | Unsupported | Direct MTK `mali_kbase` 1.30 probes: `KBASE_IOCTL_MEM_ALIAS` rejects 0-handle holes (`ENOMEM`); `MEM_COMMIT` only resizes contiguous linear ranges. |
+| **`bufferDeviceAddressCaptureReplay` / `descriptorBufferCaptureReplay` / `EXT_map_memory_placed`** | Unsupported | Direct MTK `mali_kbase` 1.30 `KBASE_IOCTL_MEM_ALLOC_EX` rejects `BASE_MEM_FIXED` / `BASE_MEM_FIXABLE` (`EINVAL`/`ENOMEM`). |
+| **`smoothLines`, `stippled*Lines` ×3** | Unsupported | `src/panfrost/genxml/v13.xml` confirms no stipple or smooth-line hardware on Mali-G925. |
+| **`shaderFloat64`** | Unsupported | No native FP64 ALU in Valhall ISA. |
+| **`protectedMemory` / `pipelineProtectedAccess` / `bufferDeviceAddressMultiDevice`** | N/A | Protected memory requires Android TEE submission; single-GPU platform. |
+| **`vertexPipelineStoresAndAtomics`** | Off by default (opt-in) | Even with 64–128 MiB preallocated tiler heap, 1/288 `atomicrmw.vert` runs hit a 256-vertex-group retry boundary (99.65%). Opt-in via `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics`. |

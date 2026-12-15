@@ -39,6 +39,39 @@ panvk_per_arch(event_unref)(struct panvk_device *device,
 
 #include "../csf/panvk_kbase_compute_queue.inc"
 
+uint32_t panvk_perf_knobs = ~PANVK_PERF_KBASE_DVS;
+
+void
+panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
+{
+   (void)state;
+}
+
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   (void)state;
+   (void)queue_ctx;
+   (void)is_busy;
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   (void)state;
+   (void)queue_ctx;
+}
+
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   (void)queue;
+   return false;
+}
+
 static bool
 experiment_enabled(const char *name)
 {
@@ -304,7 +337,8 @@ kbase_csf_queue_create_in_group(struct kbase_csf_context *ctx,
 {
    assert(group == &fixture_group);
    assert(csi_index == fixture.queue_count);
-   return kbase_csf_queue_create(ctx, ring_size, priority);
+   assert(priority == 8);
+   return kbase_csf_queue_create(ctx, ring_size, 1);
 }
 
 int
@@ -386,6 +420,13 @@ panthor_kmod_get_flush_id(const struct pan_kmod_dev *dev)
    abort();
 }
 
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   (void)dev;
+   return 0;
+}
+
 struct kbase_kmod_heap *
 kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
                        uint32_t chunk_size, uint32_t initial_chunks,
@@ -395,7 +436,7 @@ kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
    (void)vm;
    (void)with_buf_desc;
    assert(dev == &fixture.kdev && fixture.jit_calls == 2);
-   assert(chunk_size == 2 * 1024 * 1024 && initial_chunks == 1 && max_chunks == 552);
+   assert(chunk_size == 2 * 1024 * 1024 && initial_chunks == 4 && max_chunks == 552);
    assert(target_in_flight == UINT16_MAX && group == 0);
    if (!acquire())
       return NULL;

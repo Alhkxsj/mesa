@@ -1,73 +1,43 @@
-`Mesa <https://mesa3d.org>`_ - The 3D Graphics Library
-======================================================
+`Mesa <https://mesa3d.org>`_ — PanVK ``mali_kbase`` CSF Fork
+=============================================================
 
-PanVK kbase fork
-----------------
+This repository (`Alhkxsj/mesa <https://github.com/Alhkxsj/mesa>`_) is a Mesa
+``26.3.0-devel`` fork adding a standalone ``mali_kbase`` CSF backend
+(``/dev/mali0``, UAPI ``1.18``–``1.30``) to PanVK, so Linux arm64 userspace
+can run Vulkan 1.4 and OpenGL 4.6 / GLES 3.2 (via Zink) without kernel
+DRM/``panthor``.
 
-This tree is a fork of Mesa that adds a PanVK backend for Arm's
-``mali_kbase`` CSF kernel driver (``/dev/mali0``). It targets
-Mali-G925-Immortalis MC12 hardware and is tested on Debian arm64 in a
-chroot. It is not part of upstream Mesa.
+Primary testing hardware is **Mali-G925-Immortalis MC12** (Dimensity 9400+,
+kbase r49p1), with runtime support for **Mali-G720-Immortalis MC12**
+(Dimensity 9300+, kbase r44).
 
-Build with ``./build.sh`` from the top of the tree. The build profiles,
-package layout, runtime variables, architecture, and current test
-results are documented in
-`docs/panvk-kbase/README.md <docs/panvk-kbase/README.md>`__.
+See `README.md <README.md>`__ for the English overview or
+`docs/panvk-kbase/README.zh-CN.md <docs/panvk-kbase/README.zh-CN.md>`__ for
+the Chinese overview.
 
-The fork's new code is MIT. Mesa-derived files keep their original
-copyright and SPDX headers. See
-`docs/panvk-kbase/LICENSING.md <docs/panvk-kbase/LICENSING.md>`__.
+Documentation
+-------------
 
-Source
+- `Overview (English) <README.md>`__ /
+  `Docs Index <docs/panvk-kbase/README.md>`__ /
+  `中文说明 <docs/panvk-kbase/README.zh-CN.md>`__
+- `Branches <docs/panvk-kbase/BRANCHES.md>`__
+- `Architecture & Env Vars <docs/panvk-kbase/ARCHITECTURE.md>`__
+- `Development, CI & Packaging <docs/panvk-kbase/DEVELOPMENT.md>`__
+- `Status & Benchmarks <docs/panvk-kbase/STATUS.md>`__
+- `Changelog <docs/panvk-kbase/CHANGELOG.md>`__
+- `Roadmap & Upstream Diff <docs/panvk-kbase/ROADMAP.md>`__
+- `Licensing <docs/panvk-kbase/LICENSING.md>`__
+- Companion validation suite:
+  `Alhkxsj/panvk-kbase-validation <https://github.com/Alhkxsj/panvk-kbase-validation>`__
+
+Notice
 ------
 
-This repository lives at https://gitlab.freedesktop.org/mesa/mesa.
-Other repositories are likely forks, and code found there is not supported.
+This fork is not affiliated with upstream Mesa, Arm, MediaTek, or Khronos
+(``conformanceVersion = 0.0.0.0``). New code is MIT-licensed and inherited
+Mesa files keep their original copyright and SPDX headers; see
+`docs/panvk-kbase/LICENSING.md <docs/panvk-kbase/LICENSING.md>`__.
 
-
-Build & install
----------------
-
-You can find more information in our documentation (`docs/install.rst
-<https://docs.mesa3d.org/install.html>`_), but the recommended way is to use
-Meson (`docs/meson.rst <https://docs.mesa3d.org/meson.html>`_):
-
-.. code-block:: sh
-
-  $ meson setup build
-  $ ninja -C build/
-  $ sudo ninja -C build/ install
-
-Support
--------
-
-Many Mesa devs hang on IRC; if you're not sure which channel is
-appropriate, you should ask your question on `OFTC's #dri-devel
-<irc://irc.oftc.net/dri-devel>`_, someone will redirect you if
-necessary.
-Remember that not everyone is in the same timezone as you, so it might
-take a while before someone qualified sees your question.
-To figure out who you're talking to, or which nick to ping for your
-question, check out `Who's Who on IRC
-<https://dri.freedesktop.org/wiki/WhosWho/>`_.
-
-The next best option is to ask your question in an email to the
-mailing lists: `mesa-dev\@lists.freedesktop.org
-<https://lists.freedesktop.org/mailman/listinfo/mesa-dev>`_
-
-
-Bug reports
------------
-
-If you think something isn't working properly, please file a bug report
-(`docs/bugs.rst <https://docs.mesa3d.org/bugs.html>`_).
-
-
-Contributing
-------------
-
-Contributions are welcome, and step-by-step instructions can be found in our
-documentation (`docs/submittingpatches.rst
-<https://docs.mesa3d.org/submittingpatches.html>`_).
-
-Note that Mesa uses gitlab for patches submission, review and discussions.
+Upstream Mesa lives at https://gitlab.freedesktop.org/mesa/mesa. Do not report
+issues from this fork to upstream Mesa.

@@ -20,6 +20,7 @@
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
 
+#include "util/simple_mtx.h"
 #include "vk_pipeline_layout.h"
 
 #include "vk_shader.h"
@@ -29,6 +30,7 @@ extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
 #define MAX_RTS 8
 #define MAX_VS_ATTRIBS 16
 #define PANVK_MAX_XFB_BUFFERS 4
+#define PANVK_MAX_XFB_STREAMS 4
 
 #if PAN_ARCH >= 10
 struct panvk_xfb_draw_params {
@@ -101,8 +103,11 @@ struct panvk_gs_exec_params {
    uint32_t in_verts_per_prim;   /* offset 76 */
    uint32_t verts_per_inst;      /* offset 80 */
    uint32_t tess_prim_id_mode;   /* offset 84: 1=in_prim_idx_addr points to panlib_tess_params */
+   uint64_t stream_vtx_stride_B; /* offset 88: byte stride between streams in gs_vtx_buf */
+   uint64_t stream_pidx_stride_B;/* offset 96: byte stride between streams in gs_prim_idx_buf */
+   uint64_t stream_pcnt_stride_B;/* offset 104: byte stride between streams in gs_prim_counts_buf */
 };
-static_assert(sizeof(struct panvk_gs_exec_params) == 88,
+static_assert(sizeof(struct panvk_gs_exec_params) == 112,
               "struct panvk_gs_exec_params layout mismatch");
 
 struct panvk_gs_xfb_copy {
@@ -110,7 +115,8 @@ struct panvk_gs_xfb_copy {
    uint16_t dst_off_B; /* byte offset in XFB buffer vertex */
    uint8_t buffer;     /* XFB buffer index 0..3 */
    uint8_t size_B;     /* 2, 4, 8, 12, or 16 */
-   uint16_t _pad;
+   uint8_t stream;     /* XFB stream index 0..3 */
+   uint8_t _pad;
 };
 static_assert(sizeof(struct panvk_gs_xfb_copy) == 8,
               "struct panvk_gs_xfb_copy layout mismatch");
@@ -291,7 +297,7 @@ struct panvk_compute_sysvals {
       uint32_t x, y, z;
    } base;
 
-   uint32_t _pad;
+   uint32_t unaligned_invocations_x;
 
    /* This must be at the same offset for both compute and graphics */
    struct panvk_common_sysvals_inner common;
@@ -448,11 +454,27 @@ enum panvk_bifrost_desc_table_type {
 #define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
 #define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
 
+#define PANVK_MAX_FAU_PUSH_UBOS 4
+
+struct panvk_fau_push_ubo {
+   uint8_t set;          /* Vulkan descriptor set 0..MAX_SETS-1 */
+   uint8_t fau_offset;   /* start 64-bit FAU slot in push_uniforms */
+   uint8_t qword_count;  /* number of 64-bit words (8 bytes each) */
+   uint8_t _pad;
+   uint16_t desc_idx;    /* descriptor index inside set */
+   uint16_t ubo_offset;  /* 8-byte aligned byte offset in UBO */
+};
+
 struct panvk_shader_fau_info {
    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
    uint32_t sysval_count;
    uint32_t total_count;
+#if PAN_ARCH >= 10
+   struct panvk_fau_push_ubo push_ubos[PANVK_MAX_FAU_PUSH_UBOS];
+   uint8_t push_ubo_count;
+   uint8_t push_ubo_set_mask;
+#endif
 };
 
 struct panvk_shader_desc_info {
@@ -499,6 +521,14 @@ struct panvk_shader_variant {
 
    struct panvk_shader_fau_info fau;
 
+   /* Pre-packed 64-bit FAU immediate template derived from info.fau so draw
+    * hot paths can memcpy constants directly instead of scanning all FAU words. */
+   struct {
+      uint8_t start;
+      uint8_t count;
+      uint64_t values[PAN_MAX_PUSH / 2];
+   } fau_imm;
+
    const void *bin_ptr;
    uint32_t bin_size;
    bool own_bin;
@@ -532,6 +562,40 @@ struct panvk_shader_variant {
    const char *nir_str;
    const char *asm_str;
 };
+
+static inline void
+panvk_shader_variant_init_fau_imm(struct panvk_shader_variant *shader)
+{
+   const struct pan_fau_layout *fau = &shader->info.fau;
+   unsigned start = PAN_MAX_PUSH / 2;
+   unsigned end = 0;
+
+   pan_fau_foreach_imm(fau, i) {
+      unsigned idx = i / 2;
+      assert(idx < PAN_MAX_PUSH / 2);
+      if (idx < start)
+         start = idx;
+      if (idx + 1 > end)
+         end = idx + 1;
+   }
+
+   if (start >= end) {
+      shader->fau_imm.start = 0;
+      shader->fau_imm.count = 0;
+      return;
+   }
+
+   unsigned count = end - start;
+   memset(shader->fau_imm.values, 0, count * sizeof(uint64_t));
+   pan_fau_foreach_imm(fau, i) {
+      unsigned idx = i / 2 - start;
+      bool hi = (i & 1) != 0;
+      shader->fau_imm.values[idx] |= (uint64_t)fau->words[i].constant << (32 * hi);
+   }
+
+   shader->fau_imm.start = start;
+   shader->fau_imm.count = count;
+}
 
 enum panvk_vs_variant {
    /* Hardware vertex shader, when next stage is fragment */
@@ -581,14 +645,22 @@ enum panvk_fs_variant {
    PANVK_FS_VARIANTS,
 };
 
+#if PAN_ARCH >= 10
+struct panvk_fs_lazy_state;
+#endif
+
 struct panvk_shader {
    struct vk_shader vk;
 
    struct panvk_shader_desc_info desc_info;
 
 #if PAN_ARCH >= 10
+   simple_mtx_t lazy_lock;
+   uint32_t compiled_variant_mask;
+   struct panvk_fs_lazy_state *fs_lazy;
    struct {
       uint8_t buffers_written;
+      uint8_t stream_buffers[PANVK_MAX_XFB_STREAMS];
       uint16_t strides[PANVK_MAX_XFB_BUFFERS];
    } xfb;
    uint8_t clip_dist_count;
@@ -812,9 +884,11 @@ panvk_shader_tes_hw_variant(const struct panvk_shader *shader)
    if (!shader || shader->vk.stage != MESA_SHADER_TESS_EVAL)
       return NULL;
 
-   const struct panvk_shader_variant *var =
-      &shader->variants[PANVK_TES_VARIANT_HW];
-   return var->bin_size ? var : NULL;
+   /* Always compiled as the primary TES variant (like panvk_shader_hw_variant);
+    * an empty TES followed by GS or rasterizer discard legitimately has
+    * bin_size == 0 and must not drop the draw call.
+    */
+   return &shader->variants[PANVK_TES_VARIANT_HW];
 }
 
 static inline const struct panvk_shader_variant *
@@ -827,6 +901,12 @@ panvk_shader_tes_cs_variant(const struct panvk_shader *shader)
       &shader->variants[PANVK_TES_VARIANT_CS];
    return var->bin_size ? var : NULL;
 }
+
+const struct panvk_shader_variant *
+panvk_per_arch(shader_get_fs_variant_lazy)(struct panvk_device *dev,
+                                           struct panvk_shader *shader,
+                                           enum panvk_fs_variant vidx,
+                                           VkResult *err_out);
 
 static inline const struct panvk_shader_variant *
 panvk_shader_depth_bounds_variant(const struct panvk_shader *shader)

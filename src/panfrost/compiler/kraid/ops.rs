@@ -598,35 +598,74 @@ pub enum ClperInactiveResult {
 }
 
 impl ClperInactiveResult {
+    const ALL_ZERO: u32 = 0_u32;
+    const ALL_ONE: u32 = u32::MAX;
+    const V2I16_ONE: u32 = Self::v2i16(1);
+    const V2S16_MIN: u32 = Self::v2i16(i16::MIN as u16);
+    const V2S16_MAX: u32 = Self::v2i16(i16::MAX as u16);
+    const V2F16_ONE: u32 = Self::v2i16(0x3c00_u16);
+    const V2F16_NEGINF: u32 = Self::v2i16(F16::NEG_INFINITY.to_bits());
+    const V2F16_INF: u32 = Self::v2i16(F16::INFINITY.to_bits());
+    const V4S8_MIN: u32 = Self::v4i8(i8::MIN as u8);
+    const V4S8_MAX: u32 = Self::v4i8(i8::MAX as u8);
+    const S32_MIN: u32 = i32::MIN as u32;
+    const S32_MAX: u32 = i32::MAX as u32;
+    const I32_ONE: u32 = 1_u32;
+    const F32_ONE: u32 = 1.0_f32.to_bits();
+    const F32_NEGINF: u32 = f32::NEG_INFINITY.to_bits();
+    const F32_INF: u32 = f32::INFINITY.to_bits();
+
+    const fn v2i16(val: u16) -> u32 {
+        let val = val as u32;
+        (val << 16) | val
+    }
+
+    const fn v4i8(val: u8) -> u32 {
+        let val = val as u32;
+        (val << 24) | (val << 16) | (val << 8) | val
+    }
+
     #[allow(dead_code)]
     fn to_bits(self) -> u32 {
-        let v2i16 = |u: u16| {
-            let u = u32::from(u);
-            (u << 16) | u
-        };
-        let v2f16 = |f: F16| v2i16(f.to_bits());
-        let v4i8 = |u: u8| {
-            let u = u32::from(u);
-            (u << 24) | (u << 16) | (u << 8) | u
-        };
-
         match self {
-            ClperInactiveResult::Zero => 0,
-            ClperInactiveResult::UMax => u32::MAX,
-            ClperInactiveResult::I32_1 => 1,
-            ClperInactiveResult::V2I16_1 => v2i16(1),
-            ClperInactiveResult::S32Min => i32::MIN as u32,
-            ClperInactiveResult::S32Max => i32::MAX as u32,
-            ClperInactiveResult::V2S16Min => v2i16(i16::MIN as u16),
-            ClperInactiveResult::V2S16Max => v2i16(i16::MAX as u16),
-            ClperInactiveResult::V4S8Min => v4i8(i8::MIN as u8),
-            ClperInactiveResult::V4S8Max => v4i8(i8::MAX as u8),
-            ClperInactiveResult::F32_1 => 1.0_f32.to_bits(),
-            ClperInactiveResult::V2F16_1 => v2f16(F16::from_f32_rtne(1.0)),
-            ClperInactiveResult::F32NegInf => f32::NEG_INFINITY.to_bits(),
-            ClperInactiveResult::F32Inf => f32::INFINITY.to_bits(),
-            ClperInactiveResult::V2F16NegInf => v2f16(F16::NEG_INFINITY),
-            ClperInactiveResult::V2F16Inf => v2f16(F16::INFINITY),
+            ClperInactiveResult::Zero => Self::ALL_ZERO,
+            ClperInactiveResult::UMax => Self::ALL_ONE,
+            ClperInactiveResult::I32_1 => Self::I32_ONE,
+            ClperInactiveResult::V2I16_1 => Self::V2I16_ONE,
+            ClperInactiveResult::S32Min => Self::S32_MIN,
+            ClperInactiveResult::S32Max => Self::S32_MAX,
+            ClperInactiveResult::V2S16Min => Self::V2S16_MIN,
+            ClperInactiveResult::V2S16Max => Self::V2S16_MAX,
+            ClperInactiveResult::V4S8Min => Self::V4S8_MIN,
+            ClperInactiveResult::V4S8Max => Self::V4S8_MAX,
+            ClperInactiveResult::F32_1 => Self::F32_ONE,
+            ClperInactiveResult::V2F16_1 => Self::V2F16_ONE,
+            ClperInactiveResult::F32NegInf => Self::F32_NEGINF,
+            ClperInactiveResult::F32Inf => Self::F32_INF,
+            ClperInactiveResult::V2F16NegInf => Self::V2F16_NEGINF,
+            ClperInactiveResult::V2F16Inf => Self::V2F16_INF,
+        }
+    }
+
+    pub fn from_bits(bits: u32) -> Self {
+        match bits {
+            Self::ALL_ZERO => ClperInactiveResult::Zero,
+            Self::ALL_ONE => ClperInactiveResult::UMax,
+            Self::I32_ONE => ClperInactiveResult::I32_1,
+            Self::V2I16_ONE => ClperInactiveResult::V2I16_1,
+            Self::S32_MIN => ClperInactiveResult::S32Min,
+            Self::S32_MAX => ClperInactiveResult::S32Max,
+            Self::V2S16_MIN => ClperInactiveResult::V2S16Min,
+            Self::V2S16_MAX => ClperInactiveResult::V2S16Max,
+            Self::V4S8_MIN => ClperInactiveResult::V4S8Min,
+            Self::V4S8_MAX => ClperInactiveResult::V4S8Max,
+            Self::F32_ONE => ClperInactiveResult::F32_1,
+            Self::V2F16_ONE => ClperInactiveResult::V2F16_1,
+            Self::F32_NEGINF => ClperInactiveResult::F32NegInf,
+            Self::F32_INF => ClperInactiveResult::F32Inf,
+            Self::V2F16_NEGINF => ClperInactiveResult::V2F16NegInf,
+            Self::V2F16_INF => ClperInactiveResult::V2F16Inf,
+            _ => panic!("Invalid value"),
         }
     }
 }
@@ -4047,6 +4086,43 @@ impl PerCompFoldable for OpShiftLop {
 
 #[repr(C)]
 #[derive(Clone, Opcode)]
+#[variants(src_type in [I8, I16, I24, I32, I48, I64, I96, I128])]
+pub struct OpStChecked {
+    pub src_type: DataType,
+    pub access: MemAccess,
+
+    pub data: Src,
+
+    #[src_type(I64)]
+    pub addr: Src,
+
+    #[src_type(I32)]
+    pub offset: Src,
+
+    #[src_type(I32)]
+    pub bound: Src,
+}
+
+impl DisplayOp for OpStChecked {
+    fn fmt_name(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ST_CHECKED.{}", self.src_type)
+    }
+
+    fn fmt_body(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {} {} {} {}",
+            self.access,
+            self.fmt_src(&self.data),
+            self.fmt_src(&self.addr),
+            self.fmt_src(&self.offset),
+            self.fmt_src(&self.bound),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Opcode)]
 #[variants(src_type in [
     F16, V2F16, V3F16, V4F16,
     S16, V2S16, V3S16, V4S16,
@@ -4553,6 +4629,116 @@ impl DisplayOp for OpTexSingle {
 
 #[repr(C)]
 #[derive(Clone, Opcode)]
+#[variants(dst_type in [
+    A16, V2A16, V3A16, V4A16,
+    A32, V2A32, V3A32, V4A32,
+])]
+pub struct OpVarTexBufGather {
+    pub dst: Dst,
+    pub dst_type: DataType,
+
+    /// Type stored in the varying buffer (F32 on v9+, F32 or F16 on v10+)
+    pub mem_type: DataType,
+    pub sample_position: SamplePosition,
+    pub update: VaryingUpdateMode,
+
+    pub skip: bool,
+    pub projection_enable: bool,
+    pub write_mask: TexWriteMask,
+    pub wide_indices: bool,
+    pub array_enable: bool,
+    pub compare_enable: bool,
+    pub gather_comp: TexGatherComp,
+
+    #[src_type(I64)]
+    pub handle: Src,
+    #[src_type(I32)]
+    pub offset: Src,
+}
+
+impl DisplayOp for OpVarTexBufGather {
+    fn fmt_name(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VAR_TEX_BUF_GATHER.{}", self.dst_type)
+    }
+
+    fn fmt_body(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.src_{}{}{}{}{}{}{}{}{} {} {}",
+            bool_as_mod_str!(self.skip),
+            self.mem_type,
+            self.sample_position,
+            self.update,
+            bool_as_mod_str!(self.projection_enable),
+            self.write_mask,
+            bool_as_mod_str!(self.wide_indices),
+            bool_as_mod_str!(self.array_enable),
+            bool_as_mod_str!(self.compare_enable),
+            self.gather_comp,
+            self.fmt_src(&self.handle),
+            self.fmt_src(&self.offset),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Opcode)]
+#[variants(dst_type in [
+    A16, V2A16, V3A16, V4A16,
+    A32, V2A32, V3A32, V4A32,
+])]
+pub struct OpVarTexBufSingle {
+    pub dst: Dst,
+    pub dst_type: DataType,
+
+    /// Type stored in the varying buffer (F32 on v9+, F32 or F16 on v10+)
+    pub mem_type: DataType,
+    pub sample_position: SamplePosition,
+    pub update: VaryingUpdateMode,
+
+    pub skip: bool,
+    pub dim: TexDim,
+    pub projection_enable: bool,
+    pub write_mask: TexWriteMask,
+    pub wide_indices: bool,
+    pub array_enable: bool,
+    pub compare_enable: bool,
+    pub lod_mode: TexLodMode,
+
+    #[src_type(I64)]
+    pub handle: Src,
+    #[src_type(I32)]
+    pub offset: Src,
+}
+
+impl DisplayOp for OpVarTexBufSingle {
+    fn fmt_name(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VAR_TEX_BUF_SINGLE.{}", self.dst_type)
+    }
+
+    fn fmt_body(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.src_{}{}{}{}{}{}{}{}{}{} {} {}",
+            bool_as_mod_str!(self.skip),
+            self.mem_type,
+            self.sample_position,
+            self.update,
+            self.dim,
+            bool_as_mod_str!(self.projection_enable),
+            self.write_mask,
+            bool_as_mod_str!(self.wide_indices),
+            bool_as_mod_str!(self.array_enable),
+            bool_as_mod_str!(self.compare_enable),
+            self.lod_mode,
+            self.fmt_src(&self.handle),
+            self.fmt_src(&self.offset),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Opcode)]
 pub struct OpV2F32ToV2F16 {
     #[dst_type(V2F16)]
     pub dst: Dst,
@@ -4753,6 +4939,7 @@ pub enum Op {
     RegOut(Box<OpRegOut>),
     ScheduleBarrier(OpScheduleBarrier),
     ShiftLop(Box<OpShiftLop>),
+    StChecked(Box<OpStChecked>),
     StCvt(Box<OpStCvt>),
     Store(Box<OpStore>),
     StTile(Box<OpStTile>),
@@ -4762,6 +4949,8 @@ pub enum Op {
     TexGradient(Box<OpTexGradient>),
     TexSingle(Box<OpTexSingle>),
     V2F32ToV2F16(Box<OpV2F32ToV2F16>),
+    VarTexBufGather(Box<OpVarTexBufGather>),
+    VarTexBufSingle(Box<OpVarTexBufSingle>),
     WMask(Box<OpWMask>),
     ZSEmit(Box<OpZSEmit>),
 }
@@ -4813,6 +5002,7 @@ impl Op {
                 | Op::RegOut(_)
                 | Op::ScheduleBarrier(_)
                 | Op::Store(_)
+                | Op::StChecked(_)
                 | Op::StCvt(_)
                 | Op::StTile(_)
                 | Op::ZSEmit(_)
@@ -4840,9 +5030,12 @@ impl Op {
             | Op::TexFetch(_)
             | Op::TexGather(_)
             | Op::TexGradient(_)
-            | Op::TexSingle(_) => MemoryEffect::ConstRead,
+            | Op::TexSingle(_)
+            | Op::VarTexBufGather(_)
+            | Op::VarTexBufSingle(_) => MemoryEffect::ConstRead,
             Op::Blend(_)
             | Op::BlendCall(_)
+            | Op::StChecked(_)
             | Op::StCvt(_)
             | Op::Store(_)
             | Op::StTile(_)
@@ -4859,6 +5052,8 @@ impl Op {
             Op::LdVar(op) => op.update,
             Op::LdVarBuf(op) => op.update,
             Op::LdVarSpecial(op) => op.update,
+            Op::VarTexBufGather(op) => op.update,
+            Op::VarTexBufSingle(op) => op.update,
             _ => VaryingUpdateMode::None,
         }
     }
@@ -4887,9 +5082,12 @@ impl Op {
             Op::TexGather(op) => op.skip,
             Op::TexGradient(op) => op.skip,
             Op::TexSingle(op) => op.skip,
+            Op::VarTexBufGather(op) => op.skip,
+            Op::VarTexBufSingle(op) => op.skip,
 
             // Stores are ignored in discarded lanes
             Op::StTile(_) => true,
+            Op::StChecked(op) => op.access != MemAccess::Force,
             Op::Store(op) => op.access != MemAccess::Force,
             Op::StCvt(op) => op.access != MemAccess::Force,
             _ => false,

@@ -38,7 +38,6 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
    uint64_t *push_consts = cmdbuf->state.push_constants.data;
    uint64_t *faus = push_uniforms->cpu;
-   const struct pan_fau_layout *fau = &shader->info.fau;
    uint32_t w;
 
    for (uint32_t r = 0; r < repeat_count; r++) {
@@ -61,16 +60,24 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
       BITSET_FOREACH_SET(w, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS)
          repeat_faus[fau_idx++] = push_consts[w];
+#if PAN_ARCH >= 10
+      for (uint32_t u = 0; u < shader->fau.push_ubo_count; u++) {
+         const struct panvk_fau_push_ubo *pu = &shader->fau.push_ubos[u];
+         memset(&repeat_faus[pu->fau_offset], 0,
+                pu->qword_count * sizeof(uint64_t));
+         uint32_t end_slot = (uint32_t)pu->fau_offset + pu->qword_count;
+         if (end_slot > fau_idx)
+            fau_idx = end_slot;
+      }
+#endif
       assert(fau_idx <= shader->fau.total_count);
 
-      pan_fau_foreach_imm(fau, i) {
-         bool hi = (i & 1) != 0;
-         unsigned idx = i / 2;
-         assert(fau_idx <= idx && idx < shader->fau.total_count);
-
-         repeat_faus[idx] =
-            (repeat_faus[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
-            ((uint64_t)fau->words[i].constant << (32 * hi));
+      if (shader->fau_imm.count) {
+         assert(fau_idx <= shader->fau_imm.start &&
+                shader->fau_imm.start + shader->fau_imm.count <=
+                   shader->fau.total_count);
+         memcpy(&repeat_faus[shader->fau_imm.start], shader->fau_imm.values,
+                shader->fau_imm.count * sizeof(uint64_t));
       }
    }
 
@@ -102,6 +109,12 @@ panvk_per_arch(CmdPushConstants2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   uint8_t *data =
+      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
+
+   if (memcmp(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size) == 0)
+      return;
+
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
 
@@ -110,9 +123,6 @@ panvk_per_arch(CmdPushConstants2KHR)(
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
-
-   uint8_t *data =
-      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
 
    memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
 }

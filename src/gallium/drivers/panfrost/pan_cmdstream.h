@@ -68,6 +68,7 @@ struct panfrost_vertex_state {
 #if PAN_ARCH >= 9
    /* Packed attribute descriptors */
    struct mali_attribute_packed attributes[PIPE_MAX_ATTRIBS];
+   bool has_instanced_attribs;
 #else
    /* buffers corresponds to attribute buffer, element_buffers corresponds
     * to an index in buffers for each vertex element */
@@ -167,6 +168,12 @@ pan_draw_mode(enum mesa_prim mode)
       DEFINE_CASE(TRIANGLES);
       DEFINE_CASE(TRIANGLE_STRIP);
       DEFINE_CASE(TRIANGLE_FAN);
+#if PAN_ARCH >= 9
+      DEFINE_CASE(LINES_ADJACENCY);
+      DEFINE_CASE(LINE_STRIP_ADJACENCY);
+      DEFINE_CASE(TRIANGLES_ADJACENCY);
+      DEFINE_CASE(TRIANGLE_STRIP_ADJACENCY);
+#endif
       DEFINE_CASE(QUADS);
       DEFINE_CASE(POLYGON);
 #if PAN_ARCH <= 6

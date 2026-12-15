@@ -8,6 +8,7 @@ use crate::phi::{PhiMap, PhiWordSet};
 use crate::ssa_value::{AllocSSA, SSAValueIndexedVec};
 
 use compiler::bitset::BitSet;
+use compiler::cfg::CFG;
 use compiler::dataflow::BackwardDataflow;
 use rustc_hash::FxHashMap;
 use std::cmp::{Ord, Ordering, PartialOrd, Reverse};
@@ -349,6 +350,16 @@ impl SpillMap {
                 self.insert(dst_vec[0], spill);
                 true
             }
+            SrcRef::Imm64(u) => {
+                debug_assert_eq!(dst_vec.comps(), 2);
+                let spill_low =
+                    SpillValue::Imm32(u.get() as u32, Swizzle::NONE);
+                let spill_high =
+                    SpillValue::Imm32((u.get() >> 32) as u32, Swizzle::NONE);
+                self.insert(dst_vec[0], spill_low);
+                self.insert(dst_vec[1], spill_high);
+                true
+            }
             SrcRef::FAU(fau) => {
                 for w in 0..dst_vec.comps() {
                     let ssa = dst_vec[usize::from(w)];
@@ -524,10 +535,57 @@ impl Iterator for SpillChoiceIter {
     }
 }
 
-fn spill(s: &mut Shader, live: Liveness, limit: u32) {
+// Gathers all PHI destinations whose sources are in registers or
+// rematerializable at the predecessor block `p_idx`
+fn gather_live_phi_dsts(
+    blocks: &CFG<BasicBlock>,
+    phi_map: &PhiMap,
+    live_out: &[LiveSet],
+    p_idx: usize,
+) -> BitSet<u32> {
+    let mut out = BitSet::default();
+    let live = live_out[p_idx].as_bit_set();
+    for op in blocks[p_idx].iter_phi_srcs() {
+        let dst_vec = phi_map.get_dst_ssa(&op.phi);
+        if let SrcRef::SSA(src_vec) = &op.src.src_ref {
+            debug_assert_eq!(src_vec.len(), dst_vec.len());
+            for (src_ssa, dst_ssa) in src_vec.iter().zip(dst_vec) {
+                if live.contains(src_ssa.idx()) {
+                    out.insert(dst_ssa.idx());
+                }
+            }
+            continue;
+        }
+
+        // We can't have memory Srcs yet (the spiller inserts those)
+        debug_assert!(matches!(
+            op.src.src_ref,
+            SrcRef::Zero | SrcRef::FAU(_) | SrcRef::Imm32(_) | SrcRef::Imm64(_)
+        ));
+
+        for dst in dst_vec {
+            out.insert(dst.idx());
+        }
+    }
+    out
+}
+
+fn spill(s: &mut Shader, live: Liveness, limit: u32, remat_only: bool) {
     let global_next_use = GlobalNextUse::for_shader(s, &live);
     let phi_map = PhiMap::for_shader(s);
     let blocks = &mut s.blocks;
+
+    // Pre-scan rematerializable constant copies across all blocks so loop
+    // headers and join blocks can prioritize keeping non-const values in
+    // registers and evicting zero-cost Imm32/FAU constants first.
+    let mut spill: SpillMap = Default::default();
+    for block in blocks.iter() {
+        for instr in &block.instrs {
+            if let Op::Copy(op) = &instr.op {
+                spill.add_copy_if_const(op);
+            }
+        }
+    }
 
     // Record the set of SSA values used within each loop
     let mut loop_uses: Vec<BitSet<u32>> = (0..blocks.len())
@@ -580,7 +638,6 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
         }
     }
 
-    let mut spill: SpillMap = Default::default();
     let mut spilled_phis = PhiWordSet::new();
     let mut live_in: Vec<LiveSet> = Vec::new();
     let mut live_out: Vec<LiveSet> = Vec::new();
@@ -614,33 +671,57 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
                 p_live_out.iter().filter(|ssa| bl.is_live_in(ssa)).cloned(),
             )
         } else if blocks.is_loop_header(b_idx) {
-            let lu = &loop_uses[b_idx];
-
-            let mut live_in = bl.live_in_set().clone();
+            let mut entry_values = bl.live_in_set().clone();
+            let mut lu = loop_uses[b_idx].clone();
             for op in blocks[b_idx].iter_phi_dsts() {
                 for ssa in op.iter_ssa_defs() {
-                    live_in.insert(ssa.idx());
+                    entry_values.insert(ssa.idx());
+                    // Consider phi destinations in loop headers to be used
+                    // inside the loop, even if they aren't.  This prevents it
+                    // from turning into a memory phi just because it didn't
+                    // happen to be resident at the start of the loop.
+                    lu.insert(ssa.idx());
                 }
             }
 
-            let mut rev_nu = BinaryHeap::new();
-            live_in.retain(|idx| {
-                if lu.contains(idx) {
-                    rev_nu.push(Reverse(NextUse {
-                        idx,
-                        next_use: next_use_map[idx].0,
-                    }));
-                    false
-                } else {
-                    // Keep anything that's not used in the loop
-                    true
+            // Set of SSAs that are in registers or rematerializable in at least
+            // one of the preds
+            let mut in_reg = BitSet::new();
+            for &p_idx in &preds {
+                // Skip back-edges for loops, those aren't filled yet
+                if p_idx >= b_idx {
+                    continue;
                 }
-            });
+
+                in_reg |= live_out[p_idx].as_bit_set().s(..);
+                in_reg |=
+                    gather_live_phi_dsts(blocks, &phi_map, &live_out, p_idx)
+                        .s(..);
+            }
+
+            let mut candidates = Vec::new();
+            for idx in entry_values.iter() {
+                let used = lu.contains(idx);
+                let nu = next_use_map[idx].0;
+                let in_reg = in_reg.contains(idx);
+                if !used && !in_reg {
+                    // Loop doesn't use this and it's not even in a register,
+                    // never fill it
+                    continue;
+                }
+
+                let ssa = s.ssa_alloc.lookup_by_idx(idx);
+                let is_const = spill.is_const(&ssa);
+                candidates.push((!used, is_const, nu, idx));
+            }
+            // Min is last
+            candidates.sort_by_key(|x| Reverse(*x));
 
             let mut full = false;
             let mut live = LiveSet::new();
-            while let Some(nu) = rev_nu.pop() {
-                let ssa = s.ssa_alloc.lookup_by_idx(nu.0.idx);
+            while candidates.last().is_some_and(|x| !x.0) {
+                let nu = candidates.pop().unwrap();
+                let ssa = s.ssa_alloc.lookup_by_idx(nu.3);
                 if live.bytes().reg + u32::from(ssa.bytes()) > limit {
                     full = true;
                     break;
@@ -654,23 +735,28 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
             // should still have space.
             if !full {
                 let mut live_in_bytes = live.bytes().reg;
-                for idx in live_in.iter() {
-                    rev_nu.push(Reverse(NextUse {
-                        idx,
-                        next_use: next_use_map[idx].0,
-                    }));
+                for idx in entry_values.iter() {
                     let ssa = s.ssa_alloc.lookup_by_idx(idx);
-                    debug_assert!(!s.ssa_alloc.lookup_by_idx(idx).is_mem());
+                    if live.contains(&ssa) {
+                        continue;
+                    }
+
+                    debug_assert!(!ssa.is_mem());
                     live_in_bytes += u32::from(ssa.bytes());
                 }
 
                 debug_assert!(loop_max_pressure[b_idx] >= live_in_bytes);
                 let loop_pressure = loop_max_pressure[b_idx] - live_in_bytes;
                 let entry_limit = limit.saturating_sub(loop_pressure);
-                while let Some(nu) = rev_nu.pop() {
-                    let ssa = s.ssa_alloc.lookup_by_idx(nu.0.idx);
+                while let Some(nu) = candidates.pop() {
+                    let ssa = s.ssa_alloc.lookup_by_idx(nu.3);
                     let ssa_bytes = u32::from(ssa.bytes());
-                    if live.bytes().reg + ssa_bytes > entry_limit {
+                    let eff_limit = if remat_only && !nu.1 {
+                        limit
+                    } else {
+                        entry_limit
+                    };
+                    if live.bytes().reg + ssa_bytes > eff_limit {
                         break;
                     }
                     live.insert(ssa);
@@ -680,31 +766,27 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
 
             live
         } else {
+            // Values in registers for all predecessors
             let mut live_min = BitSet::new();
+            // Phis that are in registers or immediates for all pred
+            let mut live_phi = BitSet::new();
+            // Values in registers only for some predecessors
             let mut live_max = BitSet::new();
             for (i, &p_idx) in preds.iter().enumerate() {
+                let p_phis =
+                    gather_live_phi_dsts(blocks, &phi_map, &live_out, p_idx);
+
                 let p_live = live_out[p_idx].as_bit_set();
                 if i == 0 {
                     live_min = p_live.clone();
                     live_max = p_live.clone();
+                    live_max |= p_phis.s(..);
+                    live_phi = p_phis;
                 } else {
                     live_min &= p_live.s(..);
+                    live_phi &= p_phis.s(..);
                     live_max |= p_live.s(..);
-                }
-
-                for op in blocks[p_idx].iter_phi_srcs_mut() {
-                    let SrcRef::SSA(src_vec) = &op.src.src_ref else {
-                        continue;
-                    };
-
-                    let dst_vec = phi_map.get_dst_ssa(&op.phi);
-                    assert_eq!(src_vec.len(), dst_vec.len());
-
-                    for i in 0..src_vec.len() {
-                        if p_live.contains(src_vec[i].idx()) {
-                            live_max.insert(dst_vec[i].idx());
-                        }
-                    }
+                    live_max |= p_phis.s(..);
                 }
             }
 
@@ -736,12 +818,19 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
             let mut missing = live_max;
             missing -= live_min.s(..);
             for idx in missing.iter() {
+                let ssa = s.ssa_alloc.lookup_by_idx(idx);
                 let next_use = next_use_map[idx].0;
-                heap.push(Reverse(NextUse { idx, next_use }));
+                let needs_fill = !live_phi.contains(idx);
+                heap.push(Reverse((
+                    spill.is_const(&ssa),
+                    needs_fill,
+                    next_use,
+                    idx,
+                )));
             }
 
             while let Some(Reverse(nu)) = heap.pop() {
-                let ssa = s.ssa_alloc.lookup_by_idx(nu.idx);
+                let ssa = s.ssa_alloc.lookup_by_idx(nu.3);
                 if live.bytes().reg + u32::from(ssa.bytes()) > limit {
                     break;
                 }
@@ -762,10 +851,6 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
         let mut count = (0..).into_iter();
         block.map_instrs(|mut instr| {
             let ip = count.next().unwrap();
-
-            if let Op::Copy(op) = &instr.op {
-                spill.add_copy_if_const(op);
-            }
 
             match &mut instr.op {
                 Op::PhiDst(op) => {
@@ -859,6 +944,48 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
 
         debug_assert!(live.bytes().reg <= limit);
 
+        // Edge lowering below may materialize a temporary staging register
+        // right before the postlude for non-SSA or rematerializable-const
+        // PhiSrcs feeding a spilled PhiDst. Reserve headroom in live_out so
+        // those staging copies never push max_live.reg past limit.
+        if !remat_only {
+            let mut edge_temp_bytes = 0u32;
+            for op in block.iter_phi_srcs_mut() {
+                match &op.src.src_ref {
+                    SrcRef::SSA(src_vec) => {
+                        for ssa in src_vec.iter() {
+                            if spill.is_const(ssa) {
+                                edge_temp_bytes = edge_temp_bytes
+                                    .max(u32::from(ssa.bytes()));
+                            }
+                        }
+                    }
+                    _ => {
+                        edge_temp_bytes = edge_temp_bytes
+                            .max(u32::from(op.phi.bits().div_ceil(8)));
+                    }
+                }
+            }
+            if edge_temp_bytes > 0 && live.bytes().reg + edge_temp_bytes > limit {
+                let mut candidates: Vec<(bool, Dist, SSAValue)> = live
+                    .iter()
+                    .map(|&ssa| {
+                        (spill.is_const(&ssa), next_use_map[ssa], ssa)
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                });
+                for (_, _, ssa) in candidates {
+                    if live.bytes().reg + edge_temp_bytes <= limit {
+                        break;
+                    }
+                    live.remove(&ssa);
+                    spill.add_spill(&mut s.ssa_alloc, ssa);
+                }
+            }
+        }
+
         live_out.push(live);
     }
 
@@ -949,6 +1076,7 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
         blocks[p_idx].insert_before_postlude(spills.into_iter().chain(fills));
     }
 
+    debug_assert!(!remat_only || !spill.has_non_const());
     if spill.has_non_const() {
         // We only want to spill at the first definition of an SSA value, not
         // re-spill after fills
@@ -1016,8 +1144,98 @@ fn spill(s: &mut Shader, live: Liveness, limit: u32) {
     }
 }
 
+fn can_remat_to_limit(s: &Shader, live: &Liveness, limit: u32) -> bool {
+    let mut const_map: SpillMap = Default::default();
+    for block in &s.blocks {
+        for instr in &block.instrs {
+            if let Op::Copy(op) = &instr.op {
+                const_map.add_copy_if_const(op);
+            }
+        }
+    }
+    if const_map.map.is_empty() {
+        return false;
+    }
+
+    for (bi, block) in s.blocks.iter().enumerate() {
+        let bl = live.block(bi);
+        let mut cur = LiveSet::new();
+        for idx in bl.live_out_set().iter() {
+            let ssa = s.ssa_alloc.lookup_by_idx(idx);
+            if !const_map.is_const(&ssa) {
+                cur.insert(ssa);
+            }
+        }
+        if cur.bytes().reg > limit {
+            return false;
+        }
+
+        let body_end = block.body_ip_range().end;
+        // Postlude (PhiSrcs) may materialize consts before jumping; keep them
+        // live together across the postlude to stay conservatively accurate.
+        for ip in (body_end..block.instrs.len()).rev() {
+            let bytes = cur.insert_instr_bottom_up(s.model, &block.instrs[ip]);
+            if bytes.reg > limit {
+                return false;
+            }
+        }
+        // Drop any consts pulled in by the postlude before scanning the body.
+        let mut to_drop = Vec::new();
+        for ssa in cur.iter() {
+            if const_map.is_const(ssa) {
+                to_drop.push(*ssa);
+            }
+        }
+        for ssa in to_drop {
+            cur.remove(&ssa);
+        }
+
+        for ip in (0..body_end).rev() {
+            let instr = &block.instrs[ip];
+            let bytes = cur.insert_instr_bottom_up(s.model, instr);
+            if bytes.reg > limit {
+                return false;
+            }
+            // Any rematerializable const used by this instruction does not
+            // need to stay live above this instruction.
+            for ssa in instr.iter_ssa_uses() {
+                if const_map.is_const(ssa) {
+                    cur.remove(ssa);
+                }
+            }
+        }
+
+        // Also check non-const live_in + PhiDsts fit in limit.
+        let mut entry_bytes = 0u32;
+        for idx in bl.live_in_set().iter() {
+            let ssa = s.ssa_alloc.lookup_by_idx(idx);
+            if !const_map.is_const(&ssa) {
+                entry_bytes += u32::from(ssa.bytes());
+            }
+        }
+        for op in block.iter_phi_dsts() {
+            for ssa in op.iter_ssa_defs() {
+                entry_bytes += u32::from(ssa.bytes());
+            }
+        }
+        if entry_bytes > limit {
+            return false;
+        }
+    }
+
+    true
+}
+
 impl Shader<'_> {
+    pub fn can_remat_to_limit(&self, live: &Liveness, limit: u32) -> bool {
+        can_remat_to_limit(self, live, limit)
+    }
+
     pub fn spill_values(&mut self, live: Liveness, limit: u32) {
-        spill(self, live, limit);
+        spill(self, live, limit, false);
+    }
+
+    pub fn spill_values_remat_only(&mut self, live: Liveness, limit: u32) {
+        spill(self, live, limit, true);
     }
 }

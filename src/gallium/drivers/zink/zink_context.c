@@ -3139,8 +3139,8 @@ prep_fb_attachment(struct zink_context *ctx, struct zink_resource *res, unsigned
    else if (layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
             i >= ctx->fb_state.nr_cbufs && screen->driver_workarounds.general_depth_layout)
       layout = VK_IMAGE_LAYOUT_GENERAL;
-   u_foreach_bit(a, access)
-      screen->image_barrier(ctx, res, layout, BITFIELD_BIT(a), pipeline);
+   if (access)
+      screen->image_barrier(ctx, res, layout, access, pipeline);
    if (!(res->aspect & VK_IMAGE_ASPECT_COLOR_BIT))
       ctx->zsbuf_readonly = res->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
    zink_resource_disable_unordered(res, true);
@@ -3182,14 +3182,13 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             ctx->dynamic_fb.attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
          else
             ctx->dynamic_fb.attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-         if (use_tc_info) {
-            if (very_legal_and_conformant_msaa_opt ||
-                /* don't invalidate cbufs without resolve */
-                (ctx->dynamic_fb.tc_info.has_resolve && ctx->dynamic_fb.tc_info.cbuf_invalidate & BITFIELD_BIT(i)))
-               ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            else
-               ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-         }
+         if (use_tc_info &&
+             (very_legal_and_conformant_msaa_opt ||
+              /* don't invalidate cbufs without resolve */
+              (ctx->dynamic_fb.tc_info.has_resolve && ctx->dynamic_fb.tc_info.cbuf_invalidate & BITFIELD_BIT(i))))
+            ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         else
+            ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          if (ctx->dynamic_fb.attachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
             attachment_shadow_mask |= BITFIELD_BIT(i);
             if (res->base.b.nr_samples > 1 && zink_debug & ZINK_DEBUG_PERFINFO)
@@ -3215,12 +3214,11 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          else
             ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
-         if (use_tc_info) {
-            if ((very_legal_and_conformant_msaa_opt && !ctx->fb_state.nr_cbufs) || ctx->dynamic_fb.tc_info.zsbuf_invalidate)
-               ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            else
-               ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-         }
+         if (use_tc_info &&
+             ((very_legal_and_conformant_msaa_opt && !ctx->fb_state.nr_cbufs) || ctx->dynamic_fb.tc_info.zsbuf_invalidate))
+            ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         else
+            ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
          if (res->base.b.nr_samples > 1 && zink_debug & ZINK_DEBUG_PERFINFO) {
             if (ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
@@ -3778,11 +3776,7 @@ zink_flush_clears(struct zink_context *ctx)
          }
          screen->image_barrier(ctx, res,
                               general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-         screen->image_barrier(ctx, res,
-                              general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
          zink_resource_disable_unordered(res, true);
          assert(res->layout != VK_IMAGE_LAYOUT_UNDEFINED);
@@ -3791,11 +3785,7 @@ zink_flush_clears(struct zink_context *ctx)
          struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
          screen->image_barrier(ctx, res,
                               general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
-                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
-         screen->image_barrier(ctx, res,
-                              general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
          zink_resource_disable_unordered(res, true);
          assert(res->layout != VK_IMAGE_LAYOUT_UNDEFINED);
@@ -4060,6 +4050,8 @@ zink_reset_ds3_states(struct zink_context *ctx)
       ctx->ds3_states &= ~BITFIELD_BIT(ZINK_DS3_BLEND_A21);
    if (!screen->info.dynamic_state3_feats.extendedDynamicState3LineStippleEnable)
       ctx->ds3_states &= ~BITFIELD_BIT(ZINK_DS3_RAST_STIPPLE_ON);
+   if (!screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode)
+      ctx->ds3_states &= ~BITFIELD_BIT(ZINK_DS3_RAST_PV);
    if (screen->driver_workarounds.no_linestipple)
       ctx->ds3_states &= ~BITFIELD_BIT(ZINK_DS3_RAST_STIPPLE);
 }
@@ -4126,6 +4118,8 @@ zink_flush_queue(struct zink_context *ctx)
 static void
 pre_sync_transfer_barrier(struct zink_context *ctx, struct zink_resource *res, bool unsync)
 {
+   if (res->queue == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkImageLayout layout = screen->driver_workarounds.general_layout ? VK_IMAGE_LAYOUT_GENERAL :
                            /* assume that all depth buffers which are not swapchain images will be used for sampling to avoid splitting renderpasses */
@@ -4185,7 +4179,7 @@ unbind_fb_surface(struct zink_context *ctx, const struct pipe_surface *surf, uns
       if (res->sampler_bind_count[0] || res->image_bind_count[0]) {
          /* force sync after unbind */
          if (general_layout) {
-            if (!ctx->blitting)
+            if (!ctx->blitting && res->queue != VK_QUEUE_FAMILY_FOREIGN_EXT)
                zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, res->barrier_access[0], res->gfx_barrier);
          } else {
             update_res_sampler_layouts(ctx, res);
@@ -5164,6 +5158,9 @@ void
 zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zink_resource *src,
                  unsigned dst_offset, unsigned src_offset, unsigned size, bool unsync)
 {
+   if (!unsync && zink_try_cpu_copy_buffer(ctx, dst, src, dst_offset, src_offset, size))
+      return;
+
    if (unsync) {
       util_queue_fence_wait(&ctx->flush_fence);
       util_queue_fence_reset(&ctx->unsync_fence);
@@ -5183,7 +5180,7 @@ zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zin
    if (!unsync)
       zink_screen(ctx->base.screen)->buffer_barrier(ctx, src, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
    bool unordered_dst = zink_resource_buffer_transfer_dst_barrier(ctx, dst, dst_offset, size);
-   bool can_unorder = unordered_dst && unordered_src && !ctx->no_reorder;
+   bool can_unorder = unordered_dst && unordered_src && zink_can_reorder(ctx);
    VkCommandBuffer cmdbuf = unsync ? ctx->bs->unsynchronized_cmdbuf : 
                                      can_unorder ? ctx->bs->reordered_cmdbuf : zink_get_cmdbuf(ctx, src, dst);
    ctx->bs->has_reordered_work |= can_unorder;
@@ -5201,6 +5198,8 @@ zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zin
                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 0, 1, &mb, 0, NULL, 0, NULL);
    }
+   if (dst->obj->host_visible)
+      ctx->bs->has_host_read_transfer = true;
    bool marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_buffer(%d)", size);
    VKCTX(CmdCopyBuffer)(cmdbuf, src->obj->buffer, dst->obj->buffer, 1, &region);
    zink_cmd_debug_marker_end(ctx, cmdbuf, marker);
@@ -5358,6 +5357,8 @@ zink_copy_image_buffer(struct zink_context *ctx, struct zink_resource *dst, stru
       assert(img->base.b.nr_samples <= 1);
       bool marker;
       if (buf2img) {
+         if (use_img->obj->host_visible)
+            ctx->bs->has_host_read_transfer = true;
          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_buffer2image(%s, %dx%dx%d)",
                                                    util_format_short_name(dst->base.b.format),
                                                    region.imageExtent.width,
@@ -5365,6 +5366,8 @@ zink_copy_image_buffer(struct zink_context *ctx, struct zink_resource *dst, stru
                                                    MAX2(region.imageSubresource.layerCount, region.imageExtent.depth));
          VKCTX(CmdCopyBufferToImage)(cmdbuf, buf->obj->buffer, use_img->obj->image, use_img->layout, 1, &region);
       } else {
+         if (buf->obj->host_visible)
+            ctx->bs->has_host_read_transfer = true;
          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "copy_image2buffer(%s, %dx%dx%d)",
                                                    util_format_short_name(src->base.b.format),
                                                    region.imageExtent.width,
@@ -5543,10 +5546,12 @@ zink_resource_copy_region(struct pipe_context *pctx,
                                VK_IMAGE_LAYOUT_GENERAL,
                                VK_ACCESS_TRANSFER_READ_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT);
-         screen->image_barrier(ctx, src,
-                               VK_IMAGE_LAYOUT_GENERAL,
-                               VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+         if (src == dst) {
+            screen->image_barrier(ctx, src,
+                                  VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+         }
       } else {
          zink_resource_setup_transfer_layouts(ctx, src, dst);
       }
@@ -5571,6 +5576,8 @@ zink_resource_copy_region(struct pipe_context *pctx,
                                                 region.extent.width,
                                                 region.extent.height,
                                                 MAX2(region.srcSubresource.layerCount, region.extent.depth));
+      if (dst->obj->host_visible)
+         ctx->bs->has_host_read_transfer = true;
       VKCTX(CmdCopyImage)(cmdbuf, src->obj->image, src->layout,
                      dst->obj->image, dst->layout,
                      1, &region);
@@ -6257,7 +6264,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (is_compute_only || zink_debug & ZINK_DEBUG_NOREORDER)
       ctx->no_reorder = true;
 
-   if (!(flags & PIPE_CONTEXT_PREFER_THREADED) || flags & PIPE_CONTEXT_COMPUTE_ONLY) {
+   if (!screen->threaded || !(flags & PIPE_CONTEXT_PREFER_THREADED) ||
+       (flags & PIPE_CONTEXT_COMPUTE_ONLY)) {
       return &ctx->base;
    }
 

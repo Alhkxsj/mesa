@@ -80,11 +80,9 @@ blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool *
       zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
       screen->image_barrier(ctx, use_src,
                               VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, use_src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              use_src == dst
+                                 ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                                 : VK_ACCESS_TRANSFER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);
    } else {
       zink_resource_setup_transfer_layouts(ctx, use_src, dst);
@@ -149,6 +147,8 @@ blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool *
       region.extent.depth = u_minify(src->base.b.depth0, region.srcSubresource.mipLevel) - region.srcOffset.z;
    if (region.dstOffset.z + region.extent.depth >= u_minify(dst->base.b.depth0, region.dstSubresource.mipLevel))
       region.extent.depth = u_minify(dst->base.b.depth0, region.dstSubresource.mipLevel) - region.dstOffset.z;
+   if (dst->obj->host_visible)
+      ctx->bs->has_host_read_transfer = true;
    VKCTX(CmdResolveImage)(cmdbuf, use_src->obj->image, src->layout,
                      dst->obj->image, dst->layout,
                      1, &region);
@@ -317,11 +317,9 @@ blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool *n
       zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
       screen->image_barrier(ctx, use_src,
                               VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, use_src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              use_src == dst
+                                 ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                                 : VK_ACCESS_TRANSFER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);
    } else {
       zink_resource_setup_transfer_layouts(ctx, use_src, dst);
@@ -338,6 +336,8 @@ blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool *n
                                              info->src.box.width, info->src.box.height,
                                              info->dst.box.width, info->dst.box.height);
 
+   if (dst->obj->host_visible)
+      ctx->bs->has_host_read_transfer = true;
    VKCTX(CmdBlitImage)(cmdbuf, use_src->obj->image, src->layout,
                   dst->obj->image, dst->layout,
                   1, &region,

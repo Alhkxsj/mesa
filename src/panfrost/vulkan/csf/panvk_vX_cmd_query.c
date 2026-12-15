@@ -38,6 +38,8 @@ panvk_subqueue_for_query_type(VkQueryType type)
       return PANVK_SUBQUEUE_FRAGMENT;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
       return PANVK_SUBQUEUE_COMPUTE;
    default:
       UNREACHABLE("Unsupported query type");
@@ -352,6 +354,10 @@ panvk_cmd_reset_timestamp_queries(struct panvk_cmd_buffer *cmd,
                                   struct panvk_query_pool *pool,
                                   uint32_t first_query, uint32_t query_count)
 {
+   /* Timestamp reset emits cs_store64() loops on VT with no barrier to
+    * FRAGMENT/COMPUTE, so VT must clean L2 at submit end. */
+   cmd->state.vt_has_unwaited_writes = true;
+
    for (int sq = 0; sq < PANVK_SUBQUEUE_COUNT; ++sq) {
       struct cs_builder *b = panvk_get_cs_builder(cmd, sq);
 
@@ -649,7 +655,7 @@ panvk_copy_timestamp_query_results(struct panvk_cmd_buffer *cmd,
    deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
       BITFIELD_MASK(PANVK_SUBQUEUE_COUNT) & ~BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
    u_foreach_bit(i, deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask)
-      deps.src[i].wait_sb_mask = SB_MASK(LS);
+      deps.src[i].wait_sb_mask = SB_MASK(LS) | SB_MASK(DEFERRED_SYNC);
    panvk_per_arch(emit_barrier)(cmd, deps);
 
    /* Step 2: Copy from the intermediate into the application buffer. */
@@ -675,12 +681,13 @@ panvk_copy_timestamp_query_results(struct panvk_cmd_buffer *cmd,
 static void
 panvk_cmd_begin_prims_generated_query(
    struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool, uint32_t query,
-   VkQueryControlFlags flags)
+   VkQueryControlFlags flags, uint32_t index)
 {
+   assert(index < PANVK_MAX_XFB_STREAMS);
    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
 
-   cmd->state.gfx.prims_generated_query.ptr = report_addr;
-   cmd->state.gfx.prims_generated_query.syncobj =
+   cmd->state.gfx.prims_generated_query[index].ptr = report_addr;
+   cmd->state.gfx.prims_generated_query[index].syncobj =
       panvk_query_available_dev_addr(pool, query);
 
    /* From the Vulkan spec:
@@ -701,10 +708,12 @@ panvk_cmd_begin_prims_generated_query(
 
 static void
 panvk_cmd_end_prims_generated_query(
-   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool, uint32_t query)
+   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool, uint32_t query,
+   uint32_t index)
 {
-   cmd->state.gfx.prims_generated_query.ptr = 0;
-   cmd->state.gfx.prims_generated_query.syncobj = 0;
+   assert(index < PANVK_MAX_XFB_STREAMS);
+   cmd->state.gfx.prims_generated_query[index].ptr = 0;
+   cmd->state.gfx.prims_generated_query[index].syncobj = 0;
 
    struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
    struct cs_index query_syncobj = cs_scratch_reg64(b, 0);
@@ -1139,10 +1148,11 @@ panvk_copy_xfb_query_results(struct panvk_cmd_buffer *cmd,
 static void
 panvk_cmd_begin_xfb_query(struct panvk_cmd_buffer *cmd,
                           struct panvk_query_pool *pool, uint32_t query,
-                          VkQueryControlFlags flags)
+                          VkQueryControlFlags flags, uint32_t index)
 {
+   assert(index < PANVK_MAX_XFB_STREAMS);
    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
-   cmd->state.gfx.xfb_query.ptr = report_addr;
+   cmd->state.gfx.xfb_query.ptr[index] = report_addr;
 
    struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
    struct cs_index report_addr_gpu = cs_scratch_reg64(b, 0);
@@ -1156,9 +1166,11 @@ panvk_cmd_begin_xfb_query(struct panvk_cmd_buffer *cmd,
 
 static void
 panvk_cmd_end_xfb_query(struct panvk_cmd_buffer *cmd,
-                        struct panvk_query_pool *pool, uint32_t query)
+                        struct panvk_query_pool *pool, uint32_t query,
+                        uint32_t index)
 {
-   cmd->state.gfx.xfb_query.ptr = 0;
+   assert(index < PANVK_MAX_XFB_STREAMS);
+   cmd->state.gfx.xfb_query.ptr[index] = 0;
 
    struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
    struct cs_index query_syncobj = cs_scratch_reg64(b, 0);
@@ -1182,6 +1194,8 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                   uint32_t queryCount)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    if (queryCount == 0)
@@ -1190,7 +1204,9 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
-   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: {
       panvk_cmd_reset_queries(cmd, pool, firstQuery, queryCount);
       break;
    }
@@ -1214,24 +1230,28 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                         uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   assert(index == 0);
+   assert(index < PANVK_MAX_XFB_STREAMS);
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
+      assert(index == 0);
       panvk_cmd_begin_occlusion_query(cmd, pool, query, flags);
       break;
    }
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
-      panvk_cmd_begin_prims_generated_query(cmd, pool, query, flags);
+      panvk_cmd_begin_prims_generated_query(cmd, pool, query, flags, index);
       break;
    }
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
-      panvk_cmd_begin_xfb_query(cmd, pool, query, flags);
+      panvk_cmd_begin_xfb_query(cmd, pool, query, flags, index);
       break;
    }
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      assert(index == 0);
       panvk_cmd_begin_pipeline_stats_query(cmd, pool, query, flags);
       break;
    }
@@ -1246,24 +1266,28 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                       uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   assert(index == 0);
+   assert(index < PANVK_MAX_XFB_STREAMS);
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
+      assert(index == 0);
       panvk_cmd_end_occlusion_query(cmd, pool, query);
       break;
    }
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
-      panvk_cmd_end_prims_generated_query(cmd, pool, query);
+      panvk_cmd_end_prims_generated_query(cmd, pool, query, index);
       break;
    }
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
-      panvk_cmd_end_xfb_query(cmd, pool, query);
+      panvk_cmd_end_xfb_query(cmd, pool, query, index);
       break;
    }
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      assert(index == 0);
       panvk_cmd_end_pipeline_stats_query(cmd, pool, query);
       break;
    }
@@ -1278,6 +1302,8 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                    VkQueryPool queryPool, uint32_t query)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
@@ -1290,6 +1316,8 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
 
@@ -1297,7 +1325,9 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: {
       panvk_copy_query_results(cmd, pool, firstQuery, queryCount,
                                dst_buffer_addr, stride, flags);
       break;

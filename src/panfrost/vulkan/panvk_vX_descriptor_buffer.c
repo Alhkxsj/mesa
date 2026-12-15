@@ -82,6 +82,16 @@ panvk_per_arch(GetDescriptorEXT)(VkDevice _device,
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
       image_info = pCreateInfo->data.pInputAttachmentImage;
       break;
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+      assert(size == PANVK_DESCRIPTOR_SIZE);
+      uint64_t desc[PANVK_DESCRIPTOR_SIZE / sizeof(uint64_t)] = {
+         pCreateInfo->data.accelerationStructure,
+      };
+      memcpy(pDescriptor, desc, PANVK_DESCRIPTOR_SIZE);
+      return;
+   }
+#endif
    default:
       break;
    }

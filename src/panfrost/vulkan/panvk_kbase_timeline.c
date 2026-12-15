@@ -92,29 +92,28 @@ timeline_read_payload(struct panvk_kbase_timeline_sync *timeline,
    if (!timeline->payload_bo || !timeline->payload_bo->addr.host)
       return VK_ERROR_DEVICE_LOST;
 
-   if (timeline->payload_bo->bo &&
-       (timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+   if (!timeline->payload_bo->bo ||
+       !(timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
 #if defined(__aarch64__)
-      __asm__ volatile("dmb ishld" ::: "memory");
+      if (!(timeline->dev->kmod.dev->flags &
+            PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL)) {
+         uintptr_t line =
+            (uintptr_t)timeline->payload_bo->addr.host & ~(uintptr_t)63u;
+         __asm__ volatile("dc civac, %0\n\tdsb sy\n\t" :: "r"(line) : "memory");
+      } else
 #endif
-      *value = *(volatile uint32_t *)timeline->payload_bo->addr.host;
-      return VK_SUCCESS;
+      {
+         panvk_priv_bo_invalidate(timeline->payload_bo, 0, 16);
+         pan_kmod_flush_bo_map_syncs(timeline->dev->kmod.dev);
+      }
    }
 
-#if defined(__aarch64__)
-   if (!(timeline->dev->kmod.dev->flags &
-         PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL)) {
-      uintptr_t line = (uintptr_t)timeline->payload_bo->addr.host & ~(uintptr_t)63u;
-      __asm__ volatile("dc civac, %0\n\tdsb sy\n\t" :: "r"(line) : "memory");
-      *value = *(volatile uint32_t *)timeline->payload_bo->addr.host;
-      return VK_SUCCESS;
-   }
-#endif
-   panvk_priv_bo_invalidate(timeline->payload_bo, 0, sizeof(uint32_t));
-   pan_kmod_flush_bo_map_syncs(timeline->dev->kmod.dev);
-
-   *value = *(volatile uint32_t *)timeline->payload_bo->addr.host;
-   return VK_SUCCESS;
+   *value = __atomic_load_n((const uint64_t *)timeline->payload_bo->addr.host,
+                           __ATOMIC_ACQUIRE);
+   uint32_t error = __atomic_load_n(
+      (const uint32_t *)((const uint8_t *)timeline->payload_bo->addr.host + 8),
+      __ATOMIC_ACQUIRE);
+   return error ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
 static void
@@ -163,11 +162,6 @@ timeline_payload_acquire(struct panvk_device *dev, struct panvk_priv_bo **out)
                                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, out);
 }
 
-/* Hand a payload back for reuse instead of unmapping it.  A stream that is
- * still polling this address must not be left waiting for a value this
- * timeline will never publish, so the payload is raised to UINT32_MAX, which
- * satisfies any wait the timeline could have encoded (values are capped at
- * UINT32_MAX). */
 static void
 timeline_payload_release(struct panvk_device *dev, struct panvk_priv_bo *bo)
 {
@@ -175,7 +169,7 @@ timeline_payload_release(struct panvk_device *dev, struct panvk_priv_bo *bo)
       return;
 
    memset(bo->addr.host, 0, 64);
-   *(uint64_t *)bo->addr.host = UINT32_MAX;
+   __atomic_store_n((uint64_t *)bo->addr.host, UINT64_MAX, __ATOMIC_RELEASE);
    panvk_priv_bo_flush(bo, 0, 64);
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
@@ -258,9 +252,6 @@ timeline_init(struct vk_device *device, struct vk_sync *sync,
       to_panvk_physical_device(device->physical);
    if (!panvk_physical_device_uses_kbase(physical))
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   if (initial_value > UINT32_MAX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-
    timeline->dev = to_panvk_device(device);
    timeline->current_value = initial_value;
    timeline->pending_value = initial_value;
@@ -289,7 +280,8 @@ timeline_init(struct vk_device *device, struct vk_sync *sync,
     * (error word, triggering CS_INHERIT_FAULT 0x4b if non-zero), so zero
     * the full 64-byte cacheline before writing initial_value. */
    memset(timeline->payload_bo->addr.host, 0, 64);
-   *(uint64_t *)timeline->payload_bo->addr.host = initial_value;
+   __atomic_store_n((uint64_t *)timeline->payload_bo->addr.host, initial_value,
+                    __ATOMIC_RELEASE);
    panvk_priv_bo_flush(timeline->payload_bo, 0, 64);
    pan_kmod_flush_bo_map_syncs(timeline->dev->kmod.dev);
 
@@ -302,7 +294,7 @@ timeline_finish(struct vk_device *device, struct vk_sync *sync)
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
    if (timeline->error == VK_SUCCESS)
-      timeline->error = VK_ERROR_DEVICE_LOST;
+      __atomic_store_n(&timeline->error, VK_ERROR_DEVICE_LOST, __ATOMIC_RELEASE);
    timeline_wake_waiters_locked(timeline);
    while (timeline->watcher_count || timeline->waiter_count)
       u_cnd_monotonic_wait(&timeline->cond, &timeline->mutex);
@@ -340,8 +332,6 @@ timeline_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
                 uint64_t value)
 {
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
-   if (value > UINT32_MAX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
    mtx_lock(&timeline->mutex);
    while (timeline->watcher_count && timeline->error == VK_SUCCESS)
       u_cnd_monotonic_wait(&timeline->cond, &timeline->mutex);
@@ -367,8 +357,9 @@ timeline_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
       return VK_ERROR_UNKNOWN;
    }
 
-   *(uint32_t *)timeline->payload_bo->addr.host = value;
-   panvk_priv_bo_flush(timeline->payload_bo, 0, sizeof(uint32_t));
+   __atomic_store_n((uint64_t *)timeline->payload_bo->addr.host, value,
+                    __ATOMIC_RELEASE);
+   panvk_priv_bo_flush(timeline->payload_bo, 0, sizeof(uint64_t));
    pan_kmod_flush_bo_map_syncs(timeline->dev->kmod.dev);
 
    timeline->current_value = value;
@@ -383,7 +374,7 @@ timeline_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
    VkResult wake = timeline_notify_gpu(timeline);
    if (wake != VK_SUCCESS) {
       mtx_lock(&timeline->mutex);
-      timeline->error = wake;
+      __atomic_store_n(&timeline->error, wake, __ATOMIC_RELEASE);
       timeline_wake_waiters_locked(timeline);
       mtx_unlock(&timeline->mutex);
    }
@@ -430,8 +421,6 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       return VK_ERROR_UNKNOWN;
    if (flags & VK_SYNC_WAIT_ANY)
       return VK_ERROR_UNKNOWN;
-   if (value > UINT32_MAX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
    if (value == 0)
       return VK_SUCCESS;
 
@@ -439,8 +428,10 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
 
    /* Fast path: check live GPU-written payload before sleeping or blocking. */
    uint64_t payload = 0;
-   if (timeline_read_payload(timeline, &payload) == VK_SUCCESS &&
-       payload >= value) {
+   VkResult read_result = timeline_read_payload(timeline, &payload);
+   if (read_result != VK_SUCCESS)
+      return read_result;
+   if (payload >= value) {
       mtx_lock(&timeline->mutex);
       if (payload > timeline->current_value) {
          timeline->current_value = payload;
@@ -451,6 +442,17 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       mtx_unlock(&timeline->mutex);
       return result;
    }
+
+   /* Non-blocking poll fast path: vk_common_WaitSemaphores(timeout=0) converts
+    * timeout=0 to abs_timeout_ns = os_time_get_nano() rather than 0.  Return
+    * VK_TIMEOUT lock-free when already expired so high-frequency polls (e.g.
+    * Zink batch checks, app frame-pacing polls) never contend on mutexes or
+    * wake panvk:tlwatch into busy-spinning. */
+   if (!pending &&
+       (abs_timeout_ns == 0 ||
+        (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)) &&
+       __atomic_load_n(&timeline->error, __ATOMIC_ACQUIRE) == VK_SUCCESS)
+      return VK_TIMEOUT;
 
    mtx_lock(&timeline->mutex);
    if (payload > timeline->current_value)
@@ -464,25 +466,92 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       mtx_unlock(&timeline->mutex);
       return VK_SUCCESS;
    }
-   if (abs_timeout_ns == 0) {
+   if (abs_timeout_ns == 0 ||
+       (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)) {
       mtx_unlock(&timeline->mutex);
       return VK_TIMEOUT;
    }
 
-   /* Short lock-free spin-poll when the target signal is already submitted
-    * to the GPU: avoids sleeping on condvar + waking the watcher thread when
-    * the frame retires within ~150 us. */
+   /* Low-power wait when the target signal is already submitted to the GPU:
+    * on AArch64 with ACE-Lite IO_COHERENT payload BOs, arm the exclusive
+    * monitor with ldaxr+wfe for up to 2 ms so the CPU sleeps at near-zero
+    * power and wakes in < 1 us on the GPU's SYNC_ADD64 cache snoop, avoiding
+    * the ~1 ms condvar/timer-slack cliff of the background watcher. */
    if (!pending && timeline->pending_value >= value) {
+      static int wfe_disabled_cached = -1;
+      int wfe_disabled = p_atomic_read_relaxed(&wfe_disabled_cached);
+      if (wfe_disabled < 0) {
+         const char *env = getenv("PANVK_KBASE_NO_WFE");
+         wfe_disabled = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
+         p_atomic_set(&wfe_disabled_cached, wfe_disabled);
+      }
+      const bool use_wfe =
+         !wfe_disabled && timeline->payload_bo && timeline->payload_bo->bo &&
+         (timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT);
+      const void *payload_host = timeline->payload_bo ? timeline->payload_bo->addr.host : NULL;
       mtx_unlock(&timeline->mutex);
       uint64_t spin_start = os_time_get_nano();
-      uint64_t spin_limit = spin_start + 150000ull;
+      uint64_t spin_budget_ns = use_wfe ? 2000000ull : 150000ull;
+      uint64_t spin_limit = spin_start + spin_budget_ns;
       if (abs_timeout_ns < spin_limit)
          spin_limit = abs_timeout_ns;
       uint32_t spin_iter = 0;
+#if defined(__aarch64__)
+      if (spin_start && spin_start < spin_limit) {
+         uint64_t rem_ns = spin_limit - spin_start;
+         uint64_t frq = kbase_arch_cntfrq();
+         uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
+         uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
+         uint64_t cur_ticks = kbase_arch_cntvct();
+         uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
+         while (cur_ticks < deadline_ticks) {
+            read_result = timeline_read_payload(timeline, &payload);
+            if (read_result != VK_SUCCESS)
+               return read_result;
+            if (payload >= value) {
+               mtx_lock(&timeline->mutex);
+               if (payload > timeline->current_value) {
+                  timeline->current_value = payload;
+                  timeline_wake_waiters_locked(timeline);
+               }
+               VkResult res = timeline->error != VK_SUCCESS ? timeline->error :
+                                                              VK_SUCCESS;
+               mtx_unlock(&timeline->mutex);
+               return res;
+            }
+            if (use_wfe && payload_host &&
+                (deadline_ticks - cur_ticks) >= wfe_min_ticks) {
+               uint64_t observed;
+               __asm__ volatile(
+                  "sevl\n"
+                  "wfe\n"
+                  "ldaxr %0, [%1]\n"
+                  : "=&r"(observed)
+                  : "r"(payload_host)
+                  : "memory");
+               if (observed < value &&
+                   !__atomic_load_n(
+                      (const uint32_t *)((const uint8_t *)payload_host + 8),
+                      __ATOMIC_RELAXED)) {
+                  __asm__ volatile("wfe" ::: "memory");
+               } else {
+                  __asm__ volatile("clrex" ::: "memory");
+               }
+               cur_ticks = kbase_arch_cntvct();
+            } else {
+               kbase_spin_backoff(spin_iter);
+               if ((++spin_iter & 7u) == 0)
+                  cur_ticks = kbase_arch_cntvct();
+            }
+         }
+      }
+#else
       uint64_t now = spin_start;
       while (spin_start && now && now < spin_limit) {
-         if (timeline_read_payload(timeline, &payload) == VK_SUCCESS &&
-             payload >= value) {
+         read_result = timeline_read_payload(timeline, &payload);
+         if (read_result != VK_SUCCESS)
+            return read_result;
+         if (payload >= value) {
             mtx_lock(&timeline->mutex);
             if (payload > timeline->current_value) {
                timeline->current_value = payload;
@@ -493,14 +562,11 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
             mtx_unlock(&timeline->mutex);
             return res;
          }
-#if defined(__aarch64__)
-         __asm__ volatile("yield" ::: "memory");
-#else
          thrd_yield();
-#endif
          if ((++spin_iter & 15u) == 0)
             now = os_time_get_nano();
       }
+#endif
       mtx_lock(&timeline->mutex);
       if (timeline->error != VK_SUCCESS) {
          VkResult res = timeline->error;
@@ -510,6 +576,10 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
       if (timeline_wait_ready(timeline, value, pending)) {
          mtx_unlock(&timeline->mutex);
          return VK_SUCCESS;
+      }
+      if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns) {
+         mtx_unlock(&timeline->mutex);
+         return VK_TIMEOUT;
       }
    }
 
@@ -591,9 +661,6 @@ panvk_kbase_timeline_reserve_signal(struct vk_sync *sync, uint64_t value,
 {
    if (!panvk_kbase_timeline_is_sync(sync) || !signal || !value)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   if (value > UINT32_MAX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
    if (timeline->error != VK_SUCCESS || value <= timeline->scheduled_value) {
@@ -623,9 +690,6 @@ panvk_kbase_timeline_reserve_wait(struct vk_sync *sync, uint64_t value,
 {
    if (!panvk_kbase_timeline_is_sync(sync) || !wait)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   if (value > UINT32_MAX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
    if (timeline->error != VK_SUCCESS || !timeline->payload_bo) {
@@ -651,7 +715,7 @@ panvk_kbase_timeline_fail_signal(struct vk_sync *sync)
       return;
    struct panvk_kbase_timeline_sync *timeline = to_timeline_sync(sync);
    mtx_lock(&timeline->mutex);
-   timeline->error = VK_ERROR_DEVICE_LOST;
+   __atomic_store_n(&timeline->error, VK_ERROR_DEVICE_LOST, __ATOMIC_RELEASE);
    timeline_wake_waiters_locked(timeline);
    mtx_unlock(&timeline->mutex);
 }
@@ -690,7 +754,7 @@ timeline_watch_finish(struct panvk_kbase_timeline_watch *watch,
          if (result == VK_SUCCESS)
             timeline_wake_waiters_locked(timeline);
          else
-            timeline->error = result;
+            __atomic_store_n(&timeline->error, result, __ATOMIC_RELEASE);
          mtx_unlock(&timeline->mutex);
       }
 
@@ -703,7 +767,7 @@ timeline_watch_finish(struct panvk_kbase_timeline_watch *watch,
 
    mtx_lock(&timeline->mutex);
    if (result != VK_SUCCESS) {
-      timeline->error = result;
+      __atomic_store_n(&timeline->error, result, __ATOMIC_RELEASE);
       timeline_wake_waiters_locked(timeline);
    }
    assert(timeline->watcher_count > 0);
@@ -846,8 +910,8 @@ timeline_watcher_main(void *data)
          timespec_from_nsec(&abs_ts, wakeup_ns);
          u_cnd_monotonic_timedwait(&dev->kbase.timeline_watch_cond,
                                    &dev->kbase.timeline_watch_lock, &abs_ts);
-         if (needs_fast_spin && sleep_ns < 500000ull)
-            sleep_ns = MIN2(sleep_ns * 2, 500000ull);
+         if (needs_fast_spin && sleep_ns < 100000ull)
+            sleep_ns = MIN2(sleep_ns * 2, 100000ull);
          now = os_time_get_nano();
       }
       mtx_unlock(&dev->kbase.timeline_watch_lock);

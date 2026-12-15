@@ -7,7 +7,7 @@ use compiler::smallvec::SmallVec;
 
 use crate::ir::*;
 use crate::model::SmallConstantTable;
-use crate::ops::LogicOp;
+use crate::ops::{LogicOp, ShiftOp};
 
 fn supported_swizzles(
     model: &dyn Model,
@@ -89,6 +89,13 @@ impl SrcPermutation {
 
 fn get_commutative_srcs(instr: &Instr) -> SmallVec<SrcPermutation> {
     match &instr.op {
+        Op::FAdd(_)
+        | Op::IAdd(_)
+        | Op::Fma(_)
+        | Op::IMul(_)
+        | Op::FMin(_)
+        | Op::FMax(_)
+        | Op::HAdd(_) => [SrcPermutation::swap(0, 1)].into(),
         // All logic ops are commutative in the logic op sources.
         Op::ShiftLop(op) if op.logic_op != LogicOp::None => {
             let no_shift = matches!(&op.shift.src_ref, SrcRef::Zero);
@@ -216,6 +223,53 @@ fn lower_instr(instr: &mut Instr, model: &dyn Model, ctx: &mut VecCtx) {
         let op = &instr.op;
         debug_assert!(model.op_src_supports_swizzle(op, src, src.swizzle));
         debug_assert!(model.op_src_supports_mod(op, src, src.src_mod));
+    }
+
+    // Commute FAdd/IAdd when srcs[0] is a non-small Imm32 and swapping enables
+    // inline FADD_IMM / IADD_IMM encoding (saving an FAU slot or MOV).
+    if matches!(instr.op, Op::FAdd(_) | Op::IAdd(_)) {
+        if let SrcRef::Imm32(v) = instr.srcs()[0].src_ref {
+            if !model.op_src_supports_imm32(&instr.op, &instr.srcs()[0], v.get())
+                && !matches!(instr.srcs()[1].src_ref, SrcRef::Imm32(_))
+            {
+                let p = SrcPermutation::swap(0, 1);
+                if p.is_legal(model, instr) {
+                    p.apply(instr);
+                    if !model.op_src_supports_imm32(
+                        &instr.op,
+                        &instr.srcs()[1],
+                        v.get(),
+                    ) {
+                        p.unapply(instr);
+                    }
+                }
+            }
+        }
+    } else if let Op::ShiftLop(lop) = &mut instr.op {
+        // Commute plain AND/OR/XOR when src0 is a non-small Imm32 so src2
+        // can use AND_IMM / OR_IMM / XOR_IMM.
+        if lop.shift_op == ShiftOp::None
+            && matches!(lop.logic_op, LogicOp::And | LogicOp::Or | LogicOp::Xor)
+            && !lop.not_result
+            && lop.src0.src_mod.is_none()
+            && lop.src2.src_mod.is_none()
+            && lop.src0.swizzle == Swizzle::NONE
+            && lop.src2.swizzle == Swizzle::NONE
+            && !matches!(lop.src2.src_ref, SrcRef::Imm32(_))
+        {
+            if let SrcRef::Imm32(v) = lop.src0.src_ref {
+                std::mem::swap(&mut lop.src0, &mut lop.src2);
+                if !model.op_src_supports_imm32(
+                    &instr.op,
+                    &instr.srcs()[2],
+                    v.get(),
+                ) {
+                    if let Op::ShiftLop(lop) = &mut instr.op {
+                        std::mem::swap(&mut lop.src0, &mut lop.src2);
+                    }
+                }
+            }
+        }
     }
 }
 

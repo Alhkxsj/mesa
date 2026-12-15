@@ -1,74 +1,171 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [Termux](TERMUX.md)
+[English](DEVELOPMENT.md) | [简体中文](DEVELOPMENT.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
-# 开发规范、测试与发布流程
+# Development, Builds, Testing & Packaging
 
-## 1. 开发约束
-
-1. **真实 Mali GPU 原生执行**：禁止用 CPU 模拟、软件回退、伪造成功返回值、削弱同步/缓存一致性或规避测试来冒充通过。CPU/mock 仅限隔离宿主单元测试。
-2. **闭源真机成功即按硬件原生能力处理**：对闭源 r49p1 在同机已跑通的特性，缺口归因于未复现私有协议或未接线，不随意归咎硬件缺失；尚未有原生性能方案前，特性保持默认关闭（opt-in）。
-3. **真实证据分级（E1–E5）**：
-   - **E1**：GPU 数值/像素精确读回（如双队列时间戳 `64/64`、Cached BO `mismatches=0`）。
-   - **E2**：长稳/帧级证据（A–E 1,600 轮像素回归 + 600 秒原生 X11 逐帧窗采与 GPU 读回零黑帧）。
-   - **E3**：Khronos Vulkan-CTS（`deqp-vk`）逐用例结果（`Fail=0`，NSUP 不可算 Pass；不宣称官方一致性认证，`conformanceVersion=0.0.0.0`）。
-   - **E4**：涉及私有 kbase ioctl / 固件语义时，须附内核 UAPI 或厂商实测字段级对照。
-   - **E5**：双构建（`-O0` 与 `-O3`）同步构建、版本回退校验与 SHA-256 绑定。
-4. **串行 GPU 测试与保护冻结件**：所有 GPU 测试严格串行执行并保留原始输出。首代冻结件（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`，SHA-256 `f111a22a…`）只存在于开发机，不应覆盖或删除；重新构建后不要用 `ALLOW_SO_CHANGE=1` 绕过 Pin 核验。
-5. **版本控制纪律**：在未获明确指示前，不对源码仓库执行破坏性 git 操作（`git stash` / `git checkout` / `git push`）。
+Practical guide for building, debugging, testing, and packaging this fork locally or in CI.
 
 ---
 
-## 2. 日常开发与测试流程
+## 1. Codebase Map
 
-### 2.1 编译与宿主单元测试
-
-> Termux 原生构建见 [TERMUX.md](TERMUX.md)。
-
-```bash
-# 编译双构建并跑 132 项宿主单元测试（自动清洗环境，不受 /etc/profile.d 影响）
-./build.sh --profile both --test
-```
-
-> **为什么需要清洗环境？** `/etc/profile.d/panvk-kbase.sh` 会在登录 shell 中自动导出 `PANVK_KBASE_WSI_NATIVE=1` 等变量；而 `panvk_kbase_device` / `panvk_kbase_physical_device` 宿主单测验证默认无 WSI 扩展表。`./build.sh --test` 已内置 `env -u PANVK_KBASE_*`。
-
-### 2.2 真机验收（可选）
-
-仓库不包含验收脚本。开发机上如果保留了 `mesa-port-backups`
-（`$WORKSPACE` 指放置它的目录），可以在替换发布候选后做端到端复验：
-
-```bash
-# 仅核对哈希与资产完整性（不触碰 GPU）
-"$WORKSPACE/mesa-port-backups/validation/run-acceptance.sh" --check
-
-# 完整验收（需 /dev/mali0 及具备 DRI3/Present 的 DISPLAY=:1）
-"$WORKSPACE/mesa-port-backups/validation/run-acceptance.sh" \
-    "/tmp/acceptance-$(date +%Y%m%d-%H%M%S)"
-```
-
-这些脚本和资产不在本仓库中，公开构建不需要它们。
-
-### 2.3 打包、安装与 APT 锁包
-
-```bash
-# 1. 打出本地 .deb（默认落盘到 ./build/packages/，或指定输出目录）
-./build.sh --deb /path/to/output
-
-# 2. 安装并锁包，防止 apt upgrade 用上游 mesa-vulkan-drivers 覆盖
-sudo dpkg -i /path/to/output/mesa-panvk-kbase_*_arm64.deb
-sudo apt-mark hold mesa-panvk-kbase
-```
-
-APT 优先级锁定文件位于 `/etc/apt/preferences.d/99-pin-panvk-kbase`：
-- `mesa-panvk-kbase`: `Pin-Priority: 1001`
-- `mesa-vulkan-drivers`: `Pin-Priority: -1`
+| Path | Responsibility |
+|---|---|
+| `src/panfrost/lib/kmod/kbase_{kmod,csf}.{c,h}` | `/dev/mali0` ioctl backend, 12-bucket BO cache, SLC `group 6`, CSF queues & waits |
+| `src/panfrost/vulkan/panvk_kbase_*.{c,h}` | kbase physical device props, feature gating, timeline sync, `dvfs` client & `powerd` protocol |
+| `src/panfrost/vulkan/panvk_kbase_powerd.c` | Single power/thermal arbiter (52-OPP Energy Model, 40 Hz telemetry, IPA PID, guardian) |
+| `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc` | CSF submit batching, tiler heap, timeline signal fusion |
+| `src/panfrost/vulkan/csf/panvk_vX_cmd_{draw,dispatch,buffer}.c` | Draw/dispatch CSF streams, DVS, FAU Push-UBO, dynamic indirect dispatch barriers |
+| `src/panfrost/vulkan/bvh/` & `panvk_nir_ray_tracing.{h,c}` | BVH4 node layout, CSF collapse/refit/copy compute shaders, NIR ray query traversal |
+| `src/panfrost/vulkan/panvk_bc_decode.comp` & `panvk_vX_meta_bc_decode.c` | Dual-plane GPU compute BC1–BC7 decode |
+| `src/panfrost/vulkan/panvk_perf_knobs.h` & `panvk_instance.c` | 13 runtime perf knobs and `PANVK_DEBUG` parsing |
+| `src/panfrost/compiler/kraid/` | KRAID Rust Valhall compiler (`nir.rs`, `spill.rs`, scoreboard) |
+| `src/vulkan/wsi/wsi_common_x11.c` & `src/panfrost/vulkan/panvk_wsi.c` | X11 DRI3 `raw`/`std`, scoped `IMMEDIATE`, Wayland KCPU `sync_file` |
+| `src/gallium/drivers/zink/` & `src/egl/drivers/dri2/` | Zink Sector A/B optimizations, DRM-less `kopper` zero-copy |
+| `build.sh` & `.github/workflows/build-panvk-kraid.yml` | Local build/packaging script and arm64 KRAID CI |
 
 ---
 
-## 3. 常见环境问题排查
+## 2. Local Builds (Debian 13 arm64, Bifrost C)
 
-| 现象 | 根因 | 处理方式 |
-|---|---|---|
-| 无窗口 CTS `dEQP-VK.info.device_extension_dependencies` 失败 | Debian Trixie `libvulkan1` 为 `1.4.309`，早于 `VK_KHR_surface_maintenance1`（`1.4.326`），开启 `PANVK_KBASE_WSI_NATIVE=1` 时 loader 会裁剪该扩展。 | 跑无窗口 CTS 时取消 `PANVK_KBASE_WSI_NATIVE` 和 `PANVK_KBASE_DRI3`（`run-acceptance.sh` 已处理）。 |
-| `meson test` 有 2 项扩展表断言失败 | 登录 shell 继承了 `/etc/profile.d/panvk-kbase.sh` 导出的 `PANVK_KBASE_WSI_NATIVE=1`。 | 直接使用 `./build.sh --test`，或手动 `env -u PANVK_KBASE_WSI_NATIVE ...`。 |
-| `eglinfo` / `glmark2-es2` 段错误（SIGSEGV） | 残留未受包管理的 `/usr/share/glvnd/egl_vendor.d/99_libhybris.json`。 | 备份并移除 `99_libhybris.json`，仅保留 `50_mesa.json`。 |
-| `vulkaninfo` 报 `VK_ERROR_INCOMPATIBLE_DRIVER` 或崩溃 | `/usr/share/vulkan/icd.d/` 或 `implicit_layer.d/` 残留第三方 `wrapper_icd` / `VkLayer_window_system_integration`。 | 确保 `/usr/share/vulkan/icd.d/` 下仅保留 `panfrost_kbase_icd.aarch64.json`。 |
-| `DISPLAY=:1` 找不到 X11 socket | Termux:X11 未启动，或重启后未挂载 `/tmp/.X11-unix`。 | 拉起 `termux-x11 :1`，确认 `/tmp/.X11-unix/X1` 存在且 `DISPLAY=:1 xdpyinfo -queryExtensions` 包含 `DRI3` 与 `Present`。 |
+```bash
+./build.sh --check-deps
+
+# Release (-O3) driver + panvk-kbase-powerd (reuses ../mesa-port-builds if present, else ./build)
+./build.sh
+
+# Debug (-O0, assertions on) + host unit tests
+./build.sh --profile debug --test
+
+# Both profiles + local .deb
+./build.sh --profile both --deb
+
+# Package an existing build directory into .deb without rebuilding
+./build.sh --build-dir build/kraid-release --deb-only build/packages
+```
+
+---
+
+## 3. Local KRAID Rust Build (Offline-Capable)
+
+Requires `rustc`, `cargo`, `bindgen`, `glslang-tools`, and `spirv-tools` (exact Debian Trixie package list is in [`.github/workflows/build-panvk-kraid.yml`](../../.github/workflows/build-panvk-kraid.yml)).
+
+With Rust subprojects already cached under `subprojects/`:
+
+```bash
+meson setup build/kraid-release \
+  --buildtype=release -Dc_args=-O3 -Dcpp_args=-O3 \
+  -Dplatforms=x11,wayland \
+  -Dgallium-drivers= \
+  -Dvulkan-drivers=panfrost \
+  -Dpan-kmod-backends=kbase \
+  -Dpanfrost-rust=true \
+  -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
+  -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+  -Dbuild-tests=true \
+  -Dwrap_mode=nodownload
+
+ninja -C build/kraid-release \
+  src/panfrost/vulkan/libvulkan_panfrost.so \
+  src/panfrost/vulkan/panvk-kbase-powerd \
+  src/panfrost/lib/kmod/test-pan-kmod-host \
+  src/panfrost/compiler/kraid/kraid_test
+```
+
+Cloud arm64 KRAID builds can be dispatched via `.github/workflows/build-panvk-kraid.yml` (`o3` outputs `mesa-panvk-kbase_*_arm64.deb`, `libvulkan_panfrost-kraid-o3.so`, and `panvk-kbase-powerd`; `o0` outputs debug `.so` and `panvk-kbase-powerd`).
+
+---
+
+## 4. Building Zink / EGL / GLX
+
+`build.sh` builds only the Vulkan ICD by default. When modifying `src/gallium/drivers/zink/`, `kopper.c`, or `src/egl/drivers/dri2/`:
+
+```bash
+meson setup build/zink-release \
+  --buildtype=release -Dc_args=-O3 -Dcpp_args=-O3 \
+  -Dplatforms=x11,wayland \
+  -Dgallium-drivers=zink \
+  -Dvulkan-drivers= \
+  -Dglx=dri -Degl=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+  -Dglvnd=enabled -Dllvm=disabled
+
+ninja -C build/zink-release \
+  src/gallium/targets/libgallium/libgallium-26.3.0-devel.so \
+  src/gallium/targets/dril/libdril_dri.so \
+  src/egl/libEGL_mesa.so.0.0.0 \
+  src/glx/libGLX_mesa.so.0.0.0
+```
+
+Test uninstalled binaries via `LD_LIBRARY_PATH` and `LIBGL_DRIVERS_PATH` before installing into `/usr/lib/aarch64-linux-gnu/`.
+
+---
+
+## 5. Unit Tests & On-Device Verification
+
+### Host & Compiler Tests (No GPU Needed)
+
+```bash
+./build/debug/src/panfrost/lib/kmod/test-pan-kmod-host
+meson test -C build/kraid-release cs_builder_tests bifrost_tests valhall_tests
+./build/kraid-release/src/panfrost/compiler/kraid/kraid_test --skip hw_tests
+
+# Symbol and BVH compat UUID check
+nm -D build/kraid-release/src/panfrost/vulkan/libvulkan_panfrost.so | grep -q vk_icdGetInstanceProcAddr
+strings build/kraid-release/src/panfrost/vulkan/libvulkan_panfrost.so | grep -q panvk-bvh-v2
+```
+
+### Testing an Uninstalled ICD (`VK_DRIVER_FILES`)
+
+Always unset `DISPLAY` and `WAYLAND_DISPLAY` for headless runs:
+
+```bash
+cat > /tmp/panvk-dev-icd.json <<'EOF'
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "api_version": "1.4.352",
+    "library_arch": "64",
+    "library_path": "/ABS/PATH/TO/build/kraid-release/src/panfrost/vulkan/libvulkan_panfrost.so"
+  }
+}
+EOF
+
+env -u DISPLAY -u WAYLAND_DISPLAY \
+  VK_DRIVER_FILES=/tmp/panvk-dev-icd.json \
+  PANVK_KBASE_DEVICE=/dev/mali0 PAN_KMOD_RESTRICT_TO_BACKENDS=kbase \
+  vulkaninfo --summary
+```
+
+### On-Device Acceptance Suite
+
+Use [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation):
+
+```bash
+git clone https://github.com/Alhkxsj/panvk-kbase-validation.git
+cd panvk-kbase-validation && make
+./scripts/run-acceptance.sh --fast /tmp/panvk-accept-fast
+./scripts/run-acceptance.sh /tmp/panvk-accept-full
+```
+
+---
+
+## 6. `panvk-kbase-powerd` Operations
+
+The driver spawns `panvk-kbase-powerd` automatically. To inspect scaling behavior in the foreground:
+
+```bash
+pkill -x panvk-kbase-powerd || true
+/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd --foreground --verbose
+```
+
+- **Sysfs permissions**: Needs write access to `/sys/kernel/ged/hal/custom_boost_gpu_freq`, `/sys/kernel/ged/hal/dcs_mode`, and `/sys/class/devfreq/mtk-dvfsrc-devfreq/userspace/set_freq`. Without write permissions it logs a warning and falls back to kernel DVFS without breaking Vulkan.
+- **Fixed-clock A/B benchmarking**: Pin `PANVK_KBASE_MTK_PROFILE=max` to remove governor variance, then re-test under default `auto`.
+- **`SIGKILL` recovery check**: Run `panvk-kbase-validation/scripts/dvfs_ddr_probe.sh`.
+
+---
+
+## 7. Pre-Commit Checklist
+
+1. Verify GPU/memory/sync/compiler/WSI changes on `/dev/mali0` with both `-O0` (assertions on) and `-O3`, plus `VK_LAYER_KHRONOS_validation` (0 errors).
+2. Run GPU benchmarks serially (no concurrent GPU jobs).
+3. Clean temporary files from `/tmp` after testing.
+4. Keep `apt-mark hold mesa-panvk-kbase` active and never overwrite the frozen baseline binary (`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`).

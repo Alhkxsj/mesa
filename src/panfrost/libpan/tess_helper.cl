@@ -72,9 +72,57 @@ panlib_tess_prep(uint64_t args_addr)
    }
 
    uint32_t in_patch_sz = max(p->poly.input_patch_size, 1u);
+   uint32_t eff_vcnt = vcnt;
+   uint32_t eff_fidx = fidx;
    uint32_t in_patches = vcnt / in_patch_sz;
+
+   global uint32_t *vsp32 =
+      (global uint32_t *)(uintptr_t)a->vs_params_addr;
+   uint64_t orig_ib_addr = *((global const uint64_t *)(uintptr_t)a->vs_params_addr);
+   uint32_t orig_idx_sz = vsp32[6];
+   uint32_t orig_ib_sz = vsp32[7];
+
+   if (a->restart_enable && a->is_indexed && vcnt > 0u && orig_ib_addr && orig_idx_sz) {
+      uint32_t restart_val =
+         orig_idx_sz == 1u ? 0xffu : (orig_idx_sz == 2u ? 0xffffu : 0xffffffffu);
+      uint32_t ib_bytes = panlib_align16(max(vcnt * 4u, 16u));
+      global uint32_t *dst_ib =
+         (global uint32_t *)poly_heap_alloc(p->poly.heap, ib_bytes, 16);
+      uint32_t out_patches = 0u;
+      uint32_t cur = 0u;
+      for (uint32_t i = 0u; i < vcnt; i++) {
+         uint64_t byte_off = (uint64_t)(fidx + i) * (uint64_t)orig_idx_sz;
+         uint32_t idx = 0u;
+         if (byte_off + (uint64_t)orig_idx_sz <= (uint64_t)orig_ib_sz) {
+            if (orig_idx_sz == 1u)
+               idx = *((global const uchar *)(uintptr_t)(orig_ib_addr + byte_off));
+            else if (orig_idx_sz == 2u)
+               idx = *((global const ushort *)(uintptr_t)(orig_ib_addr + byte_off));
+            else
+               idx = *((global const uint32_t *)(uintptr_t)(orig_ib_addr + byte_off));
+         }
+         if (idx == restart_val) {
+            cur = 0u;
+            continue;
+         }
+         dst_ib[out_patches * in_patch_sz + cur] = idx;
+         cur++;
+         if (cur == in_patch_sz) {
+            out_patches++;
+            cur = 0u;
+         }
+      }
+      in_patches = out_patches;
+      eff_vcnt = out_patches * in_patch_sz;
+      eff_fidx = 0u;
+      *((global uint64_t *)(uintptr_t)a->vs_params_addr) =
+         (uint64_t)(uintptr_t)dst_ib;
+      vsp32[6] = 4u;
+      vsp32[7] = max(eff_vcnt * 4u, 4u);
+   }
+
    uint32_t unrolled_patches = in_patches * icnt;
-   uint32_t total_vs_verts = vcnt * icnt;
+   uint32_t total_vs_verts = eff_vcnt * icnt;
 
    uint32_t vs_out_bytes =
       panlib_align16(max(total_vs_verts * p->vs_out_stride_B, 16u));
@@ -102,19 +150,17 @@ panlib_tess_prep(uint64_t args_addr)
       (global struct poly_tess_point *)(uintptr_t)p->poly.heap->base;
    p->poly.patches_per_instance = in_patches;
    p->poly.nr_patches = unrolled_patches;
-   p->verts_per_inst = vcnt;
+   p->verts_per_inst = eff_vcnt;
    p->total_indices = 0;
    p->tes_inv_scratch = 0;
 
    /* Populate dynamic fields of struct panvk_gs_vs_params */
-   global uint32_t *vsp32 =
-      (global uint32_t *)(uintptr_t)a->vs_params_addr;
    *((global uint64_t *)(uintptr_t)(a->vs_params_addr + 8u)) = vs_out_va;
-   vsp32[4] = vcnt;                                      /* offset 16: verts_per_inst */
+   vsp32[4] = eff_vcnt;                                  /* offset 16: verts_per_inst */
    vsp32[5] = icnt;                                      /* offset 20: instance_count */
-   vsp32[8] = fidx;                                      /* offset 32: first_index */
+   vsp32[8] = eff_fidx;                                  /* offset 32: first_index */
    vsp32[9] = (uint32_t)voff;                            /* offset 36: vertex_offset */
-   vsp32[10] = a->is_indexed ? (uint32_t)voff : fidx;    /* offset 40: first_vertex */
+   vsp32[10] = a->is_indexed ? (uint32_t)voff : eff_fidx; /* offset 40: first_vertex */
    vsp32[11] = (uint32_t)finst;                          /* offset 44: base_instance */
 
    /* Write indirect compute dispatch grids */

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "util/mesa-blake3.h"
+#include "vk_acceleration_structure.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_descriptors.h"
@@ -299,6 +300,23 @@ write_buffer_view_desc(struct panvk_descriptor_set *set,
    write_desc(set, binding, elem, &view->descs.buf);
 #endif
 }
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+static void
+write_accel_struct_desc(struct panvk_descriptor_set *set,
+                        const VkAccelerationStructureKHR accel_struct,
+                        uint32_t binding, uint32_t elem)
+{
+   uint64_t desc[PANVK_DESCRIPTOR_SIZE / sizeof(uint64_t)] = {0};
+
+   if (accel_struct != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_acceleration_structure, as, accel_struct);
+      desc[0] = vk_acceleration_structure_get_va(as);
+   }
+
+   write_desc(set, binding, elem, &desc);
+}
+#endif
 
 static void
 write_iub(struct panvk_descriptor_set *set, uint32_t binding,
@@ -836,6 +854,22 @@ panvk_per_arch(descriptor_set_write)(struct panvk_descriptor_set *set,
       }
       break;
 
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+      const VkWriteDescriptorSetAccelerationStructureKHR *accel_info =
+         vk_find_struct_const(write->pNext,
+                              WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+      assert(accel_info &&
+             accel_info->accelerationStructureCount == write->descriptorCount);
+      for (uint32_t j = 0; j < write->descriptorCount; j++) {
+         write_accel_struct_desc(set, accel_info->pAccelerationStructures[j],
+                                 write->dstBinding,
+                                 write->dstArrayElement + j);
+      }
+      break;
+   }
+#endif
+
    default:
       UNREACHABLE("Unsupported descriptor type");
    }
@@ -888,6 +922,7 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       for (uint32_t i = 0; i < copy->descriptorCount; i++) {
          const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
@@ -1034,6 +1069,17 @@ panvk_per_arch(descriptor_set_write_template)(
          write_iub(set, entry->binding, entry->array_element,
                    entry->array_count, data + entry->offset);
          break;
+
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         for (uint32_t j = 0; j < entry->array_count; j++) {
+            const VkAccelerationStructureKHR *as =
+               data + entry->offset + j * entry->stride;
+            write_accel_struct_desc(set, *as, entry->binding,
+                                    entry->array_element + j);
+         }
+         break;
+#endif
 
       default:
          UNREACHABLE("Unsupported descriptor type");

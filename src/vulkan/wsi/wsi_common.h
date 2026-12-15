@@ -143,6 +143,7 @@ struct wsi_device {
        * PixmapFromBuffers request with a private modifier value. */
       bool use_raw_fd_modifier;
        bool no_present_idle_fence;
+      bool skip_dmabuf_sync;
 
       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
        * games that cannot handle SUBOPTIMAL correctly. */
@@ -281,6 +282,7 @@ struct wsi_device_options {
    bool wait_present_before_queue;
    bool x11_use_raw_fd_modifier;
    bool x11_no_present_idle_fence;
+   bool x11_skip_dmabuf_sync;
 };
 
 VkResult

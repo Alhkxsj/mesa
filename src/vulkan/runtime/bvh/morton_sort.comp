@@ -325,8 +325,8 @@ merge_shared_kv_list(out KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t d
     */
    uint32_t first_b_index = first_dst_elem - first_a_index;
 
-   KEY_T a_key = shared_kvs[src_a_start + first_a_index];
-   KEY_T b_key = shared_kvs[src_b_start + first_b_index];
+   KEY_T a_key = first_a_index < src_a_len ? shared_kvs[src_a_start + first_a_index] : INVALID_KEY;
+   KEY_T b_key = first_b_index < src_b_len ? shared_kvs[src_b_start + first_b_index] : INVALID_KEY;
 
    for (uint32_t i = 0; i < MORTON_SORT_KVS_PER_THREAD; ++i) {
       if (first_dst_elem + i >= src_a_len + src_b_len)
@@ -343,11 +343,13 @@ merge_shared_kv_list(out KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t d
       if (pick_a) {
          local_kvs[i] = a_key;
          ++first_a_index;
-         a_key = shared_kvs[src_a_start + first_a_index];
+         if (first_a_index < src_a_len)
+            a_key = shared_kvs[src_a_start + first_a_index];
       } else {
          local_kvs[i] = b_key;
          ++first_b_index;
-         b_key = shared_kvs[src_b_start + first_b_index];
+         if (first_b_index < src_b_len)
+            b_key = shared_kvs[src_b_start + first_b_index];
       }
    }
 }

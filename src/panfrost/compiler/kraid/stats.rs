@@ -98,6 +98,7 @@ impl VaStatCount {
                 | Op::LdPka(_)
                 | Op::LdTex(_)
                 | Op::Load(_)
+                | Op::StChecked(_)
                 | Op::StCvt(_)
                 | Op::Store(_) => {
                     self.ls += 1.0;
@@ -119,6 +120,37 @@ impl VaStatCount {
                 | Op::TexGather(_)
                 | Op::TexGradient(_)
                 | Op::TexSingle(_) => {
+                    self.t += 1.0;
+                }
+                Op::VarTexBufGather(op) => {
+                    let coord_comps: u16 = 2
+                        + u16::from(op.projection_enable)
+                        + u16::from(op.array_enable)
+                        + u16::from(op.compare_enable);
+                    let var_bytes =
+                        u16::from(op.mem_type.bits() / 8) * coord_comps;
+                    self.v += f32::from(var_bytes.div_ceil(4));
+                    self.t += 1.0;
+                }
+                Op::VarTexBufSingle(op) => {
+                    let coord_comps: u16 = match op.dim {
+                        TexDim::Tex1D => 1,
+                        TexDim::Tex2D => 2,
+                        TexDim::Tex3D => 3,
+                        TexDim::Cube => {
+                            if op.projection_enable {
+                                3
+                            } else {
+                                2
+                            }
+                        }
+                    } + u16::from(
+                        op.dim != TexDim::Cube && op.projection_enable,
+                    ) + u16::from(op.array_enable)
+                        + u16::from(op.compare_enable);
+                    let total_bytes =
+                        (u16::from(op.mem_type.bits()) / 8) * coord_comps;
+                    self.v += f32::from(total_bytes.div_ceil(4));
                     self.t += 1.0;
                 }
                 Op::ATest(_)

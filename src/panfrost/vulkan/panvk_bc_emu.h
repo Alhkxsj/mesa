@@ -238,8 +238,14 @@ panvk_physical_device_emulates_bc(const struct panvk_physical_device *pdev)
    if (panvk_physical_device_has_hw_bc(pdev))
       return false;
 
-   const char *env = getenv("PANVK_EMULATE_BC");
-   if (env && !strcmp(env, "0"))
+   static int env_cached = -1;
+   int env_val = p_atomic_read_relaxed(&env_cached);
+   if (unlikely(env_val < 0)) {
+      const char *env = getenv("PANVK_EMULATE_BC");
+      env_val = (env && !strcmp(env, "0")) ? 0 : 1;
+      p_atomic_set(&env_cached, env_val);
+   }
+   if (!env_val)
       return false;
 
 #ifdef HAVE_PAN_KMOD_KBASE

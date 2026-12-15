@@ -18,15 +18,20 @@
 #include "panvk_wsi.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
+#include "panvk_kbase_device.h"
 
 #include "vk_util.h"
 #include "wsi_common.h"
 
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "panvk_device.h"
+#include "panvk_entrypoints.h"
+#include "panvk_kbase_dvfs.h"
 #include "panvk_kbase_sync.h"
 #include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
 #include "util/simple_mtx.h"
+#include "vk_queue.h"
 #endif
 
 #ifdef HAVE_PAN_KMOD_KBASE
@@ -191,11 +196,15 @@ panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device)
     * Wayland KCPU fences.  Set PANVK_KBASE_WSI_KCPU_FENCES=0 to force CPU
     * wait before present. */
    const char *option = getenv("PANVK_KBASE_WSI_KCPU_FENCES");
+   const bool force_on = option && !strcmp(option, "1");
    return (!option || strcmp(option, "0")) &&
           panvk_physical_device_uses_kbase(physical_device) &&
           panvk_kbase_sync_type.export_sync_file &&
-          pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
-                                           1, 30);
+          (pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
+                                            1, 30) ||
+           (force_on &&
+            pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
+                                             1, 18)));
 }
 #else
 static bool
@@ -237,12 +246,11 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
       to_panvk_instance(physical_device->vk.instance);
    VkResult result;
 
-   /* Software presentation is opt-in via PANVK_KBASE_WSI_SW.
-    * PANVK_KBASE_WSI_NATIVE selects the native X11/DRI3 path instead, which
-    * relies on the dma-heap export path. */
+   /* Software presentation is opt-in via PANVK_KBASE_WSI_SW=1; native dma-heap
+    * WSI is the default on kbase (see panvk_kbase_wsi_mode()). */
    const bool sw_device =
-      getenv("PANVK_KBASE_WSI_SW") != NULL &&
-      getenv("PANVK_KBASE_WSI_NATIVE") == NULL;
+      panvk_physical_device_uses_kbase(physical_device) &&
+      panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW;
 
    /* Termux:X11 and Winlator present raw dma-buf FDs through the DRI3
     * PixmapFromBuffers request with a private modifier (1274) and do not
@@ -277,6 +285,10 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
                                 .wait_present_before_queue = !sw_device,
                                .x11_use_raw_fd_modifier = raw_fd_dri3,
                                 .x11_no_present_idle_fence = no_present_idle_fence,
+#ifdef HAVE_PAN_KMOD_KBASE
+                                .x11_skip_dmabuf_sync =
+                                   kbase_kmod_dev_dma_heap_is_uncached(physical_device->kmod.dev),
+#endif
                             });
    if (result != VK_SUCCESS)
       return result;
@@ -319,3 +331,19 @@ panvk_wsi_finish(struct panvk_physical_device *physical_device)
    physical_device->vk.wsi_device = NULL;
    wsi_device_finish(&physical_device->wsi_device, &instance->vk.alloc);
 }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct panvk_device *dev = to_panvk_device(queue->base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+
+   if (phys_dev->kbase_dvfs)
+      panvk_kbase_dvfs_notify_present(phys_dev->kbase_dvfs);
+
+   return wsi_common_queue_present(&phys_dev->wsi_device, queue, pPresentInfo);
+}
+#endif

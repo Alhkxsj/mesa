@@ -51,6 +51,7 @@
 #include "util/libdrm.h"
 #include "util/os_file.h"
 #include "util/os_misc.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "git_sha1.h"
 
@@ -395,6 +396,68 @@ static char *loader_get_dri_config_device_id(void)
    return prime;
 }
 #endif
+
+#ifdef USE_DRICONF
+static int kbase_drirc_pref = 0; /* 0 = unset, 1 = panfrost, 2 = zink */
+
+static void
+loader_kbase_init_drirc_pref(void)
+{
+   driOptionCache defaultInitOptions;
+   driOptionCache userInitOptions;
+
+   driParseOptionInfo(&defaultInitOptions, __driConfigOptionsLoader,
+                      ARRAY_SIZE(__driConfigOptionsLoader));
+   driParseConfigFiles(&userInitOptions, &defaultInitOptions,
+                       &(driConfigFileParseParams) {
+                          .driverName = "loader",
+                          .kernelDriverName = "mali_kbase",
+                       });
+   if (driCheckOption(&userInitOptions, "dri_driver", DRI_STRING)) {
+      const char *opt = driQueryOptionstr(&userInitOptions, "dri_driver");
+      if (opt && strcmp(opt, "panfrost") == 0)
+         kbase_drirc_pref = 1;
+      else if (opt && strcmp(opt, "zink") == 0)
+         kbase_drirc_pref = 2;
+   }
+   driDestroyOptionCache(&userInitOptions);
+   driDestroyOptionInfo(&defaultInitOptions);
+}
+#endif
+
+bool
+loader_kbase_prefer_panfrost(void)
+{
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      return false;
+
+   /* Explicit environment variables always take highest priority. */
+   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+   if (override && *override)
+      return strcmp(override, "panfrost") == 0;
+
+   const char *gallium = getenv("GALLIUM_DRIVER");
+   if (gallium && *gallium)
+      return strcmp(gallium, "panfrost") == 0;
+
+#ifdef USE_DRICONF
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, loader_kbase_init_drirc_pref);
+   if (kbase_drirc_pref == 1)
+      return true;
+   if (kbase_drirc_pref == 2)
+      return false;
+#endif
+
+   /* Default policy for unlisted apps: Zink (GL 4.6 / GLES 3.2),
+    * optionally flipped to native Panfrost via PANFROST_KBASE_GL_DEFAULT=panfrost.
+    */
+   const char *def = getenv("PANFROST_KBASE_GL_DEFAULT");
+   return def && strcmp(def, "panfrost") == 0;
+}
 
 static char *drm_construct_id_path_tag(drmDevicePtr device)
 {
@@ -801,6 +864,8 @@ loader_get_driver_for_fd(int fd)
    driver = loader_get_pci_driver(fd);
    if (!driver)
       driver = loader_get_kernel_driver_name(fd);
+   if (!driver && loader_kbase_prefer_panfrost())
+      driver = strdup("panfrost");
 
    return driver;
 }

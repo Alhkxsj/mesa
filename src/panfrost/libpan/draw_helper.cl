@@ -65,7 +65,7 @@ panlib_update_prims_generated_query_indirect(
 
       uint32_t prims_per_instance =
          u_decomposed_prims_for_vertices(prim, vertex_count);
-      *prims_generated += prims_per_instance * instance_count;
+      *prims_generated += prims_per_instance * instance_count * view_count;
 
       cmd = (constant uint32_t *) ((uintptr_t) cmd + cmd_stride);
    }

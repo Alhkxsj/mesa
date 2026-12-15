@@ -46,6 +46,7 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
    bool wait_or_tile_acces_before_zsemit = false;
    bool varying_before_atest = false;
    bool varying_before_zsemit = false;
+   bool has_quad_op = false;
 
    /* Walk the shader, gathering required info. */
    bi_foreach_block(ctx, block) {
@@ -74,6 +75,9 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
          case BI_OPCODE_LD_VAR_BUF_IMM_F32:
          case BI_OPCODE_VAR_TEX_F16:
          case BI_OPCODE_VAR_TEX_F32:
+            if (instr->va_lod_mode != BI_VA_LOD_MODE_ZERO_LOD &&
+                instr->va_lod_mode != BI_VA_LOD_MODE_EXPLICIT)
+               has_quad_op = true;
             if (instr->sample == BI_SAMPLE_CENTROID)
                info->fs.hsr.centroid_interpolation = true;
             FALLTHROUGH;
@@ -85,6 +89,17 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
                varying_before_atest = true;
             if (!found_zsemit)
                varying_before_zsemit = true;
+            break;
+         case BI_OPCODE_CLPER_I32:
+         case BI_OPCODE_CLPER_OLD_I32:
+         case BI_OPCODE_TEX_GRADIENT:
+         case BI_OPCODE_TEXC:
+            has_quad_op = true;
+            break;
+         case BI_OPCODE_TEX_SINGLE:
+            if (instr->va_lod_mode != BI_VA_LOD_MODE_ZERO_LOD &&
+                instr->va_lod_mode != BI_VA_LOD_MODE_EXPLICIT)
+               has_quad_op = true;
             break;
          case BI_OPCODE_ATEST:
             found_atest = true;
@@ -105,6 +120,8 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
          }
       }
    }
+
+   info->fs.hsr.ld_tile_quad_op = info->fs.hsr.ld_tile && has_quad_op;
 
    info->fs.hsr.varying_before_atest_zsemit =
       (varying_before_atest && found_atest) ||

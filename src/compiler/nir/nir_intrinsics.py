@@ -987,6 +987,7 @@ intrinsic("global_atomic_2x32",  src_comp=[2, 0], dest_comp=0, indices=[ACCESS, 
 intrinsic("global_atomic_amd",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_agx",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_nv",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_pan",  src_comp=[1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_pco",  src_comp=[3], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 intrinsic("deref_atomic_swap",  src_comp=[-1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP])
@@ -999,6 +1000,7 @@ intrinsic("global_atomic_swap_2x32",  src_comp=[2, 0, 0], dest_comp=0, indices=[
 intrinsic("global_atomic_swap_amd",  src_comp=[1, 1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_agx",  src_comp=[1, 0, 0, 1], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_swap_nv",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_swap_pan",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_pco",  src_comp=[4], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 def system_value(name, dest_comp, indices=[], bit_sizes=[32], can_reorder=True):
@@ -1456,6 +1458,8 @@ store("task_payload", [1], [BASE, ACCESS, WRITE_MASK, ALIGN_MUL, ALIGN_OFFSET])
 store("global", [1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { value, address }.
 store("global_2x32", [2], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
+# src[] = { value, base_address, offset, bound }.
+store("global_bounded", [1, 1, 1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { base_address, offset }.
 store("global_offset", [1, 1], [BASE, WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET, OFFSET_SHIFT])
 # src[] = { value, offset }.
@@ -1888,19 +1892,19 @@ store("tile_pan", [1, 1, 1], indices=[ACCESS, SRC_TYPE, IO_SEMANTICS])
 
 # Load converted memory given an address and a conversion descriptor
 # src[] = { address, conversion }
-load("global_cvt_pan", [1, 1], indices=[DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
+load("global_cvt_pan", [1, 1], indices=[BASE, DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
 
 # Store a value to memory with conversion given an address and a conversion
 # descriptor.  The hardware also supports AUTO32, meaning a global store without
 # any conversion for 32-bit values, this behaviour can be enabled by setting
 # SRC_TYPE = `32` (using nir_type_invalid instead of real types).
 # src[] = { value, address, conversion }
-store("global_cvt_pan", [1, 1], indices=[SRC_TYPE, ACCESS])
+store("global_cvt_pan", [1, 1], indices=[BASE, SRC_TYPE, ACCESS])
 
 # Same exact opcode as store_global, but used to tag a gl_PointSize write.
 # This is needed to later mask out the write in the backend.
 # src[] = { value, address }
-store("global_psiz_pan", [1], indices=[WRITE_MASK, ACCESS])
+store("global_psiz_pan", [1], indices=[BASE, WRITE_MASK, ACCESS])
 
 # Base index of the output buffer passed into the IDVS on Valhall.
 system_value("idvs_output_buf_index_pan", 1, bit_sizes=[32])
@@ -1975,6 +1979,29 @@ intrinsic("blend_pan", [1, 1, 4], indices=[IO_SEMANTICS, SRC_TYPE])
 intrinsic("blend2_pan", [1, 1, 4, 4],
           indices=[IO_SEMANTICS, SRC_TYPE, DEST_TYPE])
 barrier("blend_return_pan")
+
+# src[] = { address }.
+load("global_pan", [1], [BASE, ACCESS], [CAN_ELIMINATE])
+# src[] = { value, address }.
+store("global_pan", [1], [BASE, ACCESS])
+
+# Cross Lane PERmute intrinsics.
+# This is used to lower subgroup ops in a more efficient way on Mali.
+# src[] = { value, lane, inactive_default }
+#  lane must be invariant across the whole warp even if CLUSTER_SIZE is a subset of the subgroup
+#  inactive_default must be constant, and only certain values are accepted (see ClperInactiveResult
+#  for more details).
+# Each variant does something different to calculate the lane to retrieve the value from:
+#  clper (v6+): lane = lane_src
+#  clper_xor (v7+): lane = XOR(cur_lane, lane_src)
+#  clper_accum (v7+): lane = AND(XOR(cur_lane, lane_src), lane - 1)
+#  clper_shift (v7+): lane = ADD(cur_lane, lane_src)
+#  clper_rotate (v9+): lane = MOD(ADD(cur_lane, lane_src), CLUSTER_SIZE)
+intrinsic("clper_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_xor_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_accum_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_shift_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_rotate_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
 
 # System values for SPV_ARM_core_builtins
 system_value("core_count_arm", 1, bit_sizes=[32])

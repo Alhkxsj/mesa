@@ -26,6 +26,8 @@
  *
  **************************************************************************/
 
+#include <fcntl.h>
+#include <unistd.h>
 #include "mesa_interface.h"
 #include "git_sha1.h"
 #include "util/format/u_format.h"
@@ -42,6 +44,7 @@
 #include "dri_drawable.h"
 #include "dri_helpers.h"
 #include "dri_query_renderer.h"
+#include "loader.h"
 
 #include "util/libsync.h"
 
@@ -170,7 +173,30 @@ drisw_present_texture(struct pipe_context *pipe, struct dri_drawable *drawable,
    if (screen->swrast_no_present)
       return;
 
-   screen->base.screen->flush_frontbuffer(screen->base.screen, pipe, ptex, 0, 0, drawable, nrects, sub_box);
+   if (screen->base.screen->flush_frontbuffer) {
+      screen->base.screen->flush_frontbuffer(screen->base.screen, pipe, ptex, 0, 0, drawable, nrects, sub_box);
+      return;
+   }
+
+   /* Hardware Gallium drivers (e.g. Panfrost on DRM-less Mali kbase) loaded
+    * through drisw do not own a sw_winsys displaytarget; read back the back
+    * buffer and hand it to the X11/EGL swrast loader directly. */
+   const __DRIswrastLoaderExtension *loader = screen->loader.swrast;
+   if (!loader || (!loader->putImage2 && !loader->putImage))
+      return;
+
+   struct pipe_transfer *transfer = NULL;
+   void *map = pipe_texture_map(pipe, ptex, 0, 0, PIPE_MAP_READ,
+                                0, 0, ptex->width0, ptex->height0, &transfer);
+   if (!map)
+      return;
+
+   if (loader->putImage2)
+      drisw_put_image2(drawable, map, 0, 0, ptex->width0, ptex->height0, transfer->stride);
+   else
+      drisw_put_image(drawable, map, ptex->width0, ptex->height0);
+
+   pipe_texture_unmap(pipe, transfer);
 }
 
 static inline void
@@ -511,8 +537,22 @@ drisw_init_screen(struct dri_screen *screen, bool driver_name_is_inferred)
       lf = &drisw_shm_lf;
 
    bool success = false;
+#ifdef HAVE_LIBDRM
+   {
+      if (loader_kbase_prefer_panfrost()) {
+         const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+         if (!kbase_dev || !*kbase_dev)
+            kbase_dev = getenv("PANVK_KBASE_DEVICE");
+         int kfd = (kbase_dev && *kbase_dev) ? open(kbase_dev, O_RDWR | O_CLOEXEC) : -1;
+         if (kfd >= 0) {
+            success = pipe_loader_drm_probe_fd(&screen->dev, kfd, false);
+            close(kfd);
+         }
+      }
+   }
+#endif
 #ifdef HAVE_DRISW_KMS
-   if (screen->fd != -1)
+   if (!success && screen->fd != -1)
       success = pipe_loader_sw_probe_kms(&screen->dev, screen->fd);
 #endif
    if (!success)

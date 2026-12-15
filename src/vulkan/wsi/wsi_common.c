@@ -92,6 +92,7 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
    wsi->x11.use_raw_fd_modifier = device_options->x11_use_raw_fd_modifier;
    wsi->x11.no_present_idle_fence = device_options->x11_no_present_idle_fence;
+   wsi->x11.skip_dmabuf_sync = device_options->x11_skip_dmabuf_sync;
    wsi->wait_present_before_queue = device_options->wait_present_before_queue;
    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
    wsi->emulate_24as32 = device_options->emulate_24as32;

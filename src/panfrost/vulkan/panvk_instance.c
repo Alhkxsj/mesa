@@ -57,6 +57,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"cached_before_coherent", PANVK_DEBUG_CACHED_BEFORE_COHERENT},
    {"no_extended_va_range", PANVK_DEBUG_NO_EXTENDED_VA_RANGE},
    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+   {"no_hsr_prepass", PANVK_DEBUG_NO_HSR_PREPASS},
    {"no_crc", PANVK_DEBUG_NO_CRC},
    {"alias_writeback", PANVK_DEBUG_ALIAS_WRITEBACK},
    {"first_frame", PANVK_DEBUG_FIRST_FRAME},
@@ -80,6 +81,12 @@ static const struct {
    {"PANVK_PRELOAD_BARRIER_TRACK", PANVK_PERF_PRELOAD_BARRIER_TRACK},
    {"PANVK_LOGICOP_FPK", PANVK_PERF_LOGICOP_FPK},
    {"PANVK_CMD_SLAB_CACHE", PANVK_PERF_CMD_SLAB_CACHE},
+   {"PANVK_PRINTF_FAST_SKIP", PANVK_PERF_PRINTF_FAST_SKIP},
+   {"PANVK_CSF_FAU_PUSH_UBO", PANVK_PERF_CSF_FAU_PUSH_UBO},
+   {"PANVK_KBASE_SUBMIT_BATCH", PANVK_PERF_KBASE_SUBMIT_BATCH},
+   {"PANVK_KBASE_DVS", PANVK_PERF_KBASE_DVS},
+   {"PANVK_FS_LAZY_VARIANTS", PANVK_PERF_FS_LAZY_VARIANTS},
+   {"PANVK_COMPRESSED_U_TILED", PANVK_PERF_COMPRESSED_U_TILED},
 };
 
 void
@@ -126,7 +133,7 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 #ifdef HAVE_PAN_KMOD_KBASE
    if (os_get_option("PANVK_KBASE_DEVICE")) {
       const char *experiment = getenv("PANVK_KBASE_EXPERIMENT");
-      const bool rollback_1_0 = strstr(experiment ? experiment : "", "apiVersion1.0") != NULL;
+      bool rollback_1_0 = false;
       bool rollback_1_1 = false;
       bool rollback_1_2 = false;
       bool rollback_1_3 = false;
@@ -138,7 +145,7 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
          const size_t len = end ? (size_t)(end - p) : strlen(p);
          if (len == strlen("apiVersion1.0") &&
              !strncmp(p, "apiVersion1.0", len))
-            break;
+            rollback_1_0 = true;
          if (len == strlen("apiVersion1.1") &&
              !strncmp(p, "apiVersion1.1", len))
             rollback_1_1 = true;
@@ -239,6 +246,27 @@ static const struct vk_instance_extension_table panvk_kbase_instance_extensions 
    .KHR_wayland_surface = true,
 #endif
 };
+
+/* Surface-free instance table used when kbase WSI is explicitly disabled via
+ * PANVK_KBASE_WSI_NATIVE=0, keeping instance surface extensions in lock-step
+ * with physical-device WSI entry points. */
+static const struct vk_instance_extension_table panvk_kbase_no_wsi_instance_extensions = {
+   .KHR_device_group_creation = true,
+   .KHR_get_physical_device_properties2 = true,
+   .KHR_external_memory_capabilities = true,
+   .KHR_external_semaphore_capabilities = true,
+   .KHR_external_fence_capabilities = true,
+   .EXT_debug_report = true,
+   .EXT_debug_utils = true,
+};
+
+static const struct vk_instance_extension_table *
+panvk_kbase_instance_extension_table(void)
+{
+   return panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED
+             ? &panvk_kbase_no_wsi_instance_extensions
+             : &panvk_kbase_instance_extensions;
+}
 #endif
 
 static VkResult
@@ -367,7 +395,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return VK_ERROR_INITIALIZATION_FAILED;
    }
    if (instance->kbase.selection == PANVK_KBASE_SELECTION_EXPLICIT)
-      extensions = &panvk_kbase_instance_extensions;
+      extensions = panvk_kbase_instance_extension_table();
 #endif
    result = vk_instance_init(&instance->vk, extensions,
                              &dispatch_table, pCreateInfo, pAllocator);
@@ -442,7 +470,7 @@ panvk_EnumerateInstanceExtensionProperties(const char *pLayerName,
 #ifdef HAVE_PAN_KMOD_KBASE
    if (os_get_option("PANVK_KBASE_DEVICE")) {
       return vk_enumerate_instance_extension_properties(
-         &panvk_kbase_instance_extensions, pPropertyCount, pProperties);
+         panvk_kbase_instance_extension_table(), pPropertyCount, pProperties);
    }
 #endif
    return vk_enumerate_instance_extension_properties(

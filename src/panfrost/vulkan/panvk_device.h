@@ -16,6 +16,7 @@
 #include "panvk_instance.h"
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_utrace_perfetto.h"
 
@@ -31,6 +32,7 @@
 
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "util/u_printf.h"
 #include "util/vma.h"
@@ -85,6 +87,8 @@ struct panvk_device {
       bool tiler_heap_ops_no_vt_end;
       bool heap_vt_start_lead;
       bool heap_vt_end_sync;
+      bool dvs_enabled;
+      bool dvs_disabled;
       uint8_t heap_vt_start_prepaid;
 
       /* Timeline payload BOs are recycled rather than unmapped.  A submitted
@@ -112,11 +116,18 @@ struct panvk_device {
       simple_mtx_t event_lock;
       struct list_head event_queues;
       bool event_scheduler_initialized;
+      bool has_events;
    } kbase;
 #endif
 
    struct panvk_priv_bo *tiler_heap;
    struct panvk_priv_bo *sample_positions;
+
+   struct {
+      simple_mtx_t lock;
+      struct panvk_priv_mem mem;
+      uint64_t dev_addr;
+   } dummy_sampler;
 
    struct {
       struct panvk_priv_bo *handlers_bo;
@@ -209,6 +220,7 @@ struct panvk_device {
    struct {
       struct u_printf_ctx ctx;
       struct panvk_priv_bo *bo;
+      bool used;
    } printf;
 
    union {
@@ -248,6 +260,16 @@ panvk_device_kbase_heap_ops(const struct panvk_device *dev)
 {
 #ifdef HAVE_PAN_KMOD_KBASE
    return dev->kbase.tiler_heap_ops;
+#else
+   return false;
+#endif
+}
+
+static inline bool
+panvk_device_kbase_dvs_enabled(const struct panvk_device *dev)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return dev->kbase.dvs_enabled;
 #else
    return false;
 #endif
@@ -470,6 +492,8 @@ void panvk_per_arch(destroy_device)(struct panvk_device *device,
 static inline VkResult
 panvk_common_check_status(struct panvk_device *dev)
 {
+   if (PANVK_PERF(PRINTF_FAST_SKIP) && !p_atomic_read(&dev->printf.used))
+      return VK_SUCCESS;
    return vk_check_printf_status(&dev->vk, &dev->printf.ctx);
 }
 
@@ -480,6 +504,17 @@ VkResult panvk_per_arch(init_tiler_oom)(struct panvk_device *device);
 #endif
 
 VkResult panvk_per_arch(device_init_poly_heap)(struct panvk_device *dev);
+uint64_t panvk_per_arch(device_get_dummy_sampler_addr_slow)(
+   struct panvk_device *dev);
+
+static inline uint64_t
+panvk_per_arch(device_get_dummy_sampler_addr)(struct panvk_device *dev)
+{
+   uint64_t addr = p_atomic_read(&dev->dummy_sampler.dev_addr);
+   if (likely(addr))
+      return addr;
+   return panvk_per_arch(device_get_dummy_sampler_addr_slow)(dev);
+}
 #endif
 
 #endif

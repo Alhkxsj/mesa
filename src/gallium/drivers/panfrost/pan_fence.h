@@ -8,11 +8,18 @@
 #include "pipe/p_state.h"
 
 struct panfrost_context;
+#ifdef HAVE_PAN_KMOD_KBASE
+struct kbase_csf_queue;
+#endif
 
 struct pipe_fence_handle {
    struct pipe_reference reference;
    uint32_t syncobj;
    bool signaled;
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct kbase_csf_queue *kbase_queue;
+   uint64_t kbase_target;
+#endif
 };
 
 void panfrost_fence_reference(struct pipe_screen *pscreen,

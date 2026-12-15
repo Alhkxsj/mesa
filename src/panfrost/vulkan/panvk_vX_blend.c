@@ -447,23 +447,30 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
     * to the hardware, it'll pick up an idential blend descriptor in the RT
     * index location in the bds[] array.
     */
-   for (uint8_t loc = 0; loc < MAX_RTS; loc++) {
+   uint32_t rt_outputs =
+      (fs_info->outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(MAX_RTS);
+   uint64_t disabled_blend_desc = 0;
+   bool has_disabled_blend_desc = false;
+
+   u_foreach_bit(loc, rt_outputs) {
       uint8_t rt = loc_rt[loc];
       if (rt == MESA_VK_ATTACHMENT_UNUSED) {
-         struct mali_blend_packed disabled;
-         pan_pack(&disabled, BLEND, cfg) {
-            cfg.enable = false;
-            cfg.internal.mode = MALI_BLEND_MODE_OFF;
+         if (!has_disabled_blend_desc) {
+            struct mali_blend_packed disabled;
+            pan_pack(&disabled, BLEND, cfg) {
+               cfg.enable = false;
+               cfg.internal.mode = MALI_BLEND_MODE_OFF;
+            }
+            disabled_blend_desc =
+               disabled.opaque[2] | (uint64_t)disabled.opaque[3] << 32;
+            has_disabled_blend_desc = true;
          }
-         cmdbuf->state.gfx.fs.blend_descs[loc] =
-            disabled.opaque[2] | (uint64_t)disabled.opaque[3] << 32;
+         cmdbuf->state.gfx.fs.blend_descs[loc] = disabled_blend_desc;
       } else {
          cmdbuf->state.gfx.fs.blend_descs[loc] =
             packed[rt].opaque[2] | (uint64_t)packed[rt].opaque[3] << 32;
       }
    }
-
-   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
 
    return VK_SUCCESS;
 }

@@ -22,6 +22,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_instance.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 
 #include "drm-uapi/drm_fourcc.h"
@@ -182,6 +183,10 @@ panvk_image_can_use_mod(struct panvk_image *image,
    if (forced_linear)
       return mod == DRM_FORMAT_MOD_LINEAR;
 
+   /* Valhall VRS attachment planes require 16x16 U-interleaved tiling. */
+   if (image->vk.usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
+      return mod == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+
    assert(image->vk.tiling == VK_IMAGE_TILING_OPTIMAL ||
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
@@ -194,9 +199,10 @@ panvk_image_can_use_mod(struct panvk_image *image,
       if (image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT)
          return false;
 
-      /* Can't do AFBC if store/host copy is requested. */
+      /* Can't do AFBC if store/host copy/VRS attachment is requested. */
       if ((image->vk.usage | image->vk.stencil_usage) &
-          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
          return false;
 
       /* Can't do AFBC on v7- if mutable format is requested. */
@@ -410,7 +416,8 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
 
 static bool
 panvk_should_checksum(struct panvk_image *image,
-                      const VkImageCreateInfo *pCreateInfo)
+                      const VkImageCreateInfo *pCreateInfo,
+                      unsigned arch)
 {
    if (PANVK_DEBUG(NO_CRC))
       return false;
@@ -434,8 +441,7 @@ panvk_should_checksum(struct panvk_image *image,
    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
        pCreateInfo->arrayLayers != 1 ||
        !(pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-       pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
+       (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        pCreateInfo->usage &
           (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
@@ -448,9 +454,16 @@ panvk_should_checksum(struct panvk_image *image,
 
    enum pipe_format pfmt =
       select_plane_pfmt(image, image->vk.drm_format_mod, 0);
+   if (util_format_is_compressed(pfmt) ||
+       (pCreateInfo->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+      return false;
+
    unsigned bytes_per_pixel =
       MAX2(image->vk.samples, 1) * util_format_get_blocksize(pfmt);
-   return bytes_per_pixel <= 4;
+   /* Valhall v11+ (e.g. Mali-G925 with 32 KiB color tile budget) maintains
+    * >= 16x16 tiles up to 8 Bpp (HDR RGBA16F / 2x MSAA RGBA8). */
+   unsigned max_bpp = arch >= 11 ? 8u : 4u;
+   return bytes_per_pixel <= max_bpp;
 }
 
 static VkResult
@@ -480,7 +493,7 @@ panvk_image_init_layouts(struct panvk_image *image,
    const struct pan_mod_handler *mod_handler =
       pan_mod_get_handler(arch, image->vk.drm_format_mod);
    const bool should_checksum =
-      arch >= 10 && panvk_should_checksum(image, pCreateInfo);
+      arch >= 10 && panvk_should_checksum(image, pCreateInfo, arch);
    image->crc_safe_external = should_checksum && wsi_info != NULL;
 
    /* initialize pan_image props and mod_handler */
@@ -555,6 +568,31 @@ panvk_image_init_layouts(struct panvk_image *image,
    return VK_SUCCESS;
 }
 
+static bool
+panvk_image_can_use_u_tiled_compressed(const struct panvk_image *image)
+{
+   if (!PANVK_PERF(COMPRESSED_U_TILED))
+      return false;
+
+   const struct panvk_device *dev = to_panvk_device(image->vk.base.device);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   if (pan_arch(phys_dev->kmod.dev->props.gpu_id) < 10)
+      return false;
+
+   if (!vk_format_is_compressed(image->vk.format) ||
+       panvk_image_is_emulated_bc(image))
+      return false;
+
+   if (image->vk.create_flags &
+       (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+      return false;
+
+   unsigned blk_sz = vk_format_get_blocksize(image->vk.format);
+   return blk_sz == 8 || blk_sz == 16;
+}
+
 static void
 panvk_image_pre_mod_select_meta_adjustments(struct panvk_image *image)
 {
@@ -601,13 +639,10 @@ panvk_image_pre_mod_select_meta_adjustments(struct panvk_image *image)
 
    if ((image->vk.usage &
         (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
-       vk_format_is_compressed(image->vk.format)) {
+       vk_format_is_compressed(image->vk.format) &&
+       !panvk_image_can_use_u_tiled_compressed(image)) {
       /* We need to be able to create RGBA views of compressed formats for
-       * vk_meta copies.
-       *
-       * FIXME: this might cause LINEAR to be used instead of a better modifier.
-       * See https://gitlab.freedesktop.org/panfrost/mesa/-/issues/271 for
-       * details.
+       * vk_meta copies when not using our direct U_INTERLEAVED compute path.
        */
       image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
@@ -631,6 +666,16 @@ panvk_image_post_mod_select_meta_adjustments(struct panvk_image *image)
        (aspects & VK_IMAGE_ASPECT_COLOR_BIT) &&
        !drm_is_afbc(image->vk.drm_format_mod)) {
       image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+   }
+
+   if ((image->vk.usage &
+        (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
+       vk_format_is_compressed(image->vk.format) &&
+       image->vk.drm_format_mod != DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+      /* Fallback if modifier selection ended up with LINEAR or INTERLEAVED_64K
+       * (e.g. 1D or height==1 compressed image) so vk_meta views still work. */
+      image->vk.create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
    }
 
    if (panvk_image_is_emulated_bc(image))

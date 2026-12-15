@@ -142,9 +142,9 @@ panvk_instr_end_sync64_wait(enum panvk_subqueue_id id,
 }
 
 void
-panvk_per_arch(panvk_instr_begin_work)(enum panvk_subqueue_id id,
-                                       struct panvk_cmd_buffer *cmdbuf,
-                                       enum panvk_instr_work_type work_type)
+panvk_per_arch(panvk_instr_begin_work_slow)(enum panvk_subqueue_id id,
+                                            struct panvk_cmd_buffer *cmdbuf,
+                                            enum panvk_instr_work_type work_type)
 {
    struct cs_async_op op = cs_now();
    struct panvk_utrace_cs_info cs_info = {
@@ -194,17 +194,17 @@ panvk_per_arch(panvk_instr_begin_work)(enum panvk_subqueue_id id,
 }
 
 void
-panvk_per_arch(panvk_instr_end_work)(
+panvk_per_arch(panvk_instr_end_work_slow)(
    enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
    enum panvk_instr_work_type work_type,
    const struct panvk_instr_end_args *const args)
 {
-   panvk_per_arch(panvk_instr_end_work_async)(id, cmdbuf, work_type, args,
-                                              cs_now());
+   panvk_per_arch(panvk_instr_end_work_async_slow)(id, cmdbuf, work_type, args,
+                                                   cs_now());
 }
 
 void
-panvk_per_arch(panvk_instr_end_work_async)(
+panvk_per_arch(panvk_instr_end_work_async_slow)(
    enum panvk_subqueue_id id, struct panvk_cmd_buffer *cmdbuf,
    enum panvk_instr_work_type work_type,
    const struct panvk_instr_end_args *const args,

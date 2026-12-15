@@ -31,6 +31,39 @@ get_resource_mask(uint32_t subqueue)
 
 #include "../csf/panvk_kbase_compute_queue.inc"
 
+uint32_t panvk_perf_knobs = ~0u;
+
+void
+panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
+{
+   (void)state;
+}
+
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   (void)state;
+   (void)queue_ctx;
+   (void)is_busy;
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   (void)state;
+   (void)queue_ctx;
+}
+
+bool
+kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
+{
+   (void)queue;
+   return false;
+}
+
 static unsigned wait_many_calls;
 static uint32_t last_wait_many_count;
 static VkResult wait_many_result = VK_SUCCESS;
@@ -207,6 +240,13 @@ struct kbase_kmod_heap {
    uint64_t context;
    uint64_t chunk;
 };
+
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   (void)dev;
+   return 0;
+}
 
 struct kbase_kmod_heap *
 kbase_kmod_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
@@ -642,12 +682,12 @@ main(void)
    struct vk_queue_submit submit = {0};
    assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
    assert(queue.kbase.targets[PANVK_SUBQUEUE_COMPUTE] == 17);
-   assert(wait_many_calls == 1);
+   assert(wait_many_calls == 0);
 
    submit.buffer_bind_count = 1;
    assert(kbase_compute_submit(&queue, &submit) ==
           VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(wait_many_calls == 1);
+   assert(wait_many_calls == 0);
    submit.buffer_bind_count = 0;
 
    struct vk_sync wrong_sync = {0};
@@ -659,7 +699,7 @@ main(void)
    submit.waits = &wait;
    assert(kbase_compute_submit(&queue, &submit) ==
           VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(wait_many_calls == 1);
+   assert(wait_many_calls == 0);
 
    struct vk_sync kbase_sync = {0};
    kbase_sync.type = &panvk_kbase_sync_type;
@@ -667,7 +707,7 @@ main(void)
    wait.wait_value = 1;
    assert(kbase_compute_submit(&queue, &submit) ==
           VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(wait_many_calls == 1);
+   assert(wait_many_calls == 0);
    struct vk_sync *consumed = calloc(1, panvk_kbase_sync_type.size);
    assert(consumed && vk_sync_init(NULL, consumed, &panvk_kbase_sync_type, 0, 1) == VK_SUCCESS);
    wait.sync = consumed;
@@ -860,11 +900,9 @@ main(void)
    expect_timeline_wait_entry = false;
    assert(reserve_wait_calls == 1);
    assert(last_reserved_wait.address == 0xab0000 && last_reserved_wait.value == 9);
-   /* The gating wait is never handed to the host.  vk_sync_wait_many is called
-    * unconditionally by the submit path, so the call count still advances, but
-    * it carries nothing: no timeline value is resolved on this thread. */
-   assert(wait_many_calls == wait_many_before + 1);
-   assert(last_wait_many_count == 0);
+   /* The gating wait is never handed to the host: with cpu_wait_count == 0
+    * the submit path skips vk_sync_wait_many entirely. */
+   assert(wait_many_calls == wait_many_before);
    assert(transport_calls == transports_before_gating + 1);
    assert(saw_timeline_wait_before_call);
    assert(decoded_wait_address == 0xab0000);
@@ -876,7 +914,6 @@ main(void)
    reserve_wait_result = VK_ERROR_DEVICE_LOST;
    assert(kbase_compute_submit(&queue, &submit) == VK_ERROR_DEVICE_LOST);
    assert(lost_calls == 2 && wait_many_calls == wait_many_gated);
-   assert(last_wait_many_count == 0);
    assert(transport_calls == transports_before_gating + 1);
    reserve_wait_result = VK_SUCCESS;
 
@@ -931,8 +968,7 @@ main(void)
    expect_timeline_wait_entry = true;
    assert(kbase_compute_submit(&queue, &submit) == VK_SUCCESS);
    expect_timeline_wait_entry = false;
-   assert(wait_many_calls == wait_many_before_binary + 1);
-   assert(last_wait_many_count == 0);
+   assert(wait_many_calls == wait_many_before_binary);
    assert(saw_timeline_wait_before_call);
    assert(decoded_wait_address == 0x400000);
    assert(decoded_wait_threshold == binary_target - 1);

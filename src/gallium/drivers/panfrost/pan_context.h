@@ -165,11 +165,13 @@ struct panfrost_context {
    bool active_queries;
    uint64_t prims_generated;
    uint64_t tf_prims_generated;
+   uint64_t tf_overflow_count;
    uint64_t draw_calls;
    struct panfrost_query *occlusion_query;
 
    unsigned drawid;
    unsigned vertex_count;
+   unsigned xfb_max_verts;
    unsigned instance_count;
    unsigned offset_start;
    unsigned base_vertex;
@@ -242,6 +244,12 @@ struct panfrost_context {
 
    int in_sync_fd;
    uint32_t in_sync_obj;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* Presented back buffer recorded by panfrost_flush_resource() for attaching
+    * an async sync_file to its dma-buf during PIPE_FLUSH_END_OF_FRAME. */
+   struct panfrost_bo *kbase_present_bo;
+#endif
 
    union {
       struct panfrost_csf_context csf;
@@ -382,6 +390,9 @@ struct panfrost_fs_key {
    /* User clip plane lowering */
    uint8_t clip_plane_enable;
 
+   /* Number of gl_CullDistance[] entries written by the bound VS (0..8) */
+   uint8_t cull_distance_size;
+
    bool line_smooth;
 
    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
@@ -462,6 +473,9 @@ struct panfrost_uncompiled_shader {
    /* On fragments shaders, bit mask of varyings using noprespective
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
+
+   /* On vertex shaders, number of gl_CullDistance[] entries written (0..8) */
+   uint8_t cull_distance_size;
 
    /* If gl_FragColor was lowered, we need to optimize the stores later */
    bool fragcolor_lowered;

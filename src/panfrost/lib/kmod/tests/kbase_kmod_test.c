@@ -102,6 +102,8 @@ static uint64_t last_heap_len;
 static uint64_t import_output_flags = BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA |
                                       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 static bool fail_mem_import;
+static uint64_t import_reject_flags_mask;
+static uint64_t last_import_in_flags;
 static bool import_zero_pages;
 static bool fail_alias_mmap;
 static bool fail_alias_unmap;
@@ -211,6 +213,8 @@ reset_fake(void)
    unexpected_calls = 0;
    reject_csf = reject_jm = fail_set_flags = fail_tracking_mmap = false;
    fail_bo_mmap = fail_exec_init = fail_mem_alloc = large_props = malformed_props = false;
+   import_reject_flags_mask = 0;
+   last_import_in_flags = 0;
    csf = true;
    version_major = 1;
    version_minor = 9;
@@ -396,8 +400,13 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       check(req->in.phandle);
       check(*(const int *)(uintptr_t)req->in.phandle >= 0);
       mem_import_calls++;
+      last_import_in_flags = req->in.flags;
       if (fail_mem_import) {
          errno = ENOMEM;
+         return -1;
+      }
+      if (import_reject_flags_mask && (req->in.flags & import_reject_flags_mask)) {
+         errno = EINVAL;
          return -1;
       }
       req->out.flags = import_output_flags;
@@ -1150,6 +1159,30 @@ test_import(void)
    check(mem_free_calls == 1);
    /* No CPU mapping was ever created, so there is nothing to munmap. */
    check(munmap_calls == 0);
+   pan_kmod_dev_destroy(dev);
+
+   /* Vendor kernels that reject SYNC_ON_MAP_UNMAP or COHERENT_LOCAL with EINVAL
+    * step down to plain GPU_RD|GPU_WR; non-EINVAL failures do not retry. */
+   reset_fake();
+   dev = create_device(0);
+   check(dev != NULL);
+   import_reject_flags_mask =
+      BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP | BASE_MEM_COHERENT_LOCAL;
+   struct pan_kmod_bo *fallback = pan_kmod_bo_import(dev, IMPORT_FD);
+   check(fallback != NULL);
+   check(mem_import_calls == 3);
+   check(last_import_in_flags == (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR));
+   check(kbase_kmod_bo_dmabuf_fd(fallback) == -1);
+   pan_kmod_bo_put(fallback);
+   pan_kmod_dev_destroy(dev);
+
+   reset_fake();
+   dev = create_device(0);
+   check(dev != NULL);
+   fail_mem_import = true;
+   check(pan_kmod_bo_import(dev, IMPORT_FD) == NULL && errno == ENOMEM);
+   check(mem_import_calls == 1);
+   pan_kmod_dev_destroy(dev);
 }
 
 static void
@@ -1194,21 +1227,45 @@ test_g925_model(void)
    check(dev);
    struct pan_kmod_dev_props saved = dev->props;
    dev->props = props;
+   /* G925 MC12 */
    check(kbase_kmod_supports_panvk(dev));
+   /* G925 MC16 (e.g. Xring O1 0xd8300015) and sparse 64-bit masks */
+   dev->props.gpu_id = 0xd8300015;
+   dev->props.shader_present = 0xffff;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props.shader_present = 0x00ff000000ff0000ull;
+   check(kbase_kmod_supports_panvk(dev));
+   /* G725 MC9 / non-RT variants on the same v13 silicon */
+   dev->props = props;
+   dev->props.shader_present = 0x1ff;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props = props;
+   dev->props.gpu_features = 0;
+   check(kbase_kmod_supports_panvk(dev));
+   /* G720 MC12 and MC7 */
+   dev->props = props;
+   dev->props.gpu_id = 0xc8000000;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props.shader_present = 0x7f;
+   dev->props.gpu_features = 0;
+   check(kbase_kmod_supports_panvk(dev));
+   /* Hard ABI / model rejections */
+   dev->props = props;
    dev->props.gpu_variant = 3;
    check(!kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->props.shader_present = 0x1ff;
+   dev->props.shader_present = 0;
    check(!kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->props.gpu_features = 0;
+   dev->props.mmu_features = 32;
    check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
    dev->props.mmu_features = 40;
-   check(!kbase_kmod_supports_panvk(dev));
+   check(kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->driver.version.minor = 31;
+   dev->driver.version.minor = 17;
    check(!kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 21;
+   check(kbase_kmod_supports_panvk(dev));
    dev->driver.version.minor = 30;
    dev->props = saved;
    check(!kbase_kmod_supports_panvk(dev));
@@ -1217,6 +1274,76 @@ test_g925_model(void)
    check(model && strcmp(model->name, "Mali-G725") == 0);
    model = pan_get_model(props.gpu_id, props.gpu_variant, 12, 0);
    check(model && strcmp(model->name, "Mali-G725") == 0);
+   model = pan_get_model(0xd8300015, props.gpu_variant, 16, props.gpu_features);
+   check(model && strcmp(model->name, "Mali-G925-Immortalis") == 0);
+}
+
+static void
+test_bo_cache(void)
+{
+   /* 1. Basic HIT, LIFO order, flags/size isolation, and vm_destroy purge */
+   reset_fake();
+   unsetenv("PANVK_KBASE_BO_CACHE");
+   setenv("PANVK_KBASE_BO_CACHE_MB", "1", 1);
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev != NULL);
+   struct pan_kmod_vm *vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm != NULL);
+
+   struct pan_kmod_bo *a = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(a != NULL && mem_alloc_calls == 1);
+   uint64_t va_a = kbase_kmod_bo_gpu_va(a);
+   uint32_t handle_a = pan_kmod_bo_handle(a);
+
+   /* Put into cache: must NOT munmap yet */
+   pan_kmod_bo_put(a);
+   check(munmap_calls == 0);
+
+   /* Same (vm, size, flags) hits cache with same VA and fresh handle */
+   struct pan_kmod_bo *a2 = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(a2 != NULL && mem_alloc_calls == 1 && munmap_calls == 0);
+   check(kbase_kmod_bo_gpu_va(a2) == va_a);
+   check(pan_kmod_bo_handle(a2) != handle_a);
+
+   /* Different flags misses cache */
+   pan_kmod_bo_put(a2);
+   struct pan_kmod_bo *wb =
+      pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, PAN_KMOD_BO_FLAG_WB_MMAP);
+   check(wb != NULL && mem_alloc_calls == 2);
+   pan_kmod_bo_put(wb);
+
+   /* Different size misses cache */
+   struct pan_kmod_bo *big1 = pan_kmod_bo_alloc(dev, vm, 512 * 1024, 0);
+   struct pan_kmod_bo *big2 = pan_kmod_bo_alloc(dev, vm, 1024 * 1024, 0);
+   check(big1 && big2 && mem_alloc_calls == 4);
+
+   /* Exceeding 1 MiB budget evicts oldest LRU entries */
+   pan_kmod_bo_put(big1);
+   pan_kmod_bo_put(big2);
+   check(munmap_calls >= 2);
+
+   /* vm_destroy purges all remaining cached BOs belonging to vm */
+   pan_kmod_vm_destroy(vm);
+   check(munmap_calls == 4);
+   kbase_kmod_ops.dev_destroy(dev);
+   check(munmap_calls == 5 && unexpected_calls == 0);
+
+   /* 2. PANVK_KBASE_BO_CACHE=0 disables caching completely */
+   reset_fake();
+   setenv("PANVK_KBASE_BO_CACHE", "0", 1);
+   unsetenv("PANVK_KBASE_BO_CACHE_MB");
+   dev = create_device(0);
+   check(dev != NULL);
+   vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm != NULL);
+   struct pan_kmod_bo *nc = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE * 4, 0);
+   check(nc != NULL && mem_alloc_calls == 1);
+   pan_kmod_bo_put(nc);
+   check(munmap_calls == 1);
+   pan_kmod_vm_destroy(vm);
+   kbase_kmod_ops.dev_destroy(dev);
+   check(munmap_calls == 2 && unexpected_calls == 0);
+   unsetenv("PANVK_KBASE_BO_CACHE");
 }
 
 static void
@@ -1256,6 +1383,7 @@ main(int argc, char **argv)
       test_import();
       test_perf_unsupported();
       test_g925_model();
+      test_bo_cache();
    }
    check(unexpected_calls == 0);
    for (unsigned i = 0; i < mapping_count; i++)

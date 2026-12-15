@@ -685,7 +685,8 @@ pan_mod_interleaved_64k_init_slice_layout(
    struct pan_image_extent mip_extent_tiles = {
       DIV_ROUND_UP(mip_extent_px.width, tile_extent_px.width),
       DIV_ROUND_UP(mip_extent_px.height, tile_extent_px.height),
-      mip_extent_px.depth,
+      DIV_ROUND_UP(mip_extent_px.depth,
+                   util_format_get_blockdepth(props->format)),
    };
 
    uint64_t min_row_stride_B = mip_extent_tiles.width * tile_size_B;

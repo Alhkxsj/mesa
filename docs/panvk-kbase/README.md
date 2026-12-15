@@ -1,122 +1,47 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [Termux](TERMUX.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
-# PanVK kbase
+# PanVK `mali_kbase` Documentation
 
-This directory documents the PanVK kbase backend in this Mesa fork. The
-backend drives Arm Mali GPUs through the vendor `mali_kbase` CSF kernel
-interface (`/dev/mali0`). It does not use the DRM/panthor interface that
-upstream PanVK uses, and it is not part of upstream Mesa.
+This directory holds the technical documentation for the PanVK `mali_kbase` CSF fork (`Alhkxsj/mesa`). For the project overview, supported hardware, and known limits, see the root [README.md](../../README.md).
 
-The backend is developed and tested on a Mali-G925-Immortalis MC12
-(Dimensity 9400+) running Debian arm64 in a chroot. It is not a Khronos
-conformant implementation.
+## Index
 
-## Requirements
+| Document | Language | What's Inside |
+|---|---|---|
+| [../../README.md](../../README.md) | English | Project overview, hardware support, quick start |
+| [README.zh-CN.md](README.zh-CN.md) | 中文 | Chinese overview, architecture diagram, quick start |
+| [BRANCHES.md](BRANCHES.md) | EN / [中文](BRANCHES.zh-CN.md) | `main`, `panfrost-9300`, `dimensity-9300`, `termux` branches, tags, sync rules |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | EN / [中文](ARCHITECTURE.zh-CN.md) | Backend subsystems (`kbase`, BO cache, `powerd`, FAU Push-UBO, BVH4 RT, KRAID, WSI, Zink), full env var reference, hardware/kernel limits |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | EN / [中文](DEVELOPMENT.zh-CN.md) | Codebase layout, local & offline KRAID builds, Zink build, `powerd` CLI/ops, tests, CI & `.deb` packaging |
+| [STATUS.md](STATUS.md) | EN / [中文](STATUS.zh-CN.md) | Installed release (`20261207-1`), post-`20261206-9` changes, benchmark summary, Vulkan 1.4 feature matrix |
+| [CHANGELOG.md](CHANGELOG.md) | EN / [中文](CHANGELOG.zh-CN.md) | Chronological release notes and SHA-256 replacement chain |
+| [ROADMAP.md](ROADMAP.md) | EN / [中文](ROADMAP.zh-CN.md) | Active work items and upstream Mesa diff notes |
+| [LICENSING.md](LICENSING.md) | EN / 中文 | MIT licensing, SPDX header rules, third-party dependencies |
 
-- Mali GPU with a kbase CSF kernel driver and `/dev/mali0`
-- Linux arm64 userspace; tested on a Debian chroot and on **Termux native
-  (bionic)**, see [TERMUX.md](TERMUX.md)
-- A C compiler, `meson`, `ninja`, `python3`, `pkg-config`, and the
-  Python modules `mako` and `yaml`
-- X11 development headers for the default `x11` platform
-- `dpkg-deb` when building the Debian package
+## Companion Repositories
 
-Run `./build.sh --check-deps` for the checks the script performs.
+- **[Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation)** — On-device acceptance scripts, 1280×720 GPU RT probe, `panvk-kbase-powerd` DVFS/DDR/SIGKILL probe, WSI stability/leak probes, and VVL/CTS runners.
+- **[Alhkxsj/anland (`feat/mtk-mali-kbase`)](https://github.com/Alhkxsj/anland)** — Wayland zero-copy display bridge for MediaTek `mali_kbase`.
 
-## Build
+## Quick Commands
 
-From the top of the tree:
-
-```sh
+```bash
+# Build release (-O3) driver + panvk-kbase-powerd
 ./build.sh
-```
 
-The default profile builds a release (`-O3`) `libvulkan_panfrost.so`.
-Other profiles and targets:
-
-```sh
+# Build debug (-O0) + host unit tests
 ./build.sh --profile debug --test
-./build.sh --profile both
-./build.sh --deb
-./build.sh --check-deps
-./build.sh --help
-```
 
-`build.sh` uses `../mesa-port-builds` when that directory exists, and
-`./build` otherwise. Override the location with `--build-root` or
-`PANVK_BUILD_ROOT`.
-
-The script configures Mesa with `-Dplatforms=x11`, the `kbase` and
-`panthor` panfrost KMDs, and the `panfrost` Vulkan driver. Extra Meson
-options can be passed with `--meson-arg`.
-
-## Termux
-
-Builds and runs on Termux (bionic) without a chroot. See
-[TERMUX.md](TERMUX.md).
-
-## Install
-
-```sh
+# Package local .deb (both -O3 and -O0)
+./build.sh --profile both --deb
 sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb
 sudo apt-mark hold mesa-panvk-kbase
 ```
 
-The package installs the ICD, a profile script for `/dev/mali0`, and the
-documents in this directory. `apt-mark hold` prevents
-`mesa-vulkan-drivers` from replacing the library.
-
-## Run
-
-```sh
+```bash
+# Runtime checks
 vulkaninfo --summary
 vkmark --winsys xcb -p mailbox -s 800x600
+PAN_USE_KRAID=all vkmark --winsys xcb -p mailbox -s 800x600
+MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 ```
-
-The profile script sets:
-
-```sh
-PANVK_KBASE_DEVICE=/dev/mali0
-PAN_KMOD_RESTRICT_TO_BACKENDS=kbase
-PANVK_KBASE_WSI_NATIVE=1
-PANVK_KBASE_DRI3=raw
-```
-
-For OpenGL and OpenGL ES through Zink:
-
-```sh
-MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
-```
-
-[ARCHITECTURE.md](ARCHITECTURE.md) lists the runtime variables and the
-fallback switches.
-
-## Status
-
-[STATUS.md](STATUS.md) records the source revision, package hashes, CTS
-results, and known gaps. The current source implements `multiViewport`
-and `VK_EXT_shader_viewport_index_layer` on CSF; the last packaged
-binary may be older. Treat the file as a dated snapshot, not a
-conformance statement.
-
-## Documentation
-
-- [STATUS.md](STATUS.md): tested revisions, results, known gaps
-- [ARCHITECTURE.md](ARCHITECTURE.md): kbase backend design and variables
-- [DEVELOPMENT.md](DEVELOPMENT.md): build, test, package, troubleshooting
-- [LICENSING.md](LICENSING.md): MIT terms and file-header policy
-- [README.zh-CN.md](README.zh-CN.md): Chinese entry point
-- [TERMUX.md](TERMUX.md): native bionic build (Termux, no chroot)
-
-`ARCHITECTURE.md`, `DEVELOPMENT.md`, and `STATUS.md` are currently
-written in Chinese. This page is the English entry point and summarizes
-the parts needed to build and run the driver.
-
-## License
-
-New code in this fork is MIT. Files inherited from Mesa keep their
-original copyright and SPDX headers. See [LICENSING.md](LICENSING.md)
-and `licenses/MIT`.
-
-This project is not upstream Mesa and is not affiliated with Arm or
-Khronos.

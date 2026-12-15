@@ -2125,6 +2125,21 @@ impl BasicBlock {
         })
     }
 
+    pub fn iter_postlude(&self) -> impl Iterator<Item = &Instr> {
+        let start = self.postlude_start_ip();
+        self.instrs[start..].iter()
+    }
+
+    pub fn iter_phi_srcs(&self) -> impl Iterator<Item = &OpPhiSrc> {
+        self.iter_postlude().filter_map(|instr| {
+            if let Op::PhiSrc(op) = &instr.op {
+                Some(op.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn iter_phi_srcs_mut(&mut self) -> impl Iterator<Item = &mut OpPhiSrc> {
         self.iter_postlude_mut().filter_map(|instr| {
             if let Op::PhiSrc(op) = &mut instr.op {
@@ -2197,6 +2212,10 @@ pub struct ShaderInfo {
     pub blend1_type: Option<DataType>,
     /// Is this a blend shader?
     pub is_blend: bool,
+    /// Is this a fragment shader?
+    pub is_fragment: bool,
+    /// Cap register allocation to 32 work registers (e.g. 1024-thread CS on Valhall)
+    pub force_half_regs: bool,
 }
 
 impl ShaderInfo {

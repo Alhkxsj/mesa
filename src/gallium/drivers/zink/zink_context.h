@@ -134,6 +134,20 @@ void
 zink_reset_ds3_states(struct zink_context *ctx);
 bool
 zink_check_batch_completion(struct zink_context *ctx, uint64_t batch_id);
+static ALWAYS_INLINE bool
+zink_can_reorder(const struct zink_context *ctx)
+{
+   if (ctx->no_reorder)
+      return false;
+   /* Only activate reordered_cmdbuf when reordering actually avoids splitting
+    * an active render pass (or when reordered_cmdbuf is already populated /
+    * doing an unordered blit).  Outside a render pass, emitting barriers and
+    * transfers directly into the main cmdbuf avoids Zink's end-of-reordered
+    * ALL_COMMANDS->ALL_COMMANDS barrier and extra cmdbuf wave without
+    * sacrificing mid-renderpass transfer reordering. */
+   return ctx->in_rp || ctx->bs->has_reordered_work || ctx->unordered_blitting;
+}
+
 VkCommandBuffer
 zink_get_cmdbuf(struct zink_context *ctx, struct zink_resource *src, struct zink_resource *dst);
 unsigned

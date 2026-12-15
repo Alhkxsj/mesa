@@ -35,6 +35,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_bitfield_extract8: true,
         lower_bitfield_extract16: true,
         has_bitfield_select: true,
+        has_uclz: true,
 
         lower_pack_64_4x16: true,
         lower_pack_half_2x16: true,
@@ -49,13 +50,14 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_unpack_snorm_4x8: true,
         has_pack_32_4x8: true,
 
-        lower_doubles_options: nir_lower_dmod,
+        lower_doubles_options: !0u32,
         lower_int64_options: !(nir_lower_iadd64
             | nir_lower_icmp64
             | nir_lower_ineg64
             | nir_lower_logic64
             | nir_lower_shift64
             | nir_lower_imul_2x32_64),
+        late_lower_int64: true,
         lower_fisnormal: true,
         lower_uadd_carry: true,
         lower_usub_borrow: true,
@@ -67,8 +69,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
             | nir_float_muladd_support_fuse,
         float_mul_add32: nir_float_muladd_support_has_ffma
             | nir_float_muladd_support_fuse,
-        float_mul_add64: nir_float_muladd_support_has_ffma
-            | nir_float_muladd_support_fuse,
+        float_mul_add64: 0,
 
         lower_uniforms_to_ubo: true,
 
@@ -91,6 +92,9 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         has_udot_4x8_sat: true,
         has_sdot_4x8: true,
         has_sdot_4x8_sat: true,
+        has_sudot_4x8: true,
+        has_sudot_4x8_sat: true,
+        has_rotate32: true,
 
         divergence_analysis_options: if merge_wg {
             nir_divergence_across_subgroups
@@ -100,6 +104,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         },
         lower_mediump_io: Some(pan_nir_lower_mediump_io),
         io_options: nir_io_has_intrinsics | nir_io_non_interpolated_as_uint,
+        has_store_global_bounded: arch >= 12,
         ..Default::default()
     }
 }
@@ -282,21 +287,30 @@ pub extern "C" fn kraid_compile_nir(
     pass!(s.remat_constants());
     pass!(s.widen_alu_ops());
     pass!(s.legalize_src_swizzles());
-    pass!(s.opt_copy_prop());
-    while pass!(s.opt_dst_mod_prop()) {
+    let mut progress = true;
+    while progress {
+        progress = false;
         pass!(s.opt_copy_prop());
+        progress |= pass!(s.opt_dst_mod_prop());
+        progress |= pass!(s.opt_fuse());
     }
     pass!(s.lower_mkvec_swz());
+    pass!(s.opt_dce());
+    if !DEBUG.contains(DebugFlags::NO_VAR_TEX) {
+        pass!(s.opt_var_tex());
+        pass!(s.opt_dce());
+    }
     pass!(s.opt_var());
     pass!(s.opt_dce());
+    pass!(s.opt_exec_units());
     pass!(s.opt_normalize_consts());
     pass!(s.lower_small_constants());
     if inputs.fau.promote_immediates {
         pass!(s.opt_promote_consts(&mut info.fau));
     }
-    pass!(s.opt_exec_units());
+    pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
-    pass!(s.legalize());
+    pass!(s.legalize_late());
     // Shader::assign_registers() uses pass!() internally
     s.assign_registers();
     pass!(s.lower_copy());

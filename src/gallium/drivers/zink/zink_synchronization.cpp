@@ -118,6 +118,8 @@ resource_check_defer_buffer_barrier(struct zink_context *ctx, struct zink_resour
 static inline bool
 unordered_res_exec(const struct zink_context *ctx, const struct zink_resource *res, bool is_write)
 {
+   if (!zink_can_reorder(ctx))
+      return false;
    /* if all usage is unordered, keep unordered */
    if (res->obj->unordered_read && res->obj->unordered_write)
       return true;
@@ -145,7 +147,7 @@ check_unordered_exec(struct zink_context *ctx, struct zink_resource *res, bool i
 VkCommandBuffer
 zink_get_cmdbuf(struct zink_context *ctx, struct zink_resource *src, struct zink_resource *dst)
 {
-   bool unordered_exec = !ctx->no_reorder;
+   bool unordered_exec = zink_can_reorder(ctx);
 
    unordered_exec &= check_unordered_exec(ctx, src, false) &&
                      check_unordered_exec(ctx, dst, true);
@@ -523,7 +525,7 @@ zink_resource_image_transfer_dst_barrier(struct zink_context *ctx, struct zink_r
          zink_screen(ctx->base.screen)->image_barrier_unsync(ctx, res, layout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       else
          zink_screen(ctx->base.screen)->image_barrier(ctx, res, layout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-   } else {
+   } else if (zink_can_reorder(ctx)) {
       res->obj->unordered_access = VK_ACCESS_TRANSFER_WRITE_BIT;
       res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
       res->obj->unordered_access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -533,6 +535,11 @@ zink_resource_image_transfer_dst_barrier(struct zink_context *ctx, struct zink_r
          res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
          res->obj->ordered_access_is_copied = true;
       }
+   } else {
+      res->obj->access = VK_ACCESS_TRANSFER_WRITE_BIT;
+      res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
+      res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      res->obj->ordered_access_is_copied = false;
    }
    zink_resource_copy_box_add(ctx, res, level, box);
 }
@@ -552,7 +559,7 @@ zink_resource_buffer_transfer_dst_barrier(struct zink_context *ctx, struct zink_
    if (valid_read || zink_screen(ctx->base.screen)->driver_workarounds.broken_cache_semantics || zink_check_unordered_transfer_access(res, 0, &box)) {
       zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       unordered = res->obj->unordered_write;
-   } else {
+   } else if (zink_can_reorder(ctx)) {
       res->obj->unordered_access = VK_ACCESS_TRANSFER_WRITE_BIT;
       res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
       res->obj->unordered_access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -562,6 +569,12 @@ zink_resource_buffer_transfer_dst_barrier(struct zink_context *ctx, struct zink_
          res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
          res->obj->ordered_access_is_copied = true;
       }
+   } else {
+      res->obj->access = VK_ACCESS_TRANSFER_WRITE_BIT;
+      res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
+      res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      res->obj->ordered_access_is_copied = false;
+      unordered = false;
    }
    zink_resource_copy_box_add(ctx, res, 0, &box);
    /* this return value implies that the caller could do an unordered op on this resource */

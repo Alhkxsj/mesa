@@ -11,6 +11,11 @@
 
 #include "panvk_kbase_timeline.h"
 
+struct panvk_kbase_csf_stream {
+   uint64_t address;
+   uint32_t size;
+};
+
 struct panvk_kbase_csf_encode_info {
    uint32_t register_count;
    uint32_t unpreserved_count;
@@ -21,13 +26,29 @@ struct panvk_kbase_csf_encode_info {
    uint32_t iterator_slot;
    uint32_t iterator_mask;
    uint32_t context_register;
+   uint32_t progress_seqno_base_reg;
+   uint64_t deferred_progress[3];
    uint32_t resource_mask;
    uint64_t context_address;
    uint64_t heap_address;
    uint64_t stream_address;
    uint32_t stream_size;
+   /* Optional batch of back-to-back streams called inside a single ring entry.
+    * When stream_count > 0, streams[0..stream_count-1] overrides stream_address
+    * / stream_size. */
+   const struct panvk_kbase_csf_stream *streams;
+   uint32_t stream_count;
    uint32_t flush_id;
    bool skip_pre_flush;
+   /* Emit a single L2+LSC CLEAN (OTHER=NONE, keeping L2/LSC/Texture L1 warm)
+    * after stream execution and completion waits, prior to timeline signals
+    * and seqno publication. */
+   bool post_clean;
+   /* When post_clean is set (or timeline_signal_count > 0), omit Shader Core
+    * LSC clean (emit L2=CLEAN, LSC=NONE, OTHER=NONE). Safe only for pure
+    * tile-writeback FRAGMENT batches with no shader global stores, atomics,
+    * or TLS spills. */
+   bool post_clean_skip_lsc;
    uint64_t seqno_address;
    /* Waits that gate this stream's work: emitted before the call into the
     * gated stream so the CS blocks on them (the captured vendor ring wait). */

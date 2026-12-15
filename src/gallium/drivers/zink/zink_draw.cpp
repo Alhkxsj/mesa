@@ -470,7 +470,8 @@ emit_dynamic_state(struct zink_context *ctx, bool pipeline_changed, unsigned num
             VKCTX(CmdSetPolygonModeEXT)(bs->cmdbuf, (VkPolygonMode)rast_state->hw_state.polygon_mode);
          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_HALFZ))
             VKCTX(CmdSetDepthClipNegativeOneToOneEXT)(bs->cmdbuf, !rast_state->hw_state.clip_halfz);
-         if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_PV))
+         if ((ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_PV)) &&
+             screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode)
             VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf,
                                                 rast_state->hw_state.pv_last ?
                                                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT :

@@ -163,6 +163,7 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
    bs->has_work = false;
    bs->has_reordered_work = false;
    bs->has_unsync = false;
+   bs->has_host_read_transfer = false;
 }
 
 static void
@@ -709,20 +710,24 @@ submit_queue(void *data, void *gdata, int thread_index)
    if (si[ZINK_SUBMIT_CMDBUF].waitSemaphoreCount)
       si[ZINK_SUBMIT_CMDBUF].pNext = &sem_submit;
    {
-      VkCommandBuffer sync_cmdbuf = bs->has_work ? bs->cmdbuf :
-                                                   bs->has_reordered_work ? bs->reordered_cmdbuf :
-                                                                            bs->has_unsync ? bs->unsynchronized_cmdbuf :
-                                                                                             VK_NULL_HANDLE;
-      if (sync_cmdbuf) {
-         VkMemoryBarrier mb;
-         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-         mb.pNext = NULL;
-         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-         VKSCR(CmdPipelineBarrier)(sync_cmdbuf,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_HOST_BIT,
-                                   0, 1, &mb, 0, NULL, 0, NULL);
+      const bool always_host_read_barrier =
+         debug_get_bool_option("ZINK_ALWAYS_HOST_READ_BARRIER", false);
+      if (bs->has_host_read_transfer || always_host_read_barrier) {
+         VkCommandBuffer sync_cmdbuf = bs->has_work ? bs->cmdbuf :
+                                                      bs->has_reordered_work ? bs->reordered_cmdbuf :
+                                                                               bs->has_unsync ? bs->unsynchronized_cmdbuf :
+                                                                                                VK_NULL_HANDLE;
+         if (sync_cmdbuf) {
+            VkMemoryBarrier mb;
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.pNext = NULL;
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            VKSCR(CmdPipelineBarrier)(sync_cmdbuf,
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_HOST_BIT,
+                                      0, 1, &mb, 0, NULL, 0, NULL);
+         }
       }
    }
    VkCommandBuffer cmdbufs[3];

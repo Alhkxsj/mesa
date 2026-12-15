@@ -510,6 +510,16 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
    fb->sprite_coord_origin = (batch->sprite_coord_origin == U_TRISTATE_YES);
    fb->first_provoking_vertex =
       (batch->first_provoking_vertex == U_TRISTATE_YES);
+   if (dev->arch >= 13 && !fb->pls_enabled) {
+      static int hsr_prepass_cached = -1;
+      int hsr_prepass = p_atomic_read_relaxed(&hsr_prepass_cached);
+      if (unlikely(hsr_prepass < 0)) {
+         hsr_prepass =
+            !debug_get_bool_option("PANFROST_KBASE_NO_HSR_DCD2", false);
+         p_atomic_set(&hsr_prepass_cached, hsr_prepass);
+      }
+      fb->allow_hsr_prepass = hsr_prepass != 0;
+   }
 
    static const unsigned char id_swz[] = {
       PIPE_SWIZZLE_X,

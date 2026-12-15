@@ -103,16 +103,20 @@ __wrap_pan_kmod_dev_destroy(struct pan_kmod_dev *dev)
    destroyed++;
 }
 
+static struct wsi_device fake_wsi_device;
+
 VkResult
 panvk_wsi_init(struct panvk_physical_device *device)
 {
-   abort();
+   device->vk.wsi_device = &fake_wsi_device;
+   return VK_SUCCESS;
 }
 
 void
 panvk_wsi_finish(struct panvk_physical_device *device)
 {
-   abort();
+   assert(device->vk.wsi_device == &fake_wsi_device);
+   device->vk.wsi_device = NULL;
 }
 
 struct vk_sync_type
@@ -168,11 +172,13 @@ main(void)
    unsetenv("PANVK_KBASE_WSI_SW");
    unsetenv("PANVK_KBASE_EXPERIMENT");
    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   setenv("PANVK_KBASE_MTK_BOOST", "0", 1);
    struct panvk_instance instance;
    fixture_init(&instance);
    struct panvk_physical_device device = {0};
    assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
-   assert(device.vk.instance == &instance.vk && device.model && !device.vk.wsi_device);
+   assert(device.vk.instance == &instance.vk && device.model &&
+          device.vk.wsi_device == &fake_wsi_device);
    assert(device.vk.properties.apiVersion == VK_API_VERSION_1_4);
    const uint64_t frequency = device.kmod.dev->props.timestamp_frequency;
    const double period = frequency ? 1e9 / frequency : 0;
@@ -184,9 +190,10 @@ main(void)
    assert(device.vk.supported_sync_types[1] == &panvk_kbase_timeline_sync_type &&
           !device.vk.supported_sync_types[2]);
    assert(device.vk.supported_features.timelineSemaphore && !device.vk.supported_features.sparseBinding);
-   /* dma-buf import is implemented; the swapchain only appears with WSI. */
+   /* Native WSI is on by default so surface entry points stay consistent with
+    * the VK_KHR_surface extensions advertised at instance level. */
    assert(device.vk.supported_extensions.KHR_external_memory_fd &&
-          !device.vk.supported_extensions.KHR_swapchain);
+          device.vk.supported_extensions.KHR_swapchain);
    assert(device.csf.tiler.chunk_size == 2 * 1024 * 1024);
    uint32_t count = 1;
    VkQueueFamilyProperties2 family = {.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
@@ -276,10 +283,35 @@ main(void)
    assert(destroyed == 5);
    unsetenv("PANVK_KBASE_EXPERIMENT");
 
+   /* Explicit PANVK_KBASE_WSI_NATIVE=0 withdraws WSI from the physical device;
+    * PANVK_KBASE_WSI_SW=1 re-enables it via the software presentation path. */
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED);
+   memset(&device, 0, sizeof(device));
+   assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
+   assert(device.vk.instance == &instance.vk && !device.vk.wsi_device);
+   assert(!device.vk.supported_extensions.KHR_swapchain &&
+          !device.vk.supported_extensions.KHR_swapchain_maintenance1 &&
+          !device.vk.supported_extensions.KHR_present_id);
+   panvk_physical_device_finish(&device);
+   assert(destroyed == 6);
+
+   setenv("PANVK_KBASE_WSI_SW", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW);
+   memset(&device, 0, sizeof(device));
+   assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_SUCCESS);
+   assert(device.vk.wsi_device == &fake_wsi_device &&
+          device.vk.supported_extensions.KHR_swapchain);
+   panvk_physical_device_finish(&device);
+   assert(destroyed == 7);
+   unsetenv("PANVK_KBASE_WSI_SW");
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
+
    incompatible = true;
    memset(&device, 0, sizeof(device));
    assert(panvk_physical_device_init_kbase(&device, &instance, "/dev/mali0") == VK_ERROR_INCOMPATIBLE_DRIVER);
-   assert(!device.vk.instance && destroyed == 5);
+   assert(!device.vk.instance && destroyed == 7);
    vk_instance_finish(&instance.vk);
    return 0;
 }

@@ -1409,6 +1409,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *kdev = to_panvk_device(vk_queue->base.device);
    if (panvk_device_uses_kbase(kdev)) {
+      if (!__atomic_load_n(&kdev->kbase.has_events, __ATOMIC_ACQUIRE))
+         return kbase_compute_submit_immediate(kqueue, vk_submit);
       if (kdev->kbase.event_scheduler_initialized)
          simple_mtx_lock(&kdev->kbase.event_lock);
       VkResult kbase_result = kbase_compute_submit(kqueue, vk_submit);

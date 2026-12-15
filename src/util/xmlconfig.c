@@ -1512,7 +1512,11 @@ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
          free(dir);
       }
    } else {
+      if (strcmp(DATADIR "/drirc.d", "/usr/share/drirc.d") != 0)
+         parseConfigDir(&userData, "/usr/share/drirc.d");
       parseConfigDir(&userData, DATADIR "/drirc.d");
+      if (strcmp(SYSCONFDIR "/drirc", "/etc/drirc") != 0)
+         parseOneConfigFile(&userData, "/etc/drirc");
       parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
    }
 

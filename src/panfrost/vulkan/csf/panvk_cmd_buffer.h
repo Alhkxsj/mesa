@@ -278,6 +278,9 @@ struct panvk_cs_crc_deps {
 
 struct panvk_cs_deps {
    bool needs_fb_barrier;
+   bool dirty_vs_push_ubo;
+   bool dirty_fs_push_ubo;
+   bool dirty_cs_push_ubo;
 
    struct {
       uint32_t wait_sb_mask;
@@ -469,6 +472,13 @@ struct panvk_cs_state {
     * Needs to be offset with the subqueue sync point. */
    int32_t relative_sync_point;
 
+   /* Barrier activity tracking (primary command buffers only):
+    * Snapshot of cs_builder cursor immediately after the last barrier. Any
+    * non-barrier CS emission advances (cur_chunk, pos), marking this subqueue
+    * as having new unwaited work. */
+   void *last_barrier_chunk;
+   uint32_t last_barrier_pos;
+
    struct cs_tracing_ctx tracing;
 };
 
@@ -610,13 +620,51 @@ struct panvk_cond_render_state {
    enum mali_cs_condition exec_cond;
 };
 
+#define PANVK_MAX_DEFERRED_CLEARS 4
+
+struct panvk_deferred_clear {
+   bool valid;
+   bool is_depth;
+   bool has_stencil;
+   const struct vk_image *image;
+   VkFormat format;
+   uint32_t mip_level;
+   uint32_t array_layer;
+   VkRect2D render_area;
+   VkRenderingAttachmentInfo att;
+   VkRenderingAttachmentInfo s_att;
+};
+
+struct panvk_deferred_rp_att {
+   const struct vk_image *image;
+   VkFormat format;
+   uint32_t mip_level;
+   uint32_t array_layer;
+   VkAttachmentStoreOp store_op;
+};
+
+struct panvk_deferred_rp {
+   bool active;
+   bool mergeable;
+   bool strict_att_layouts;
+   bool rp_writes_global;
+   bool has_pending_barrier;
+   VkMemoryBarrier2 pending_barrier;
+   uint32_t color_att_count;
+   VkRect2D render_area;
+   struct panvk_deferred_rp_att colors[PAN_MAX_RTS];
+   bool has_depth;
+   struct panvk_deferred_rp_att depth;
+   bool has_stencil;
+   struct panvk_deferred_rp_att stencil;
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
    VkCommandBufferUsageFlags flags;
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
-   struct list_head push_sets;
 
    struct {
       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
@@ -632,7 +680,15 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool contains_event_waits;
+      bool skip_vt_clean;
+      bool vt_writes_global;
+      bool vt_has_unwaited_writes;
+      bool frag_lsc_dirty;
       uint8_t work_subqueues;
+      uint32_t final_sync_points[PANVK_SUBQUEUE_COUNT];
+      uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
+      uint8_t barrier_ro_l1_dirty;
+      uint8_t barrier_push_ubo_dirty;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;
@@ -640,8 +696,54 @@ struct panvk_cmd_buffer {
 
       struct panvk_cond_render_state cond_render;
       struct panvk_pipeline_stats_state pipeline_stats;
+
+      struct panvk_deferred_clear deferred_clears[PANVK_MAX_DEFERRED_CLEARS];
+      uint32_t deferred_clear_count;
+      bool deferred_clear_saw_barrier;
+      bool in_rendering;
+      struct panvk_deferred_clear active_clear_candidates[2];
+      uint32_t active_clear_candidate_count;
+      struct panvk_deferred_rp deferred_rp;
    } state;
 };
+
+void panvk_per_arch(flush_deferred_clears_for_image)(
+   struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image);
+
+void panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf);
+
+static inline bool
+panvk_deferred_rp_uses_image(const struct panvk_deferred_rp *rp,
+                             const struct vk_image *image)
+{
+   if (!rp->active || !image)
+      return false;
+   for (uint32_t i = 0; i < rp->color_att_count; i++) {
+      if (rp->colors[i].image == image)
+         return true;
+   }
+   if (rp->has_depth && rp->depth.image == image)
+      return true;
+   if (rp->has_stencil && rp->stencil.image == image)
+      return true;
+   return false;
+}
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(cmdbuf->state.deferred_rp.active))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+}
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_clears)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct vk_image *image)
+{
+   if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
+                !cmdbuf->state.in_rendering))
+      panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, image);
+}
 
 static inline void
 panvk_cs_add_u64_const(struct cs_builder *b, struct cs_index val,
@@ -1032,6 +1134,12 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    assert(*task_increment > 0);
 }
 
+void panvk_per_arch(cmd_emit_fau_push_ubos)(
+   struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_variant *shader, uint64_t push_uniforms_gpu,
+   uint32_t repeat_count, bool can_inherit_srt, bool is_fs);
+
 void panvk_per_arch(cmd_dispatch_shader)(
    struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *cs,
@@ -1048,6 +1156,7 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
    case PANVK_SUBQUEUE_FRAGMENT:
       return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
@@ -1059,10 +1168,16 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
    case PANVK_SUBQUEUE_COMPUTE:
       return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
              VK_PIPELINE_STAGE_2_COPY_BIT |
+             VK_PIPELINE_STAGE_2_CLEAR_BIT |
              VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
-             VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+             VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    default:
       UNREACHABLE("Invalid subqueue id");
    }
@@ -1117,6 +1232,21 @@ vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
 
 void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                                   struct panvk_cs_deps deps);
+
+static inline void
+panvk_cs_barrier_state_reset_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint8_t all = BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
+      cmdbuf->state.barrier_unsynced_src[i] = all;
+      cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
+      cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+   }
+   cmdbuf->state.barrier_ro_l1_dirty = all;
+   cmdbuf->state.barrier_push_ubo_dirty = all;
+}
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
 

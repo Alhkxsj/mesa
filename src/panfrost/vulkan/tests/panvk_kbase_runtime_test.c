@@ -272,8 +272,7 @@ test_timeline_cpu_eventfd(struct runtime_fixture *fixture)
    assert(vk_sync_wait(&fixture->device.vk, sync, 8,
                        VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
    assert(vk_sync_wait(&fixture->device.vk, sync, UINT64_MAX,
-                       VK_SYNC_WAIT_COMPLETE, UINT64_MAX) ==
-          VK_ERROR_FEATURE_NOT_PRESENT);
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
 
    struct timeline_wait_args wait_8 = {
       .device = &fixture->device.vk,
@@ -335,34 +334,92 @@ test_timeline_cpu_eventfd(struct runtime_fixture *fixture)
 }
 
 static void
-test_timeline_payload_limit(struct runtime_fixture *fixture)
+test_timeline_payload_64bit(struct runtime_fixture *fixture)
 {
    struct vk_sync *sync = calloc(1, panvk_kbase_timeline_sync_type.size);
    assert(sync);
    assert(vk_sync_init(&fixture->device.vk, sync,
                        &panvk_kbase_timeline_sync_type,
-                       VK_SYNC_IS_TIMELINE, (uint64_t)UINT32_MAX + 1) ==
-          VK_ERROR_FEATURE_NOT_PRESENT);
+                       VK_SYNC_IS_TIMELINE, UINT32_MAX - 1) == VK_SUCCESS);
+
+   struct panvk_kbase_timeline_wait wait;
+   assert(panvk_kbase_timeline_reserve_wait(sync, UINT64_MAX, &wait) ==
+          VK_SUCCESS);
+   assert(wait.value == UINT64_MAX);
+   uint64_t *payload = (uint64_t *)(uintptr_t)wait.address;
+   assert(__atomic_load_n(payload, __ATOMIC_ACQUIRE) == UINT32_MAX - 1);
+
+   const uint64_t values[] = {
+      UINT32_MAX, (uint64_t)UINT32_MAX + 1, (1ull << 48) + 7,
+      (1ull << 63) + 3, UINT64_MAX,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
+      uint64_t value = 0;
+      assert(vk_sync_wait(&fixture->device.vk, sync, values[i],
+                          VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+      assert(vk_sync_signal(&fixture->device.vk, sync, values[i]) == VK_SUCCESS);
+      assert(__atomic_load_n(payload, __ATOMIC_ACQUIRE) == values[i]);
+      assert(payload[1] == 0);
+      assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+      assert(value == values[i]);
+      assert(vk_sync_wait(&fixture->device.vk, sync, values[i],
+                          VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   }
+   vk_sync_finish(&fixture->device.vk, sync);
    free(sync);
+
+   const uint64_t initial_values[] = {1ull << 32, 1ull << 63, UINT64_MAX};
+   for (unsigned i = 0; i < ARRAY_SIZE(initial_values); i++) {
+      sync = calloc(1, panvk_kbase_timeline_sync_type.size);
+      assert(sync);
+      assert(vk_sync_init(&fixture->device.vk, sync,
+                          &panvk_kbase_timeline_sync_type,
+                          VK_SYNC_IS_TIMELINE, initial_values[i]) == VK_SUCCESS);
+      uint64_t value = 0;
+      assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+      assert(value == initial_values[i]);
+      assert(vk_sync_wait(&fixture->device.vk, sync, initial_values[i],
+                          VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+      vk_sync_finish(&fixture->device.vk, sync);
+      free(sync);
+   }
 
    sync = calloc(1, panvk_kbase_timeline_sync_type.size);
    assert(sync);
    assert(vk_sync_init(&fixture->device.vk, sync,
                        &panvk_kbase_timeline_sync_type,
-                       VK_SYNC_IS_TIMELINE, UINT32_MAX - 1) == VK_SUCCESS);
-   assert(vk_sync_signal(&fixture->device.vk, sync, UINT32_MAX) == VK_SUCCESS);
-   assert(vk_sync_signal(&fixture->device.vk,
-                         sync, (uint64_t)UINT32_MAX + 1) ==
-          VK_ERROR_FEATURE_NOT_PRESENT);
-   assert(vk_sync_wait(&fixture->device.vk, sync,
-                       (uint64_t)UINT32_MAX + 1,
-                       VK_SYNC_WAIT_COMPLETE, UINT64_MAX) ==
-          VK_ERROR_FEATURE_NOT_PRESENT);
-
+                       VK_SYNC_IS_TIMELINE, 0) == VK_SUCCESS);
+   struct panvk_kbase_timeline_signal signal;
+   assert(panvk_kbase_timeline_reserve_signal(sync, 1ull << 48, &signal) ==
+          VK_SUCCESS);
+   assert(signal.previous_value == 0 && signal.value == (1ull << 48) &&
+          signal.add_value == (1ull << 48) && signal.previous_done);
+   assert(panvk_kbase_timeline_reserve_wait(sync, signal.value, &wait) ==
+          VK_SUCCESS);
+   payload = (uint64_t *)(uintptr_t)wait.address;
+   __atomic_store_n(payload, signal.value, __ATOMIC_RELEASE);
    uint64_t value = 0;
    assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
-   assert(value == UINT32_MAX);
+   assert(value == signal.value);
+   assert(vk_sync_wait(&fixture->device.vk, sync, signal.value,
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   assert(panvk_kbase_timeline_reserve_signal(sync, UINT64_MAX, &signal) ==
+          VK_SUCCESS);
+   assert(signal.previous_value == (1ull << 48) &&
+          signal.add_value == UINT64_MAX - (1ull << 48) && signal.previous_done);
+   __atomic_store_n(payload, UINT64_MAX, __ATOMIC_RELEASE);
+   assert(vk_sync_get_value(&fixture->device.vk, sync, &value) == VK_SUCCESS);
+   assert(value == UINT64_MAX);
+   assert(vk_sync_wait(&fixture->device.vk, sync, UINT64_MAX,
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   __atomic_store_n((uint32_t *)(payload + 1), 1, __ATOMIC_RELEASE);
+   assert(vk_sync_get_value(&fixture->device.vk, sync, &value) ==
+          VK_ERROR_DEVICE_LOST);
+   assert(vk_sync_wait(&fixture->device.vk, sync, UINT64_MAX,
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_ERROR_DEVICE_LOST);
    vk_sync_finish(&fixture->device.vk, sync);
+   assert(__atomic_load_n(payload, __ATOMIC_ACQUIRE) == UINT64_MAX);
+   assert(payload[1] == 0);
    free(sync);
 }
 
@@ -438,7 +495,7 @@ main(void)
    test_device_capability_rejection(&fixture);
    test_binary_semaphore_lifecycle(&fixture);
    test_timeline_cpu_eventfd(&fixture);
-   test_timeline_payload_limit(&fixture);
+   test_timeline_payload_64bit(&fixture);
    test_common_fences_and_queue_idle(&fixture);
    fixture_finish(&fixture);
    return 0;

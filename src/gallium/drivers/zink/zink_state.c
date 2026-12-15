@@ -686,7 +686,12 @@ zink_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
          zink_batch_no_rp(ctx);
       memcpy(&ctx->gfx_pipeline_state.dyn_state3, &ctx->rast_state->hw_state, sizeof(struct zink_rasterizer_hw_state));
 
-      ctx->gfx_pipeline_state.dirty |= !zink_screen(pctx->screen)->info.have_EXT_extended_dynamic_state3;
+      ctx->gfx_pipeline_state.dirty |= !screen->info.have_EXT_extended_dynamic_state3 ||
+         (!screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode &&
+          pv_last != ctx->rast_state->hw_state.pv_last);
+      ctx->gfx_pipeline_state.mesh_dirty |=
+         !screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode &&
+         pv_last != ctx->rast_state->hw_state.pv_last;
       ctx->rast_state_changed = true;
 
       if (clip_halfz != ctx->rast_state->base.clip_halfz) {
@@ -720,7 +725,8 @@ zink_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
          STATE_CHECK(hw_state.depth_clamp, CLAMP);
          STATE_CHECK(hw_state.polygon_mode, POLYGON);
          STATE_CHECK(hw_state.clip_halfz, HALFZ);
-         STATE_CHECK(hw_state.pv_last, PV);
+         if (screen->info.dynamic_state3_feats.extendedDynamicState3ProvokingVertexMode)
+            STATE_CHECK(hw_state.pv_last, PV);
          STATE_CHECK(dynamic_line_mode, LINE);
 
 #undef STATE_CHECK

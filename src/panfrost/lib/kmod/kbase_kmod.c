@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <linux/dma-heap.h>
@@ -20,12 +21,31 @@
 #include "kbase_sync.h"
 #include "pan_kmod_backend.h"
 #include "pan_model.h"
+#include "util/bitscan.h"
 #include "util/cache_ops.h"
+#include "util/list.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 
 #define KBASE_PAGE_SIZE 4096ull
 #define KBASE_MAX_PROPS_SIZE (1024 * 1024)
 #define KBASE_VA_RESERVE 0x2000000ull
+
+#define KBASE_BO_CACHE_MIN_BUCKET 12 /* 4 KiB */
+#define KBASE_BO_CACHE_MAX_BUCKET 25 /* 32 MiB */
+#define KBASE_BO_CACHE_BUCKETS                                                 \
+   (KBASE_BO_CACHE_MAX_BUCKET - KBASE_BO_CACHE_MIN_BUCKET + 1)
+#define KBASE_BO_CACHE_MAX_BO_SIZE (1ull << KBASE_BO_CACHE_MAX_BUCKET)
+#define KBASE_BO_CACHE_DEFAULT_MAX_BYTES (128ull << 20)
+#define KBASE_BO_CACHE_TTL_NS (2ull * 1000000000ull)
+
+struct kbase_kmod_bo_cache {
+   simple_mtx_t lock;
+   struct list_head buckets[KBASE_BO_CACHE_BUCKETS];
+   struct list_head lru;
+   uint64_t bytes;
+   uint64_t max_bytes;
+};
 
 struct kbase_kmod_dev {
    struct pan_kmod_dev base;
@@ -39,7 +59,9 @@ struct kbase_kmod_dev {
    bool is_csf;
    bool alias_cleanup_uncertain;
    uint8_t gpu_mem_group;
+   bool dma_heap_uncached;
    int dma_heap_fd;
+   struct kbase_kmod_bo_cache bo_cache;
 };
 
 struct kbase_kmod_heap {
@@ -61,7 +83,10 @@ struct kbase_kmod_bo {
    void *cpu_ptr;
    uint64_t gpu_va;
    uint64_t memory_flags;
+   uint32_t req_flags;
+   uint32_t actual_flags;
    bool same_va;
+   bool cache_cleaned;
    /* dma-buf fd backing this BO, or -1.  Both dma-heap-allocated BOs and
     * externally imported BOs keep a dup here so bo_export() can hand out a
     * fresh fd without involving the kernel. */
@@ -70,6 +95,9 @@ struct kbase_kmod_bo {
     * latter is the kbase placement mapping (PROT_NONE for imported cookies)
     * and cannot be used for CPU access. */
    void *dmabuf_cpu;
+   struct list_head bucket_link;
+   struct list_head lru_link;
+   int64_t last_used_ns;
 };
 
 static uint64_t
@@ -251,6 +279,33 @@ kbase_get_gpuprops(int fd, size_t *out_size)
    return buf;
 }
 
+static bool
+kbase_is_mtk_platform(void)
+{
+   if (access("/sys/devices/platform/mgm", F_OK) == 0 ||
+       access("/proc/ged", F_OK) == 0 ||
+       access("/sys/kernel/ged", F_OK) == 0 ||
+       access("/dev/dma_heap/mtk_mm", F_OK) == 0 ||
+       access("/dev/dma_heap/mtk_slc", F_OK) == 0)
+      return true;
+
+   int fd = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+   char compat[512];
+   ssize_t n = read(fd, compat, sizeof(compat) - 1);
+   close(fd);
+   if (n <= 0)
+      return false;
+   compat[n] = '\0';
+   for (ssize_t i = 0; i < n; ) {
+      if (strstr(compat + i, "mediatek,"))
+         return true;
+      i += strlen(compat + i) + 1;
+   }
+   return false;
+}
+
 static struct pan_kmod_dev *
 kbase_kmod_dev_create(int fd, uint32_t flags,
                        const struct pan_kmod_allocator *allocator)
@@ -294,8 +349,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    free(props_buf);
 
    props.timestamp_frequency = kbase_cntfrq();
-   if (props.timestamp_frequency)
+   if (props.timestamp_frequency) {
       props.timestamp_cycles_to_ns_factor = 1e9 / props.timestamp_frequency;
+      props.gpu_can_query_timestamp = true;
+      props.timestamp_device_coherent = true;
+   }
 
    struct kbase_kmod_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
    if (!dev) {
@@ -344,19 +402,65 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       dev->base.props.supported_bo_flags &= ~PAN_KMOD_BO_FLAG_CSF_EVENT;
    dev->tracking_page = tracking;
    simple_mtx_init(&dev->jit_lock, mtx_plain);
+   simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
+   list_inithead(&dev->bo_cache.lru);
+   for (unsigned i = 0; i < KBASE_BO_CACHE_BUCKETS; i++)
+      list_inithead(&dev->bo_cache.buckets[i]);
+   dev->bo_cache.bytes = 0;
+   dev->bo_cache.max_bytes = KBASE_BO_CACHE_DEFAULT_MAX_BYTES;
+   const char *bo_cache_env = getenv("PANVK_KBASE_BO_CACHE");
+   if (bo_cache_env && !strcmp(bo_cache_env, "0")) {
+      dev->bo_cache.max_bytes = 0;
+   } else {
+      const char *bo_cache_mb = getenv("PANVK_KBASE_BO_CACHE_MB");
+      if (bo_cache_mb && *bo_cache_mb) {
+         long mb = strtol(bo_cache_mb, NULL, 0);
+         if (mb <= 0)
+            dev->bo_cache.max_bytes = 0;
+         else
+            dev->bo_cache.max_bytes = (uint64_t)MIN2(mb, 512l) << 20;
+      }
+   }
    dev->is_csf = is_csf;
-   /* MediaTek MT6991 (Dimensity 9400) maps GPU memory group 6 (GPU_ONLY_PBHA)
-    * to the SoC System Level Cache (SLC) via mali_mgm_mt6991_r49.  Default to
-    * group 6 on live Mali-G925 when MGM is present; PANVK_KBASE_MEM_GROUP=0..15
-    * overrides for rollback or experimentation. */
+   /* MediaTek MT6991 (Dimensity 9400) / MT6989 (Dimensity 9300) map GPU memory
+    * group 6 (GPU_ONLY_PBHA) to the SoC System Level Cache (SLC) via MediaTek
+    * MGM.  Only auto-enable group 6 on MediaTek platforms so other Mali-G925 /
+    * G720 SoCs (e.g. Xring O1) stay on the standard memory group 0 by default;
+    * PANVK_KBASE_MEM_GROUP=0..15 overrides on any platform. */
    const char *mem_group_env = getenv("PANVK_KBASE_MEM_GROUP");
    if (mem_group_env && *mem_group_env) {
       long v = strtol(mem_group_env, NULL, 0);
       dev->gpu_mem_group = (v >= 0 && v <= 15) ? (uint8_t)v : 0;
    } else if (is_csf &&
-              pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
-              access("/sys/devices/platform/mgm", F_OK) == 0) {
-      dev->gpu_mem_group = 6;
+              (pan_prod_id(props.gpu_id) == PAN_PROD_ID(13, 8, 0) ||
+               pan_prod_id(props.gpu_id) == PAN_PROD_ID(12, 8, 0)) &&
+              kbase_is_mtk_platform()) {
+      if (access("/sys/devices/platform/mgm", F_OK) == 0) {
+         dev->gpu_mem_group = 6;
+      } else {
+         struct stat st;
+         if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+            union kbase_ioctl_mem_alloc probe = {
+               .in = {
+                  .va_pages = 1,
+                  .commit_pages = 1,
+                  .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+                           BASE_MEM_COHERENT_LOCAL | (6ull << 22),
+               },
+            };
+            if (ioctl(fd, KBASE_IOCTL_MEM_ALLOC, &probe) == 0) {
+               struct kbase_ioctl_mem_free free_req = {
+                  .gpu_addr = probe.out.gpu_va,
+               };
+               ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
+               dev->gpu_mem_group = 6;
+            } else {
+               dev->gpu_mem_group = 0;
+            }
+         } else {
+            dev->gpu_mem_group = 0;
+         }
+      }
    } else {
       dev->gpu_mem_group = 0;
    }
@@ -371,25 +475,78 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
 }
 
 static int
+kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
+{
+   const char *env = getenv("PANVK_KBASE_DMA_HEAP");
+   if (env) {
+      if (!env[0] || !strcmp(env, "0")) {
+         if (is_uncached_out)
+            *is_uncached_out = false;
+         return -1;
+      }
+      int fd = open(env, O_RDONLY | O_CLOEXEC);
+      if (fd < 0) {
+         if (log_error)
+            fprintf(stderr, "kbase: dma-heap %s unavailable: %s\n", env,
+                    strerror(errno));
+         return -1;
+      }
+      if (is_uncached_out)
+         *is_uncached_out = strstr(env, "uncached") != NULL;
+      return fd;
+   }
+
+   /* Prefer CPU-cached dma-heap on Gallium Panfrost: Termux:X11 DRI3 reads
+    * presented pixmaps on the CPU after DMA_BUF_IOCTL_SYNC, where ARM64 NC/WC
+    * uncached reads regress glmark2 by 8-19%. Fall back to uncached heaps only
+    * if cached heaps are unavailable (or explicitly selected via env). */
+   static const struct {
+      const char *path;
+      bool uncached;
+   } candidates[] = {
+      { "/dev/dma_heap/system", false },
+      { "/dev/dma_heap/mtk_mm", false },
+      { "/dev/dma_heap/system-uncached", true },
+      { "/dev/dma_heap/mtk_mm-uncached", true },
+   };
+   int last_errno = ENOENT;
+   for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
+      int fd = open(candidates[i].path, O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+         if (is_uncached_out)
+            *is_uncached_out = candidates[i].uncached;
+         return fd;
+      }
+      last_errno = errno;
+   }
+   if (log_error)
+      fprintf(stderr, "kbase: dma-heap /dev/dma_heap/system unavailable: %s\n",
+              strerror(last_errno));
+   if (is_uncached_out)
+      *is_uncached_out = false;
+   return -1;
+}
+
+static int
 kbase_kmod_open_dma_heap(struct kbase_kmod_dev *dev)
 {
-   const char *heap_path = getenv("PANVK_KBASE_DMA_HEAP");
-   if (!heap_path)
-      heap_path = "/dev/dma_heap/system";
-   if (!heap_path[0] || !strcmp(heap_path, "0"))
-      return -1;
-   int fd = open(heap_path, O_RDONLY | O_CLOEXEC);
-   if (fd < 0)
-      fprintf(stderr, "kbase: dma-heap %s unavailable: %s\n", heap_path,
-              strerror(errno));
+   bool uncached = false;
+   int fd = kbase_kmod_open_dma_heap_internal(&uncached, true);
+   if (fd >= 0)
+      dev->dma_heap_uncached = uncached;
    return fd;
 }
+
+static bool kbase_bo_cache_purge(struct kbase_kmod_dev *dev,
+                                 const struct pan_kmod_vm *vm);
 
 static void
 kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
 {
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
    const struct pan_kmod_allocator *allocator = base->allocator;
+   kbase_bo_cache_purge(dev, NULL);
+   simple_mtx_destroy(&dev->bo_cache.lock);
    if (dev->dma_heap_fd >= 0)
       close(dev->dma_heap_fd);
    munmap(dev->tracking_page, KBASE_PAGE_SIZE);
@@ -471,9 +628,176 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
 
    struct pan_kmod_bo *bo = kbase_kmod_bo_import(base, alloc.fd);
    close(alloc.fd);
-   if (bo)
-      bo->flags |= flags & PAN_KMOD_BO_FLAG_WB_MMAP;
+   if (bo) {
+      if (dev->dma_heap_uncached)
+         bo->flags &= ~PAN_KMOD_BO_FLAG_WB_MMAP;
+      else
+         bo->flags |= flags & PAN_KMOD_BO_FLAG_WB_MMAP;
+   }
    return bo;
+}
+
+static inline unsigned
+kbase_bo_cache_bucket_index(uint64_t size)
+{
+   unsigned idx = util_logbase2_64(size);
+   idx = CLAMP(idx, KBASE_BO_CACHE_MIN_BUCKET, KBASE_BO_CACHE_MAX_BUCKET);
+   return idx - KBASE_BO_CACHE_MIN_BUCKET;
+}
+
+static inline bool
+kbase_bo_cache_eligible_flags(uint32_t flags)
+{
+   return !(flags & (PAN_KMOD_BO_FLAG_IMPORTED |
+                     PAN_KMOD_BO_FLAG_EXECUTABLE |
+                     PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+                     PAN_KMOD_BO_FLAG_CSF_EVENT));
+}
+
+static void
+kbase_kmod_bo_clean_cpu_cache(struct kbase_kmod_bo *bo)
+{
+   struct pan_kmod_bo *base = &bo->base;
+   if (bo->cache_cleaned)
+      return;
+   /* kbase's per-context memory pool recycles freed physical pages without
+    * cleaning/invalidating CPU D-cache.  If a WB_MMAP BO still has dirty CPU
+    * cachelines when returned to the pool or userspace cache, later CPU cache
+    * eviction can overwrite a subsequent uncached/GPU-written allocation. */
+   if ((base->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(base->flags & (PAN_KMOD_BO_FLAG_IO_COHERENT | PAN_KMOD_BO_FLAG_NO_MMAP)) &&
+       base->size) {
+      void *sync_ptr = bo->dmabuf_cpu ? bo->dmabuf_cpu : bo->cpu_ptr;
+      if (sync_ptr) {
+         if (pan_kmod_can_sync_bo_map_from_userland(base->dev)) {
+            util_pre_flush_fence();
+            util_flush_inval_range_no_fence(sync_ptr, base->size);
+            util_post_flush_inval_fence();
+         } else {
+            kbase_kmod_bo_sync(base, 0, base->size,
+                               PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+         }
+      }
+   }
+   bo->cache_cleaned = true;
+}
+
+static void
+kbase_kmod_bo_destroy_now(struct kbase_kmod_bo *bo)
+{
+   struct pan_kmod_bo *base = &bo->base;
+   kbase_kmod_bo_clean_cpu_cache(bo);
+   if (bo->dmabuf_cpu)
+      munmap(bo->dmabuf_cpu, base->size);
+   if (bo->cpu_ptr)
+      munmap(bo->cpu_ptr, base->size);
+   if (!bo->same_va) {
+      struct kbase_ioctl_mem_free req = {.gpu_addr = bo->gpu_va};
+      ioctl(base->dev->fd, KBASE_IOCTL_MEM_FREE, &req);
+   }
+   if (bo->dmabuf_fd >= 0)
+      close(bo->dmabuf_fd);
+   pan_kmod_dev_free(base->dev, bo);
+}
+
+static void
+kbase_bo_cache_destroy_list(struct list_head *evict)
+{
+   list_for_each_entry_safe(struct kbase_kmod_bo, entry, evict, lru_link) {
+      list_del(&entry->lru_link);
+      kbase_kmod_bo_destroy_now(entry);
+   }
+}
+
+static bool
+kbase_bo_cache_purge(struct kbase_kmod_dev *dev, const struct pan_kmod_vm *vm)
+{
+   struct list_head evict;
+   list_inithead(&evict);
+
+   simple_mtx_lock(&dev->bo_cache.lock);
+   list_for_each_entry_safe(struct kbase_kmod_bo, entry, &dev->bo_cache.lru,
+                            lru_link) {
+      if (vm && entry->base.exclusive_vm != vm)
+         continue;
+      list_del(&entry->bucket_link);
+      list_del(&entry->lru_link);
+      dev->bo_cache.bytes -= entry->base.size;
+      list_addtail(&entry->lru_link, &evict);
+   }
+   simple_mtx_unlock(&dev->bo_cache.lock);
+
+   bool purged = !list_is_empty(&evict);
+   kbase_bo_cache_destroy_list(&evict);
+   return purged;
+}
+
+static struct kbase_kmod_bo *
+kbase_bo_cache_fetch(struct kbase_kmod_dev *dev, struct pan_kmod_vm *vm,
+                     uint64_t size, uint32_t flags)
+{
+   if (!dev->bo_cache.max_bytes || !vm || size > KBASE_BO_CACHE_MAX_BO_SIZE ||
+       !kbase_bo_cache_eligible_flags(flags))
+      return NULL;
+
+   struct kbase_kmod_bo *hit = NULL;
+   unsigned bidx = kbase_bo_cache_bucket_index(size);
+
+   simple_mtx_lock(&dev->bo_cache.lock);
+   struct list_head *bucket = &dev->bo_cache.buckets[bidx];
+   list_for_each_entry(struct kbase_kmod_bo, entry, bucket, bucket_link) {
+      if (entry->base.size == size && entry->req_flags == flags &&
+          entry->base.exclusive_vm == vm) {
+         list_del(&entry->bucket_link);
+         list_del(&entry->lru_link);
+         dev->bo_cache.bytes -= entry->base.size;
+         hit = entry;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   return hit;
+}
+
+static bool
+kbase_bo_cache_put(struct kbase_kmod_dev *dev, struct kbase_kmod_bo *bo)
+{
+   if (!dev->bo_cache.max_bytes || !bo->same_va || !bo->base.exclusive_vm ||
+       bo->dmabuf_fd >= 0 || bo->dmabuf_cpu != NULL ||
+       bo->base.size < KBASE_PAGE_SIZE ||
+       bo->base.size > KBASE_BO_CACHE_MAX_BO_SIZE ||
+       bo->base.size > dev->bo_cache.max_bytes ||
+       !kbase_bo_cache_eligible_flags(bo->req_flags))
+      return false;
+
+   int64_t now = os_time_get_nano();
+   unsigned bidx = kbase_bo_cache_bucket_index(bo->base.size);
+   struct list_head evict;
+   list_inithead(&evict);
+
+   simple_mtx_lock(&dev->bo_cache.lock);
+   bo->last_used_ns = now;
+   /* LIFO within bucket keeps hottest CPU/GPU TLB and L2/SLC pages first;
+    * global LRU evicts coldest BOs first when over budget or past TTL. */
+   list_add(&bo->bucket_link, &dev->bo_cache.buckets[bidx]);
+   list_addtail(&bo->lru_link, &dev->bo_cache.lru);
+   dev->bo_cache.bytes += bo->base.size;
+
+   list_for_each_entry_safe(struct kbase_kmod_bo, entry, &dev->bo_cache.lru,
+                            lru_link) {
+      bool over_budget = dev->bo_cache.bytes > dev->bo_cache.max_bytes;
+      bool expired = (now - entry->last_used_ns) >= (int64_t)KBASE_BO_CACHE_TTL_NS;
+      if (!over_budget && !expired)
+         break;
+      list_del(&entry->bucket_link);
+      list_del(&entry->lru_link);
+      dev->bo_cache.bytes -= entry->base.size;
+      list_addtail(&entry->lru_link, &evict);
+   }
+   simple_mtx_unlock(&dev->bo_cache.lock);
+
+   kbase_bo_cache_destroy_list(&evict);
+   return true;
 }
 
 static struct pan_kmod_bo *
@@ -510,6 +834,14 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
       }
    } while (p_atomic_cmpxchg(&dev->next_handle, previous, previous + 1) != previous);
 
+   struct kbase_kmod_bo *cached = kbase_bo_cache_fetch(dev, vm, size, flags);
+   if (cached) {
+      cached->cache_cleaned = false;
+      pan_kmod_bo_init(&cached->base, base, vm, size, cached->actual_flags,
+                       previous + 1);
+      return &cached->base;
+   }
+
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(base, sizeof(*bo));
    if (!bo) {
       errno = ENOMEM;
@@ -517,50 +849,75 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    }
    bo->dmabuf_fd = -1;
    bo->dmabuf_cpu = NULL;
-   uint64_t memory_flags = to_kbase_mem_flags(base, flags);
-   uint64_t handle;
-   if (dev->is_csf && pan_kmod_driver_version_at_least(&base->driver, 1, 9)) {
-      union kbase_ioctl_mem_alloc_ex req = {
-         .in = {
-            .va_pages = size / KBASE_PAGE_SIZE,
-            .commit_pages = size / KBASE_PAGE_SIZE,
-            .flags = memory_flags,
-         },
-      };
-      if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req))
-         goto error;
-      memory_flags = req.out.flags;
-      handle = req.out.gpu_va;
-   } else {
-      union kbase_ioctl_mem_alloc req = {
-         .in = {
-            .va_pages = size / KBASE_PAGE_SIZE,
-            .commit_pages = size / KBASE_PAGE_SIZE,
-            .flags = memory_flags,
-         },
-      };
-      if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC, &req))
-         goto error;
-      memory_flags = req.out.flags;
-      handle = req.out.gpu_va;
-   }
-
-   bo->same_va = (memory_flags & BASE_MEM_SAME_VA) != 0;
-   bo->memory_flags = memory_flags;
-   if (!handle || handle > INT64_MAX || (handle & (KBASE_PAGE_SIZE - 1)) ||
-       bo->same_va == !!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
-      errno = EINVAL;
-      goto error_free_memory;
-   }
+   bo->req_flags = flags;
+   bo->cache_cleaned = false;
+   uint64_t req_memory_flags = to_kbase_mem_flags(base, flags);
+   uint64_t memory_flags = 0;
+   uint64_t handle = 0;
    int prot = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) ? PROT_NONE :
                                                 PROT_READ | PROT_WRITE;
-   bo->cpu_ptr = mmap(NULL, size, prot, MAP_SHARED, base->fd, handle);
-   if (bo->cpu_ptr == MAP_FAILED)
-      goto error_free_memory;
+
+   for (unsigned attempt = 0; attempt < 2; attempt++) {
+      if (dev->is_csf && pan_kmod_driver_version_at_least(&base->driver, 1, 9)) {
+         union kbase_ioctl_mem_alloc_ex req = {
+            .in = {
+               .va_pages = size / KBASE_PAGE_SIZE,
+               .commit_pages = size / KBASE_PAGE_SIZE,
+               .flags = req_memory_flags,
+            },
+         };
+         if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
+            if (attempt == 0 && errno == ENOMEM &&
+                kbase_bo_cache_purge(dev, NULL))
+               continue;
+            goto error;
+         }
+         memory_flags = req.out.flags;
+         handle = req.out.gpu_va;
+      } else {
+         union kbase_ioctl_mem_alloc req = {
+            .in = {
+               .va_pages = size / KBASE_PAGE_SIZE,
+               .commit_pages = size / KBASE_PAGE_SIZE,
+               .flags = req_memory_flags,
+            },
+         };
+         if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
+            if (attempt == 0 && errno == ENOMEM &&
+                kbase_bo_cache_purge(dev, NULL))
+               continue;
+            goto error;
+         }
+         memory_flags = req.out.flags;
+         handle = req.out.gpu_va;
+      }
+
+      bo->same_va = (memory_flags & BASE_MEM_SAME_VA) != 0;
+      bo->memory_flags = memory_flags;
+      if (!handle || handle > INT64_MAX || (handle & (KBASE_PAGE_SIZE - 1)) ||
+          bo->same_va == !!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
+         errno = EINVAL;
+         goto error_free_memory;
+      }
+      bo->cpu_ptr = mmap(NULL, size, prot, MAP_SHARED, base->fd, handle);
+      if (bo->cpu_ptr == MAP_FAILED) {
+         int err = errno;
+         struct kbase_ioctl_mem_free free_req = {.gpu_addr = handle};
+         ioctl(base->fd, KBASE_IOCTL_MEM_FREE, &free_req);
+         if (attempt == 0 && err == ENOMEM &&
+             kbase_bo_cache_purge(dev, NULL))
+            continue;
+         errno = err;
+         goto error;
+      }
+      break;
+   }
+
    bo->gpu_va = bo->same_va ? (uintptr_t)bo->cpu_ptr : handle;
    pan_kmod_bo_init(&bo->base, base, vm, size, flags, previous + 1);
    if (!(memory_flags & BASE_MEM_COHERENT_SYSTEM))
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
+   bo->actual_flags = bo->base.flags;
    return &bo->base;
 
 error_free_memory: {
@@ -581,38 +938,13 @@ static void
 kbase_kmod_bo_free(struct pan_kmod_bo *base)
 {
    struct kbase_kmod_bo *bo = container_of(base, struct kbase_kmod_bo, base);
+   struct kbase_kmod_dev *dev =
+      container_of(base->dev, struct kbase_kmod_dev, base);
    pan_kmod_bo_cleanup(base);
-   /* kbase's per-context memory pool recycles freed physical pages without
-    * cleaning/invalidating CPU D-cache.  If a WB_MMAP BO still has dirty CPU
-    * cachelines when munmap() returns its pages to the pool, later CPU cache
-    * eviction can overwrite a subsequent uncached/GPU-written allocation that
-    * reuses the same physical page.  Clean and invalidate before unmapping. */
-   if ((base->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
-       !(base->flags & (PAN_KMOD_BO_FLAG_IO_COHERENT | PAN_KMOD_BO_FLAG_NO_MMAP)) &&
-       base->size) {
-      void *sync_ptr = bo->dmabuf_cpu ? bo->dmabuf_cpu : bo->cpu_ptr;
-      if (sync_ptr) {
-         if (pan_kmod_can_sync_bo_map_from_userland(base->dev)) {
-            util_pre_flush_fence();
-            util_flush_inval_range_no_fence(sync_ptr, base->size);
-            util_post_flush_inval_fence();
-         } else {
-            kbase_kmod_bo_sync(base, 0, base->size,
-                               PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
-         }
-      }
-   }
-   if (bo->dmabuf_cpu)
-      munmap(bo->dmabuf_cpu, base->size);
-   if (bo->cpu_ptr)
-      munmap(bo->cpu_ptr, base->size);
-   if (!bo->same_va) {
-      struct kbase_ioctl_mem_free req = {.gpu_addr = bo->gpu_va};
-      ioctl(base->dev->fd, KBASE_IOCTL_MEM_FREE, &req);
-   }
-   if (bo->dmabuf_fd >= 0)
-      close(bo->dmabuf_fd);
-   pan_kmod_dev_free(base->dev, bo);
+   kbase_kmod_bo_clean_cpu_cache(bo);
+   if (kbase_bo_cache_put(dev, bo))
+      return;
+   kbase_kmod_bo_destroy_now(bo);
 }
 
 static struct pan_kmod_bo *
@@ -647,18 +979,31 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
     * argument, so the kbase backend carries this flag itself.  UNCACHED_GPU
     * stays out of the default path; it is a stage-3 experiment.
     */
-   const uint64_t import_flags =
-      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-      BASE_MEM_COHERENT_LOCAL |
-      BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP;
-   union kbase_ioctl_mem_import req = {
-      .in = {
-         .flags = import_flags,
-         .phandle = (uintptr_t)&handle_fd,
-         .type = BASE_MEM_IMPORT_TYPE_UMM,
-      },
+   /* Some vendor kbase kernels (other SoCs / gralloc stacks) reject
+    * SYNC_ON_MAP_UNMAP or COHERENT_LOCAL on UMM imports with EINVAL.  Step
+    * down to progressively plainer flag sets before giving up; any other
+    * errno is a real failure. */
+   static const uint64_t import_flag_sets[] = {
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL |
+         BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
    };
-   if (ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req))
+   union kbase_ioctl_mem_import req;
+   int import_ret = -1;
+   for (unsigned i = 0; i < ARRAY_SIZE(import_flag_sets); i++) {
+      req = (union kbase_ioctl_mem_import){
+         .in = {
+            .flags = import_flag_sets[i],
+            .phandle = (uintptr_t)&handle_fd,
+            .type = BASE_MEM_IMPORT_TYPE_UMM,
+         },
+      };
+      import_ret = ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req);
+      if (import_ret == 0 || errno != EINVAL)
+         break;
+   }
+   if (import_ret)
       goto error;
 
    uint64_t cookie = req.out.gpu_va;
@@ -855,16 +1200,83 @@ kbase_kmod_is_csf(const struct pan_kmod_dev *dev)
    return kdev->is_csf;
 }
 
+uint8_t
+kbase_kmod_dev_gpu_mem_group(const struct pan_kmod_dev *dev)
+{
+   if (!dev || dev->ops != &kbase_kmod_ops)
+      return 0;
+   const struct kbase_kmod_dev *kdev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   return kdev->gpu_mem_group;
+}
+
+void
+kbase_kmod_dev_set_bo_cache_max_bytes(struct pan_kmod_dev *base,
+                                      uint64_t max_bytes)
+{
+   if (!base || base->ops != &kbase_kmod_ops)
+      return;
+   struct kbase_kmod_dev *dev =
+      container_of(base, struct kbase_kmod_dev, base);
+   simple_mtx_lock(&dev->bo_cache.lock);
+   dev->bo_cache.max_bytes = max_bytes;
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   if (max_bytes == 0)
+      kbase_bo_cache_purge(dev, NULL);
+}
+
+bool
+kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
+{
+   if (!dev || dev->ops != &kbase_kmod_ops)
+      return false;
+   const struct kbase_kmod_dev *kdev =
+      container_of(dev, struct kbase_kmod_dev, base);
+   if (kdev->dma_heap_fd >= 0)
+      return kdev->dma_heap_uncached;
+
+   /* Avoid opening /dev/dma_heap/ eagerly during physical-device init; probe
+    * readability via access() using the same selection order as
+    * kbase_kmod_open_dma_heap_internal(). */
+   const char *env = getenv("PANVK_KBASE_DMA_HEAP");
+   if (env) {
+      if (!env[0] || !strcmp(env, "0"))
+         return false;
+      return access(env, R_OK) == 0 && strstr(env, "uncached") != NULL;
+   }
+   static const struct {
+      const char *path;
+      bool uncached;
+   } candidates[] = {
+      { "/dev/dma_heap/system", false },
+      { "/dev/dma_heap/mtk_mm", false },
+      { "/dev/dma_heap/system-uncached", true },
+      { "/dev/dma_heap/mtk_mm-uncached", true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
+      if (access(candidates[i].path, R_OK) == 0)
+         return candidates[i].uncached;
+   }
+   return false;
+}
+
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
-   return kbase_kmod_is_csf(dev) &&
-          dev->driver.version.major == 1 && dev->driver.version.minor == 30 &&
-          pan_prod_id(dev->props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
-          dev->props.gpu_variant == 4 &&
-          util_bitcount64(dev->props.shader_present) == 12 &&
-          (dev->props.gpu_features & (1ull << 2)) &&
-          MMU_FEATURES_VA_BITS(dev->props.mmu_features) == 48;
+   if (!dev || !kbase_kmod_is_csf(dev))
+      return false;
+   if (dev->driver.version.major != 1 || dev->driver.version.minor < 18)
+      return false;
+   if (pan_arch(dev->props.gpu_id) < 10)
+      return false;
+   const unsigned core_count = util_bitcount64(dev->props.shader_present);
+   if (!core_count)
+      return false;
+   const unsigned va_bits = MMU_FEATURES_VA_BITS(dev->props.mmu_features);
+   if (va_bits < 40 || va_bits > 48)
+      return false;
+   return pan_get_model(dev->props.gpu_id, dev->props.gpu_variant,
+                        core_count, dev->props.gpu_features) != NULL;
 }
 
 struct pan_kmod_dev *
@@ -907,6 +1319,14 @@ kbase_kmod_bo_gpu_va(struct pan_kmod_bo *bo)
    if (!bo || bo->dev->ops != &kbase_kmod_ops)
       return 0;
    return container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+}
+
+int
+kbase_kmod_bo_dmabuf_fd(struct pan_kmod_bo *bo)
+{
+   if (!bo || bo->dev->ops != &kbase_kmod_ops)
+      return -1;
+   return container_of(bo, struct kbase_kmod_bo, base)->dmabuf_fd;
 }
 
 /* Cache maintenance on a BO.
@@ -1073,16 +1493,22 @@ kbase_kmod_heap_create(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
             .buf_desc_va = kbase_kmod_bo_gpu_va(heap->buf_desc_bo),
          },
       };
-      if (ioctl(base->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT_V2, &req)) {
+      if (ioctl(base->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT_V2, &req) == 0) {
+         gpu_heap_va = req.out.gpu_heap_va;
+         first_chunk_va = req.out.first_chunk_va;
+      } else if (errno == ENOTTY) {
+         pan_kmod_bo_put(heap->buf_desc_bo);
+         heap->buf_desc_bo = NULL;
+         with_buf_desc = false;
+      } else {
          int error = errno;
          pan_kmod_bo_put(heap->buf_desc_bo);
          pan_kmod_dev_free(base, heap);
          errno = error;
          return NULL;
       }
-      gpu_heap_va = req.out.gpu_heap_va;
-      first_chunk_va = req.out.first_chunk_va;
-   } else {
+   }
+   if (!with_buf_desc) {
       union kbase_ioctl_cs_tiler_heap_init req = {
          .in = {
             .chunk_size = chunk_size,
@@ -1294,6 +1720,9 @@ kbase_kmod_vm_create(struct pan_kmod_dev *dev, uint32_t flags,
 static void
 kbase_kmod_vm_destroy(struct pan_kmod_vm *vm)
 {
+   struct kbase_kmod_dev *dev =
+      container_of(vm->dev, struct kbase_kmod_dev, base);
+   kbase_bo_cache_purge(dev, vm);
    pan_kmod_vm_cleanup(vm);
    pan_kmod_dev_free(vm->dev, vm);
 }
@@ -1358,8 +1787,14 @@ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
 static uint64_t
 kbase_kmod_query_timestamp(UNUSED const struct pan_kmod_dev *dev)
 {
+#if defined(__aarch64__)
+   uint64_t val = 0;
+   __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
+   return val;
+#else
    errno = ENOTSUP;
    return 0;
+#endif
 }
 
 static struct pan_kmod_perf_session *

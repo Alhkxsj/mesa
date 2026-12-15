@@ -46,7 +46,7 @@ struct panlib_tess_prep_data {
    uint32_t direct_first_index;      /* 104 */
    int32_t  direct_vtx_offset;       /* 108 */
    int32_t  direct_first_inst;       /* 112 */
-   uint32_t _pad;                    /* 116 */
+   uint32_t restart_enable;          /* 116 */
 };
 static_assert(sizeof(struct panlib_tess_prep_data) == 120,
               "struct panlib_tess_prep_data layout mismatch");

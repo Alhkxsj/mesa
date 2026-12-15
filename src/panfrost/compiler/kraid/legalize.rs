@@ -25,23 +25,40 @@ fn move_src_to_tmp(b: &mut impl SSABuilder, src: &mut Src, bytes: u8) {
 ///  1. For 32-bit immediates, ensure that the instruction supports it.
 ///
 ///  2. For 64-bit immediates, only OpCopy supports them.
-fn legalize_imm_src(b: &mut impl SSABuilder, op: &mut Op, src_idx: usize) {
+fn legalize_imm_src(
+    b: &mut impl SSABuilder,
+    op: &mut Op,
+    src_idx: usize,
+    moved_imms: &mut SmallVec<(SrcRef, u8, SSARef)>,
+) {
     let src = &op.srcs()[src_idx];
 
-    match &src.src_ref {
+    let needs_tmp = match &src.src_ref {
         SrcRef::Imm32(imm32) => {
-            if !b.model().op_src_supports_imm32(op, src, (*imm32).into()) {
-                let bytes = src.src_ref.bytes_read();
-                move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
-            }
+            !b.model().op_src_supports_imm32(op, src, (*imm32).into())
         }
         SrcRef::Imm64(_) if !matches!(op, Op::Copy(_)) => {
             // No real instruction can read 64-bit immediates.  If any
             // instruction is left reading them, lower it into a copy.
-            let bytes = src.src_ref.bytes_read();
-            move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
+            true
         }
-        _ => {}
+        _ => false,
+    };
+
+    if needs_tmp {
+        let bytes = src.src_ref.bytes_read();
+        let key = src.src_ref.clone();
+        if let Some((_, _, tmp)) =
+            moved_imms.iter().find(|(k, sz, _)| *k == key && *sz == bytes)
+        {
+            op.srcs_mut()[src_idx].src_ref = tmp.clone().into();
+        } else {
+            let src_mut = &mut op.srcs_mut()[src_idx];
+            move_src_to_tmp(b, src_mut, bytes);
+            if let SrcRef::SSA(tmp) = &src_mut.src_ref {
+                moved_imms.push((key, bytes, tmp.clone()));
+            }
+        }
     }
 }
 
@@ -74,6 +91,31 @@ impl SSAValueSet {
             false
         }
     }
+}
+
+fn legalize_fixed_non_ssa(
+    b: &mut impl SSABuilder,
+    op: &mut Op,
+    src_idx: usize,
+) {
+    let src = &op.srcs()[src_idx];
+
+    if matches!(src.src_ref, SrcRef::SSA(_)) {
+        return;
+    }
+
+    if b.model().op_fixed_src_reg(op, src).is_none() {
+        return;
+    };
+
+    let src_type = op.src_type(src);
+    let bytes = if src_type == DataType::SR {
+        assert!(src.src_ref != SrcRef::Zero);
+        src.src_ref.bytes_read()
+    } else {
+        src_type.total_bytes()
+    };
+    move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
 }
 
 /// Legalizes fixed-reg sources by ensuring the following:
@@ -109,7 +151,6 @@ fn legalize_fixed_srcs(
 
     for src_idx in 0..instr.srcs().len() {
         let src = &instr.srcs()[src_idx];
-        let src_type = instr.src_type(src);
 
         let Some(reg) = b.model().op_fixed_src_reg(&instr.op, src) else {
             continue;
@@ -127,13 +168,7 @@ fn legalize_fixed_srcs(
                 }
             }
         } else {
-            let bytes = if src_type == DataType::SR {
-                assert!(src.src_ref != SrcRef::Zero);
-                src.src_ref.bytes_read()
-            } else {
-                src_type.total_bytes()
-            };
-            move_src_to_tmp(b, src, bytes);
+            panic!("Should be handled by legalize_fixed_non_ssa")
         }
     }
 
@@ -326,13 +361,25 @@ impl LegalizeFAU<'_> {
     /// all FAU srcs that have been retained are ok, the rest require
     /// legalization.
     fn apply_legalization(&self, b: &mut impl SSABuilder, op: &mut Op) {
-        // TODO: use only one registers if the same FAU is read twice
+        let mut moved_faus: SmallVec<(FAURef, u8, SSARef)> = Default::default();
         for (src_idx, src) in op.srcs_mut().iter_mut().enumerate() {
             let SrcRef::FAU(fau) = &mut src.src_ref else {
                 continue;
             };
             if self.inval_src.contains(src_idx) || !self.fau_retained(fau) {
-                move_src_to_tmp(b, src, src.src_ref.bytes_read());
+                let fau_key = *fau;
+                let bytes = src.src_ref.bytes_read();
+                if let Some((_, _, tmp)) = moved_faus
+                    .iter()
+                    .find(|(f, sz, _)| *f == fau_key && *sz == bytes)
+                {
+                    src.src_ref = tmp.clone().into();
+                } else {
+                    move_src_to_tmp(b, src, bytes);
+                    if let SrcRef::SSA(tmp) = &src.src_ref {
+                        moved_faus.push((fau_key, bytes, tmp.clone()));
+                    }
+                }
             } else if self.src64_w1.contains(src_idx) {
                 // We already checked that this swizzle is supported
                 fau.idx &= !1;
@@ -445,10 +492,39 @@ impl LegalizeFAU<'_> {
             fau.page != FAUPage::Special3 && !is_warp_id
         });
 
-        // No limit on the number of FAU indices
-        // We can use as many constants as we want
-        // The only legalization required is that there must be one page
+        // Message instructions have no small-constant restrictions and can
+        // encode both a uniform FAU and a special FAU, but still share the
+        // single-page, single-uniform-slot (arch < 14), single-special, and
+        // 64-bit combined non-constant FAU bandwidth limits.
+        self.sort_bandwidth();
         self.just_one_page();
+
+        let mut uniform_taken = false;
+        let mut special_taken = false;
+        let mut used_words = 0;
+        self.slots.retain(|fau| {
+            if fau.page.is_small_const() {
+                return true;
+            }
+            let words = fau.words_used.count_ones();
+            if used_words + words > 2 {
+                return false;
+            }
+            if fau.page == FAUPage::User && self.fau_model.single_fau_ram_index
+            {
+                if uniform_taken {
+                    return false;
+                }
+                uniform_taken = true;
+            } else if fau.page.is_special() {
+                if special_taken {
+                    return false;
+                }
+                special_taken = true;
+            }
+            used_words += words;
+            true
+        });
     }
 
     fn is_trivial(&self) -> bool {
@@ -504,11 +580,34 @@ fn legalize_fau_srcs(
 }
 
 impl Shader<'_> {
-    pub fn legalize(&mut self) {
+    pub fn legalize_early(&mut self) {
+        let model = self.model;
+        let fau = model.fau();
+        for block in self.blocks.iter_mut() {
+            block.map_instrs(|mut instr| {
+                let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
+                let mut moved_imms: SmallVec<(SrcRef, u8, SSARef)> =
+                    Default::default();
+                for src_idx in 0..instr.srcs().len() {
+                    legalize_imm_src(
+                        &mut b,
+                        &mut instr,
+                        src_idx,
+                        &mut moved_imms,
+                    );
+                    legalize_fixed_non_ssa(&mut b, &mut instr.op, src_idx);
+                }
+                legalize_fau_srcs(&mut b, fau, &mut instr);
+                b.push_instr(instr);
+                b.into_mapped()
+            });
+        }
+    }
+
+    pub fn legalize_late(&mut self) {
         let live = Liveness::for_shader(self);
 
         let model = self.model;
-        let fau = model.fau();
         let mut ssa_used = SSAValueSet::new();
         for (bi, block) in self.blocks.iter_mut().enumerate() {
             let bl = live.block(bi);
@@ -518,10 +617,6 @@ impl Shader<'_> {
                 let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
                 legalize_vec_srcs(&mut b, &mut instr, &mut ssa_used);
                 legalize_fixed_srcs(&mut b, bl, &mut instr, ip, &mut ssa_used);
-                for src_idx in 0..instr.srcs().len() {
-                    legalize_imm_src(&mut b, &mut instr, src_idx);
-                }
-                legalize_fau_srcs(&mut b, fau, &mut instr);
                 b.push_instr(instr);
                 b.into_mapped()
             });

@@ -130,6 +130,11 @@ addr_format_for_desc_type(nir_descriptor_type desc_type,
    case nir_descriptor_type_storage_buffer:
       return ctx->ssbo_addr_format;
 
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case nir_descriptor_type_acceleration_structure:
+      return nir_address_format_64bit_global;
+#endif
+
    default:
       UNREACHABLE("Unsupported descriptor type");
    }
@@ -294,6 +299,11 @@ addr_format_for_type(VkDescriptorType type, const struct lower_desc_ctx *ctx)
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
       return ctx->ssbo_addr_format;
 
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      return nir_address_format_64bit_global;
+#endif
+
    default:
       UNREACHABLE("Unsupported descriptor type");
       return ~0;
@@ -390,6 +400,14 @@ build_res_index(nir_builder *b, uint32_t set, uint32_t binding,
    case nir_address_format_vec2_index_32bit_offset:
       return nir_vec3(b, nir_imm_int(b, desc_idx), array_index,
                       nir_imm_int(b, array_size - 1));
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case nir_address_format_64bit_global: {
+      nir_def *set_res =
+         pan_nir_res_handle(b, VALHALL_RESOURCE_TABLE_IDX, set + 1, NULL);
+      nir_def *idx = nir_iadd_imm(b, array_index, bind_layout->desc_idx);
+      return nir_pack_64_2x32_split(b, set_res, idx);
+   }
+#endif
 #endif
 
    default:
@@ -425,6 +443,12 @@ build_res_reindex(nir_builder *b, nir_def *orig, nir_def *delta,
       return nir_vec3(b, nir_channel(b, orig, 0),
                       nir_iadd(b, nir_channel(b, orig, 1), delta),
                       nir_channel(b, orig, 2));
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case nir_address_format_64bit_global:
+      return nir_pack_64_2x32_split(
+         b, nir_unpack_64_2x32_split_x(b, orig),
+         nir_iadd(b, nir_unpack_64_2x32_split_y(b, orig), delta));
+#endif
 #endif
 
    default:
@@ -499,6 +523,16 @@ build_buffer_addr_for_res_index(nir_builder *b, nir_def *res_index,
 
       return nir_vec3(b, first_desc_index, array_index, nir_imm_int(b, 0));
    }
+#if PAN_ARCH >= 10 && defined(PANVK_HAS_RT)
+   case nir_address_format_64bit_global: {
+      nir_def *set_res = nir_unpack_64_2x32_split_x(b, res_index);
+      nir_def *desc_idx = nir_unpack_64_2x32_split_y(b, res_index);
+      nir_def *offset = nir_imul_imm(b, desc_idx, PANVK_DESCRIPTOR_SIZE);
+      nir_def *val = nir_load_ubo(b, 2, 32, set_res, offset, .range = ~0u,
+                                  .align_mul = PANVK_DESCRIPTOR_SIZE);
+      return nir_pack_64_2x32(b, val);
+   }
+#endif
 #endif
 
    default:

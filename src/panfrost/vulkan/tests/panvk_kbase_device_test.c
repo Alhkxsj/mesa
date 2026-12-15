@@ -319,6 +319,7 @@ test_policy(void)
       .EXT_border_color_swizzle = true,
       .EXT_provoking_vertex = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_sliced_view_of_3d = true,
       .EXT_image_view_min_lod = true,
@@ -340,11 +341,13 @@ test_policy(void)
       .EXT_zero_initialize_device_memory = true,
       .EXT_memory_budget = true,
       .EXT_texture_compression_astc_hdr = true,
+      .EXT_texture_compression_astc_3d = true,
       .EXT_device_memory_report = true,
       .EXT_device_address_binding_report = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_queue_family_foreign = true,
       .KHR_cooperative_matrix = true,
+      .KHR_fragment_shading_rate = true,
       .KHR_compute_shader_derivatives = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_shader_subgroup_uniform_control_flow = true,
@@ -384,10 +387,27 @@ test_policy(void)
       .EXT_multi_draw = true,
       .EXT_transform_feedback = true,
       .EXT_image_drm_format_modifier = true,
+      .KHR_swapchain = true,
+      .KHR_swapchain_mutable_format = true,
+      .KHR_swapchain_maintenance1 = true,
+      .EXT_swapchain_maintenance1 = true,
+      .KHR_incremental_present = true,
+      .KHR_present_id = true,
+      .KHR_present_id2 = true,
+      .KHR_present_wait = true,
+      .KHR_present_wait2 = true,
+      .EXT_hdr_metadata = true,
+      .EXT_present_timing = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
+#ifdef PANVK_HAS_RT
+      .KHR_deferred_host_operations = true,
+      .KHR_acceleration_structure = true,
+      .KHR_ray_query = true,
+      .KHR_ray_tracing_position_fetch = true,
+#endif
    };
    assert(!memcmp(&ext, &expected_ext, sizeof(ext)));
    const struct vk_features kbase_features = {
@@ -423,6 +443,8 @@ test_policy(void)
 #endif
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = true,
+      .multiviewGeometryShader = true,
+      .multiviewTessellationShader = true,
       .geometryShader = true,
       .tessellationShader = true,
       .shaderTessellationAndGeometryPointSize = true,
@@ -497,6 +519,7 @@ test_policy(void)
       .robustImageAccess = true,
       .texelBufferAlignment = true,
       .textureCompressionASTC_HDR = true,
+      .textureCompressionASTC_3D = true,
       .samplerMirrorClampToEdge = true,
       .samplerFilterMinmax = true,
       .shaderOutputLayer = true,
@@ -552,11 +575,14 @@ test_policy(void)
       .extendedDynamicState3ColorBlendEnable = true,
       .extendedDynamicState3ColorBlendEquation = true,
       .extendedDynamicState3ColorWriteMask = true,
+      .extendedDynamicState3RasterizationStream = true,
       .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3DepthClipEnable = true,
+      .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .graphicsPipelineLibrary = true,
       .robustBufferAccess2 = true,
+      .robustImageAccess2 = true,
       .nullDescriptor = true,
       .mutableDescriptorType = true,
       .depthBiasControl = true,
@@ -569,8 +595,13 @@ test_policy(void)
       .customBorderColorWithoutFormat = true,
       .provokingVertexLast = true,
       .transformFeedback = true,
+      .geometryStreams = true,
       .transformFeedbackPreservesProvokingVertex = true,
       .primitiveTopologyListRestart = true,
+      .primitiveTopologyPatchListRestart = true,
+      .primitivesGeneratedQuery = true,
+      .primitivesGeneratedQueryWithRasterizerDiscard = true,
+      .primitivesGeneratedQueryWithNonZeroStreams = true,
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
       .imageSlicedViewOf3D = true,
@@ -595,6 +626,9 @@ test_policy(void)
       .deviceMemoryReport = true,
       .reportAddressBinding = true,
       .cooperativeMatrix = true,
+      .cooperativeMatrixRobustBufferAccess = true,
+      .pipelineFragmentShadingRate = true,
+      .attachmentFragmentShadingRate = true,
       .computeDerivativeGroupQuads = true,
       .computeDerivativeGroupLinear = true,
       .workgroupMemoryExplicitLayout = true,
@@ -615,6 +649,7 @@ test_policy(void)
       .shaderReplicatedComposites = true,
       .shaderUniformBufferUnsizedArray = true,
       .shaderSubgroupClock = true,
+      .shaderDeviceClock = true,
       .shaderFmaFloat16 = true,
       .shaderFmaFloat32 = true,
       .multisampledRenderToSingleSampled = true,
@@ -625,11 +660,24 @@ test_policy(void)
       .descriptorBuffer = true,
       .descriptorBufferPushDescriptors = true,
       .descriptorBufferImageLayoutIgnored = true,
+#ifdef PANVK_HAS_RT
+      .accelerationStructure = true,
+      .descriptorBindingAccelerationStructureUpdateAfterBind = true,
+      .rayQuery = true,
+      .rayTracingPositionFetch = true,
+#endif
       .pipelineExecutableInfo = true,
       .shaderModuleIdentifier = true,
       .shaderCoreBuiltins = true,
       .schedulingControls = true,
       .shaderIntegerFunctions2 = true,
+      .presentId = true,
+      .presentId2 = true,
+      .presentWait = true,
+      .presentWait2 = true,
+      .swapchainMaintenance1 = true,
+      .presentTiming = true,
+      .presentAtRelativeTime = true,
    };
    assert(!memcmp(&features, &kbase_features, sizeof(features)));
    assert(!features.vertexPipelineStoresAndAtomics &&
@@ -651,7 +699,7 @@ test_policy(void)
    panvk_kbase_physical_device_properties(&props);
    assert(props.apiVersion == VK_API_VERSION_1_4 && props.timestampComputeAndGraphics);
    assert(props.timestampPeriod == 10.0f && !props.conformanceVersion.major);
-   assert(props.maxTimelineSemaphoreValueDifference == UINT32_MAX);
+   assert(props.maxTimelineSemaphoreValueDifference == UINT64_MAX);
    assert(props.maxClipDistances == 8 && props.maxCombinedClipAndCullDistances == 8);
    assert(props.lineWidthRange[0] == (1.0f / 128.0f) &&
           props.lineWidthRange[1] == 7.9921875f &&
@@ -727,15 +775,15 @@ test_policy(void)
           features.synchronization2 && features.multiview);
    unsetenv("PANVK_KBASE_EXPERIMENT");
 
-   /* Default 1.4 exposes KHR/EXT_robustness2 + robustBufferAccess2 + nullDescriptor
-    * (robustImageAccess2 stays false). Under apiVersion1.3 rollback, nullDescriptor
-    * remains opt-in via PANVK_KBASE_EXPERIMENT=apiVersion1.3,nullDescriptor. */
+   /* Default 1.4 exposes KHR/EXT_robustness2 + robustBufferAccess2 +
+    * robustImageAccess2 + nullDescriptor. Under apiVersion1.3 rollback,
+    * nullDescriptor remains opt-in via PANVK_KBASE_EXPERIMENT=apiVersion1.3,nullDescriptor. */
    memset(&ext, 0, sizeof(ext));
    memset(&features, 0, sizeof(features));
    panvk_kbase_physical_device_capabilities(&ext, &features);
    assert(ext.KHR_robustness2 && ext.EXT_robustness2 &&
           features.nullDescriptor && features.robustBufferAccess2 &&
-          !features.robustImageAccess2);
+          features.robustImageAccess2);
 
    setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.3", 1);
    memset(&ext, 0, sizeof(ext));
@@ -759,7 +807,7 @@ test_policy(void)
    struct vk_features features10;
    panvk_kbase_physical_device_capabilities(&ext10, &features10);
    assert(props.apiVersion == VK_API_VERSION_1_0);
-   assert(props.maxTimelineSemaphoreValueDifference == UINT32_MAX);
+   assert(props.maxTimelineSemaphoreValueDifference == UINT64_MAX);
    assert(ext10.KHR_external_memory_fd && !ext10.KHR_maintenance3 &&
           !ext10.EXT_private_data);
    assert(!ext10.KHR_shader_draw_parameters && !ext10.KHR_16bit_storage &&
@@ -775,6 +823,24 @@ test_policy(void)
           !features10.synchronization2 && !features10.dynamicRendering &&
           !features10.vulkanMemoryModel && !features10.descriptorIndexing);
    unsetenv("PANVK_KBASE_EXPERIMENT");
+
+   /* WSI mode toggles: native is default; PANVK_KBASE_WSI_NATIVE=0 withdraws
+    * swapchain extensions and features; PANVK_KBASE_WSI_SW=1 opts into SW. */
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(!ext.KHR_swapchain && !ext.KHR_swapchain_maintenance1 &&
+          !ext.KHR_present_id && !features.presentId &&
+          !features.swapchainMaintenance1);
+   setenv("PANVK_KBASE_WSI_SW", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW);
+   setenv("PANVK_KBASE_WSI_NATIVE", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   unsetenv("PANVK_KBASE_WSI_SW");
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
 }
 
 int

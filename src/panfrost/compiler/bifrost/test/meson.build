@@ -10,6 +10,7 @@ test(
       'test-dual-texture.cpp',
       'test-lower-swizzle.cpp',
       'test-message-preload.cpp',
+      'test-opt-sink-alu-of-phi.cpp',
       'test-optimizer.cpp',
       'test-pack-formats.cpp',
       'test-packing.cpp',

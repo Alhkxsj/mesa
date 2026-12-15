@@ -272,7 +272,7 @@ pan_pack_blend_constant(enum pipe_format format, float cons)
     */
    unsigned chan_size = 0;
    for (unsigned i = 0; i < format_desc->nr_channels; i++)
-      chan_size = MAX2(format_desc->channel[0].size, chan_size);
+      chan_size = MAX2(format_desc->channel[i].size, chan_size);
 
    float factor = ((1 << chan_size) - 1) << (16 - chan_size);
 

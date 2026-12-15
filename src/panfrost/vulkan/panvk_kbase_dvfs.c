@@ -4,20 +4,36 @@
  */
 
 #include "panvk_kbase_dvfs.h"
+#include "panvk_kbase_power_proto.h"
+
+#include "pan_model.h"
 
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "util/log.h"
+#include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/timespec.h"
 
 #define KBASE_SYSFS_PATH_SIZE 512
 #define KBASE_FREQUENCY_LIST_SIZE 2048
@@ -333,4 +349,923 @@ invalid_option:
 write_failed:
    mesa_logw("kbase: PANVK_KBASE_DVFS=%s could not configure %s: %s", option,
              sysfs, strerror(errno));
+}
+
+/* -----------------------------------------------------------------------
+ * MediaTek Dimensity GPU / DDR power: client side of panvk-kbase-powerd.
+ *
+ * The driver never writes global GED / DCS / DVFSRC state itself. Each
+ * process holds one SOCK_SEQPACKET connection to the arbiter (the connection
+ * *is* the vote, so the kernel revokes it on any death, including SIGKILL)
+ * and streams demand samples (submit/present counters, frame-time EMA,
+ * profile cap). If the arbiter cannot be reached the driver falls back to
+ * the platform's own DVFS rather than writing sysfs unsupervised.
+ *
+ * Enabled by default on Dimensity flagship Mali-G720 (MT6989) and Mali-G925
+ * (MT6991); PANVK_KBASE_MTK_PROFILE=off or PANVK_KBASE_MTK_BOOST=0 disables.
+ * ----------------------------------------------------------------------- */
+#define KBASE_MTK_ANLAND_LOCK_DIR       "/run/anland-mobilegl"
+#define KBASE_MTK_ACTIVE_LOCK_NAME      ".panvk_mtk_active.lock"
+#define KBASE_MTK_ACTIVE_LOCK_FALLBACK  "/tmp/.panvk_mtk_active.lock"
+
+#define KBASE_POWER_POLL_MS             4u
+#define KBASE_POWER_SEND_MS             24u
+#define KBASE_POWER_IDLE_PARK_US        250000ull
+#define KBASE_POWER_CONNECT_TRIES       50
+#define KBASE_POWER_MAX_RESPAWNS        3
+#define KBASE_POWERD_NAME               "panvk-kbase-powerd"
+#define KBASE_DVFS_MAX_QUEUE_PROBES     16u
+
+struct panvk_kbase_dvfs_state {
+   struct panvk_kbase_dvfs_state *next;
+   pthread_mutex_t power_lock;
+   pthread_cond_t power_cond;
+   bool power_lock_init;
+   bool power_stop;
+
+   /* Registered CSF queue probes for real hardware busy accounting. */
+   pthread_mutex_t probe_lock;
+   bool probe_lock_init;
+   struct {
+      void *ctx;
+      panvk_kbase_dvfs_busy_fn is_busy;
+   } probes[KBASE_DVFS_MAX_QUEUE_PROBES];
+   unsigned nprobes;
+   uint64_t gpu_busy_us;
+   uint64_t gpu_wall_us;
+
+   /* Power arbiter client. */
+   bool arbiter_enabled;
+   pthread_t client_thread;
+   bool client_thread_started;
+   bool client_parked;        /* atomic: thread sleeps until next submit */
+   int sock;
+   unsigned respawns;
+   uint32_t profile;          /* enum panvk_power_profile */
+   uint32_t flags;            /* enum panvk_power_flags */
+   uint64_t submit_counter;   /* atomic */
+   uint64_t present_counter;  /* atomic */
+   uint64_t last_submit_ticks;
+   uint64_t last_present_ticks;
+   uint64_t ema_frame_us;
+   uint64_t notify_coalesce_ticks;
+
+   /* Optional mali power_policy=always_on idle hysteresis (default off). */
+   pthread_t power_thread;
+   bool power_thread_started;
+   bool power_always_on;
+   bool active_lock_held;
+   int active_lock_fd;
+   int64_t last_active_ns;
+   int64_t hysteresis_ns;
+   char active_lock_path[256];
+   char orig_power_policy[64];
+};
+
+static pthread_mutex_t g_dvfs_list_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct panvk_kbase_dvfs_state *g_dvfs_list_head = NULL;
+
+static void
+kbase_dvfs_list_add(struct panvk_kbase_dvfs_state *state)
+{
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   state->next = g_dvfs_list_head;
+   g_dvfs_list_head = state;
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+}
+
+static void
+kbase_dvfs_list_remove(struct panvk_kbase_dvfs_state *state)
+{
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   for (struct panvk_kbase_dvfs_state **pp = &g_dvfs_list_head; *pp;
+        pp = &(*pp)->next) {
+      if (*pp == state) {
+         *pp = state->next;
+         state->next = NULL;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+}
+
+static inline uint64_t
+kbase_dvfs_now_ticks(void)
+{
+#if defined(__aarch64__)
+   uint64_t cnt;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+   return cnt;
+#else
+   return (uint64_t)os_time_get_nano();
+#endif
+}
+
+static uint64_t
+kbase_dvfs_ticks_to_us(uint64_t ticks)
+{
+#if defined(__aarch64__)
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   if (freq > 0)
+      return (uint64_t)(((__uint128_t)ticks * 1000000ull) / freq);
+#endif
+   return ticks / 1000ull;
+}
+
+static uint64_t
+kbase_dvfs_us_to_ticks(uint64_t us)
+{
+#if defined(__aarch64__)
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   if (freq > 0)
+      return (uint64_t)(((__uint128_t)us * freq) / 1000000ull);
+#endif
+   return us * 1000ull;
+}
+
+/* ------------------------------------------------ arbiter connection */
+
+static int
+kbase_powerd_connect(void)
+{
+   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return -1;
+   struct sockaddr_un addr = { .sun_family = AF_UNIX };
+   const char *sock_name = getenv("PANVK_KBASE_POWERD_SOCKET");
+   if (!sock_name || !sock_name[0])
+      sock_name = PANVK_POWER_SOCKET_NAME;
+   size_t nlen = strlen(sock_name);
+   if (nlen >= sizeof(addr.sun_path) - 1)
+      nlen = sizeof(addr.sun_path) - 2;
+   memcpy(addr.sun_path + 1, sock_name, nlen);
+   socklen_t alen =
+      (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
+   if (connect(fd, (struct sockaddr *)&addr, alen) < 0) {
+      close(fd);
+      return -1;
+   }
+   return fd;
+}
+
+/* The arbiter ships next to the ICD (build tree and package alike);
+ * PANVK_KBASE_POWERD overrides the path. */
+static bool
+kbase_powerd_path(char *out, size_t size)
+{
+   const char *env = getenv("PANVK_KBASE_POWERD");
+   if (env && env[0]) {
+      snprintf(out, size, "%s", env);
+      return access(out, X_OK) == 0;
+   }
+
+   Dl_info info;
+   if (dladdr((void *)kbase_powerd_path, &info) && info.dli_fname) {
+      const char *slash = strrchr(info.dli_fname, '/');
+      if (slash) {
+         int n = snprintf(out, size, "%.*s/%s", (int)(slash - info.dli_fname),
+                          info.dli_fname, KBASE_POWERD_NAME);
+         if (n > 0 && (size_t)n < size && access(out, X_OK) == 0)
+            return true;
+      }
+   }
+
+   /* Fallback for standalone copied ICDs (e.g. validation release/current). */
+   static const char *const fallbacks[] = {
+      "/usr/lib/aarch64-linux-gnu/" KBASE_POWERD_NAME,
+      "/usr/local/lib/aarch64-linux-gnu/" KBASE_POWERD_NAME,
+      "/usr/libexec/" KBASE_POWERD_NAME,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fallbacks); i++) {
+      if (access(fallbacks[i], X_OK) == 0) {
+         snprintf(out, size, "%s", fallbacks[i]);
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+kbase_powerd_spawn(void)
+{
+   char path[PATH_MAX];
+   if (!kbase_powerd_path(path, sizeof(path))) {
+      mesa_logw("kbase: %s not found; leaving GPU/DDR DVFS to the platform",
+                KBASE_POWERD_NAME);
+      return false;
+   }
+
+   /* Clean environment: the arbiter is shared by every client and must not
+    * inherit LD_PRELOAD or other per-application state. */
+   const char *verbose = getenv("PANVK_KBASE_POWERD_VERBOSE");
+   const char *sock_name = getenv("PANVK_KBASE_POWERD_SOCKET");
+   char sock_env[160];
+   char *envp[4];
+   unsigned ei = 0;
+   envp[ei++] = (char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+   if (verbose && verbose[0])
+      envp[ei++] = (char *)"PANVK_KBASE_POWERD_VERBOSE=1";
+   if (sock_name && sock_name[0]) {
+      snprintf(sock_env, sizeof(sock_env), "PANVK_KBASE_POWERD_SOCKET=%s",
+               sock_name);
+      envp[ei++] = sock_env;
+   }
+   envp[ei] = NULL;
+   char *argv[] = { path, NULL };
+
+   posix_spawn_file_actions_t fa;
+   posix_spawnattr_t attr;
+   posix_spawn_file_actions_init(&fa);
+   posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+   posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+   posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+   posix_spawnattr_init(&attr);
+#ifdef POSIX_SPAWN_SETSID
+   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+#endif
+
+   pid_t pid;
+   int rc = posix_spawn(&pid, path, &fa, &attr, argv, envp);
+   bool ok = (rc == 0);
+   if (ok) {
+      /* The arbiter probes hardware, binds its name, forks to detach and exits
+       * the first process right away; reap it so we never leave a zombie. */
+      int st = 0;
+      pid_t w;
+      do {
+         w = waitpid(pid, &st, 0);
+      } while (w < 0 && errno == EINTR);
+      if (w > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0))
+         ok = false;
+   }
+   posix_spawnattr_destroy(&attr);
+   posix_spawn_file_actions_destroy(&fa);
+   return ok;
+}
+
+static bool
+kbase_powerd_ensure(struct panvk_kbase_dvfs_state *state)
+{
+   if (state->sock >= 0)
+      return true;
+
+   state->sock = kbase_powerd_connect();
+   if (state->sock >= 0)
+      return true;
+
+   if (state->respawns >= KBASE_POWER_MAX_RESPAWNS) {
+      /* Fail safe: never fall back to unsupervised sysfs writes. */
+      __atomic_store_n(&state->arbiter_enabled, false, __ATOMIC_RELEASE);
+      return false;
+   }
+   state->respawns++;
+   if (!kbase_powerd_spawn()) {
+      __atomic_store_n(&state->arbiter_enabled, false, __ATOMIC_RELEASE);
+      return false;
+   }
+   for (int i = 0; i < KBASE_POWER_CONNECT_TRIES; i++) {
+      state->sock = kbase_powerd_connect();
+      if (state->sock >= 0)
+         return true;
+      usleep(10000);
+   }
+   return false;
+}
+
+static bool
+kbase_dvfs_poll_queues(struct panvk_kbase_dvfs_state *state, bool *has_probes)
+{
+   bool busy = false;
+   pthread_mutex_lock(&state->probe_lock);
+   *has_probes = state->nprobes > 0;
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].is_busy(state->probes[i].ctx)) {
+         busy = true;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&state->probe_lock);
+   return busy;
+}
+
+static bool
+kbase_powerd_send(struct panvk_kbase_dvfs_state *state, uint64_t idle_us)
+{
+   if (!kbase_powerd_ensure(state))
+      return false;
+
+   struct panvk_power_sample s = {
+      .magic = PANVK_POWER_MAGIC,
+      .version = PANVK_POWER_VERSION,
+      .size = sizeof(s),
+      .pid = (uint32_t)getpid(),
+      .profile = state->profile,
+      .flags = state->flags,
+      .submits = __atomic_load_n(&state->submit_counter, __ATOMIC_RELAXED),
+      .presents = __atomic_load_n(&state->present_counter, __ATOMIC_RELAXED),
+      .frame_us_ema = __atomic_load_n(&state->ema_frame_us, __ATOMIC_RELAXED),
+      .idle_us = idle_us,
+      .gpu_busy_us = state->gpu_busy_us,
+      .gpu_wall_us = state->gpu_wall_us,
+   };
+   ssize_t sent = send(state->sock, &s, sizeof(s), MSG_NOSIGNAL | MSG_DONTWAIT);
+   if (sent == (ssize_t)sizeof(s))
+      return true;
+   if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+      return false;
+
+   /* Arbiter went away (its guardian restored the baseline). Reconnect, and
+    * respawn if needed, on the next sample. */
+   close(state->sock);
+   state->sock = -1;
+   return false;
+}
+
+static void *
+kbase_power_client_thread(void *arg)
+{
+   struct panvk_kbase_dvfs_state *state = arg;
+   uint64_t prev_poll_ticks = 0;
+   uint64_t last_send_ticks = 0;
+   uint64_t prev_submits = 0;
+   bool was_busy = false;
+
+   pthread_mutex_lock(&state->power_lock);
+   while (!state->power_stop &&
+          __atomic_load_n(&state->arbiter_enabled, __ATOMIC_ACQUIRE)) {
+      if (__atomic_load_n(&state->client_parked, __ATOMIC_ACQUIRE)) {
+         prev_poll_ticks = 0;
+         last_send_ticks = 0;
+         was_busy = true;
+         pthread_cond_wait(&state->power_cond, &state->power_lock);
+         continue;
+      }
+      pthread_mutex_unlock(&state->power_lock);
+
+      uint64_t last = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_RELAXED);
+      uint64_t cur_submits =
+         __atomic_load_n(&state->submit_counter, __ATOMIC_RELAXED);
+      uint64_t now_t = kbase_dvfs_now_ticks();
+      uint64_t idle_us =
+         (last != 0 && now_t > last) ? kbase_dvfs_ticks_to_us(now_t - last) : 0;
+
+      bool has_probes = false;
+      bool hw_busy = kbase_dvfs_poll_queues(state, &has_probes);
+      if (has_probes && prev_poll_ticks != 0 && now_t > prev_poll_ticks) {
+         uint64_t dt_us = kbase_dvfs_ticks_to_us(now_t - prev_poll_ticks);
+         if (dt_us > 100000ull)
+            dt_us = 100000ull;
+         state->gpu_wall_us += dt_us;
+         if (hw_busy) {
+            if (was_busy) {
+               state->gpu_busy_us += dt_us;
+            } else if (last > prev_poll_ticks && last < now_t) {
+               uint64_t active_us = kbase_dvfs_ticks_to_us(now_t - last);
+               state->gpu_busy_us += active_us < dt_us ? active_us : dt_us;
+            } else {
+               state->gpu_busy_us += dt_us / 2ull;
+            }
+         } else if (was_busy) {
+            state->gpu_busy_us += dt_us / 2ull;
+         } else if (cur_submits > prev_submits && last > prev_poll_ticks &&
+                    last <= now_t) {
+            uint64_t burst_us = kbase_dvfs_ticks_to_us(now_t - last) / 2ull;
+            state->gpu_busy_us += burst_us < dt_us ? burst_us : dt_us;
+         }
+      }
+      prev_poll_ticks = now_t;
+      prev_submits = cur_submits;
+      was_busy = hw_busy;
+
+      /* Long single compute/RT dispatches keep hardware busy without new submits. */
+      uint64_t report_idle_us = hw_busy ? 0 : idle_us;
+      bool need_send =
+         (last_send_ticks == 0) ||
+         (report_idle_us >= KBASE_POWER_IDLE_PARK_US) ||
+         (now_t > last_send_ticks &&
+          kbase_dvfs_ticks_to_us(now_t - last_send_ticks) >=
+             KBASE_POWER_SEND_MS * 1000ull);
+      bool sent = false;
+      if (need_send) {
+         sent = kbase_powerd_send(state, report_idle_us);
+         if (sent)
+            last_send_ticks = now_t;
+      }
+
+      pthread_mutex_lock(&state->power_lock);
+      if (sent && !hw_busy && report_idle_us >= KBASE_POWER_IDLE_PARK_US) {
+         /* The arbiter has dropped our vote; sleep until the next submit
+          * instead of waking every tick. Use SEQ_CST Dekker ordering against
+          * notify_active() so ARM64 cannot reorder store-parked past load-submit. */
+         __atomic_store_n(&state->client_parked, true, __ATOMIC_SEQ_CST);
+         last = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_SEQ_CST);
+         now_t = kbase_dvfs_now_ticks();
+         uint64_t recheck_us =
+            (last != 0 && now_t > last) ? kbase_dvfs_ticks_to_us(now_t - last) : 0;
+         if (recheck_us < KBASE_POWER_IDLE_PARK_US)
+            __atomic_store_n(&state->client_parked, false, __ATOMIC_SEQ_CST);
+         continue;
+      }
+
+      struct timespec ts;
+      timespec_from_nsec(&ts, (uint64_t)os_time_get_nano() +
+                                 KBASE_POWER_POLL_MS * 1000000ull);
+      pthread_cond_timedwait(&state->power_cond, &state->power_lock, &ts);
+   }
+   pthread_mutex_unlock(&state->power_lock);
+   return NULL;
+}
+
+/* ------------------------------------ power_policy hysteresis (opt-in) */
+
+static void
+kbase_resolve_active_lock_path(struct panvk_kbase_dvfs_state *state)
+{
+   const char *dir = getenv("PANVK_KBASE_LOCK_DIR");
+   if (!dir || !dir[0]) {
+      if (access(KBASE_MTK_ANLAND_LOCK_DIR, W_OK | X_OK) == 0)
+         dir = KBASE_MTK_ANLAND_LOCK_DIR;
+      else
+         dir = "/tmp";
+   }
+   snprintf(state->active_lock_path, sizeof(state->active_lock_path), "%s/%s",
+            dir, KBASE_MTK_ACTIVE_LOCK_NAME);
+}
+
+static int
+kbase_open_lockfile(const char *primary, const char *fallback)
+{
+   int fd = open(primary, O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
+   if (fd >= 0 || !strcmp(primary, fallback))
+      return fd;
+   return open(fallback, O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
+}
+
+static bool
+kbase_lock_acquire_shared(const char *primary, const char *fallback,
+                          int *fd_out, bool *held_out)
+{
+   if (*held_out)
+      return true;
+
+   int fd = kbase_open_lockfile(primary, fallback);
+   if (fd < 0)
+      return false;
+
+   int rc;
+   do {
+      rc = flock(fd, LOCK_SH);
+   } while (rc < 0 && errno == EINTR);
+
+   if (rc < 0) {
+      close(fd);
+      return false;
+   }
+
+   *fd_out = fd;
+   *held_out = true;
+   return true;
+}
+
+/* Returns an fd holding LOCK_EX if we were the last holder, -1 if others
+ * still hold the lock, -2 if the lock file is unavailable. */
+static int
+kbase_lock_release_and_probe_last(const char *primary, const char *fallback,
+                                  int *fd_ptr, bool *held_ptr)
+{
+   if (*held_ptr) {
+      if (*fd_ptr >= 0)
+         close(*fd_ptr);
+      *fd_ptr = -1;
+      *held_ptr = false;
+   }
+
+   int probe = kbase_open_lockfile(primary, fallback);
+   if (probe < 0)
+      return -2;
+
+   int rc;
+   do {
+      rc = flock(probe, LOCK_EX | LOCK_NB);
+   } while (rc < 0 && errno == EINTR);
+
+   if (rc == 0)
+      return probe;
+
+   close(probe);
+   return -1;
+}
+
+static bool
+kbase_read_active_power_policy(char *out, size_t out_size)
+{
+   char buf[128];
+   if (!kbase_sysfs_read("/sys/class/misc/mali0/device", "power_policy",
+                         buf, sizeof(buf)))
+      return false;
+
+   const char *lbr = strchr(buf, '[');
+   const char *rbr = lbr ? strchr(lbr + 1, ']') : NULL;
+   if (!lbr || !rbr || rbr <= lbr + 1)
+      return false;
+
+   size_t len = (size_t)(rbr - (lbr + 1));
+   if (len >= out_size)
+      len = out_size - 1;
+   memcpy(out, lbr + 1, len);
+   out[len] = '\0';
+   return true;
+}
+
+static void
+kbase_restore_power_policy_if_last(struct panvk_kbase_dvfs_state *state)
+{
+   int probe = kbase_lock_release_and_probe_last(
+      state->active_lock_path, KBASE_MTK_ACTIVE_LOCK_FALLBACK,
+      &state->active_lock_fd, &state->active_lock_held);
+
+   if (probe == -1)
+      return;
+
+   char restore[72];
+   snprintf(restore, sizeof(restore), "%s\n",
+            state->orig_power_policy[0] ? state->orig_power_policy
+                                        : "coarse_demand");
+   kbase_sysfs_write("/sys/class/misc/mali0/device", "power_policy", restore);
+
+   if (probe >= 0)
+      close(probe);
+}
+
+static void *
+kbase_power_hysteresis_thread(void *arg)
+{
+   struct panvk_kbase_dvfs_state *state = arg;
+
+   pthread_mutex_lock(&state->power_lock);
+   while (!state->power_stop) {
+      if (!state->power_always_on) {
+         pthread_cond_wait(&state->power_cond, &state->power_lock);
+         continue;
+      }
+
+      int64_t deadline_ns = state->last_active_ns + state->hysteresis_ns;
+      int64_t now = os_time_get_nano();
+      if (now >= deadline_ns) {
+         state->power_always_on = false;
+         kbase_restore_power_policy_if_last(state);
+         continue;
+      }
+
+      struct timespec ts;
+      timespec_from_nsec(&ts, (uint64_t)deadline_ns);
+      pthread_cond_timedwait(&state->power_cond, &state->power_lock, &ts);
+   }
+   pthread_mutex_unlock(&state->power_lock);
+   return NULL;
+}
+
+static void
+kbase_power_policy_touch(struct panvk_kbase_dvfs_state *state, int64_t now)
+{
+   state->last_active_ns = now;
+   if (state->power_always_on)
+      return;
+
+   kbase_lock_acquire_shared(state->active_lock_path,
+                             KBASE_MTK_ACTIVE_LOCK_FALLBACK,
+                             &state->active_lock_fd, &state->active_lock_held);
+
+   char cur_policy[64];
+   bool policy_ok = false;
+   if (kbase_read_active_power_policy(cur_policy, sizeof(cur_policy))) {
+      if (strcmp(cur_policy, "always_on") != 0) {
+         snprintf(state->orig_power_policy, sizeof(state->orig_power_policy),
+                  "%s", cur_policy);
+         policy_ok = kbase_sysfs_write("/sys/class/misc/mali0/device",
+                                       "power_policy", "always_on\n");
+      } else {
+         if (!state->orig_power_policy[0])
+            snprintf(state->orig_power_policy,
+                     sizeof(state->orig_power_policy), "%s", "coarse_demand");
+         policy_ok = true;
+      }
+   }
+
+   if (policy_ok) {
+      state->power_always_on = true;
+      if (!state->power_thread_started) {
+         if (pthread_create(&state->power_thread, NULL,
+                            kbase_power_hysteresis_thread, state) == 0) {
+            state->power_thread_started = true;
+         } else {
+            state->power_always_on = false;
+            kbase_restore_power_policy_if_last(state);
+         }
+      } else {
+         pthread_cond_broadcast(&state->power_cond);
+      }
+   } else if (state->active_lock_held) {
+      close(state->active_lock_fd);
+      state->active_lock_fd = -1;
+      state->active_lock_held = false;
+   }
+}
+
+/* --------------------------------------------------------- public API */
+
+static bool
+kbase_is_launcher_ui_process(void)
+{
+   char exe[512];
+   ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+   if (len <= 0)
+      return false;
+   exe[len] = '\0';
+   const char *base = strrchr(exe, '/');
+   base = base ? base + 1 : exe;
+   static const char *const names[] = {
+      "steam", "steamwebhelper", "gldriverquery", "vulkandriverquery",
+      "lxqt-panel", "pcmanfm-qt", "qterminal", "xfce4-panel", "xfwm4",
+      "openbox", "kwin_wayland", "plasmashell", "niri", "Xwayland", "Xorg",
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(names); i++)
+      if (!strcmp(base, names[i]))
+         return true;
+   return false;
+}
+
+struct panvk_kbase_dvfs_state *
+panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
+{
+   panvk_kbase_configure_dvfs(device_path);
+
+   const char *mtk_opt = getenv("PANVK_KBASE_MTK_BOOST");
+   const char *prof_opt = getenv("PANVK_KBASE_MTK_PROFILE");
+   const char *dvfs_opt = os_get_option("PANVK_KBASE_DVFS");
+   if ((mtk_opt && !strcmp(mtk_opt, "0")) ||
+       (prof_opt && !strcmp(prof_opt, "off")) ||
+       (dvfs_opt && !strcmp(dvfs_opt, "none")))
+      return NULL;
+
+   const bool forced =
+      (mtk_opt && !strcmp(mtk_opt, "1")) ||
+      (prof_opt && (!strcmp(prof_opt, "auto") || !strcmp(prof_opt, "balanced") ||
+                    !strcmp(prof_opt, "max")));
+   const bool supported_gpu =
+      prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0);
+   if (!forced && !supported_gpu)
+      return NULL;
+
+   /* Keep launcher UI / compositors / driver probes on platform DVFS. */
+   if (!forced && kbase_is_launcher_ui_process())
+      return NULL;
+
+   if (access("/proc/ged", F_OK) != 0 &&
+       access("/sys/kernel/ged/hal/custom_boost_gpu_freq", F_OK) != 0)
+      return NULL;
+
+   struct panvk_kbase_dvfs_state *state = calloc(1, sizeof(*state));
+   if (!state)
+      return NULL;
+
+   state->sock = -1;
+   state->active_lock_fd = -1;
+   kbase_resolve_active_lock_path(state);
+
+   state->profile = PANVK_POWER_PROFILE_AUTO;
+   if (prof_opt && !strcmp(prof_opt, "max"))
+      state->profile = PANVK_POWER_PROFILE_MAX;
+   else if (prof_opt && !strcmp(prof_opt, "balanced"))
+      state->profile = PANVK_POWER_PROFILE_BALANCED;
+
+   const char *ddr_opt = getenv("PANVK_KBASE_DDR_BOOST");
+   if (!ddr_opt || strcmp(ddr_opt, "0") != 0)
+      state->flags |= PANVK_POWER_FLAG_DDR;
+
+   const char *hyst_env = getenv("PANVK_KBASE_IDLE_HYSTERESIS_MS");
+   /* Default 0 on r44 single-CSG: live power_policy writes race MCU eviction
+    * (CS_FAULT 0x69). */
+   int64_t hyst_ms = 0;
+   if (hyst_env && hyst_env[0]) {
+      char *end = NULL;
+      long parsed = strtol(hyst_env, &end, 10);
+      if (end && *end == '\0' && parsed >= 0 && parsed <= 60000)
+         hyst_ms = parsed;
+   }
+   state->hysteresis_ns = hyst_ms * 1000000ll;
+
+   pthread_condattr_t cattr;
+   if (pthread_mutex_init(&state->power_lock, NULL) == 0) {
+      if (pthread_condattr_init(&cattr) == 0) {
+         pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+         if (pthread_cond_init(&state->power_cond, &cattr) == 0)
+            state->power_lock_init = true;
+         else
+            pthread_mutex_destroy(&state->power_lock);
+         pthread_condattr_destroy(&cattr);
+      } else {
+         pthread_mutex_destroy(&state->power_lock);
+      }
+   }
+   if (!state->power_lock_init) {
+      free(state);
+      return NULL;
+   }
+   if (pthread_mutex_init(&state->probe_lock, NULL) != 0) {
+      pthread_cond_destroy(&state->power_cond);
+      pthread_mutex_destroy(&state->power_lock);
+      free(state);
+      return NULL;
+   }
+   state->probe_lock_init = true;
+
+   state->arbiter_enabled = true;
+   state->client_parked = true;
+   state->notify_coalesce_ticks = kbase_dvfs_us_to_ticks(250ull);
+   kbase_dvfs_list_add(state);
+   return state;
+}
+
+void
+panvk_kbase_dvfs_register_queue(struct panvk_kbase_dvfs_state *state,
+                                void *queue_ctx,
+                                panvk_kbase_dvfs_busy_fn is_busy)
+{
+   if (!state || !queue_ctx || !is_busy || !state->probe_lock_init)
+      return;
+   pthread_mutex_lock(&state->probe_lock);
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].ctx == queue_ctx) {
+         state->probes[i].is_busy = is_busy;
+         pthread_mutex_unlock(&state->probe_lock);
+         return;
+      }
+   }
+   if (state->nprobes < KBASE_DVFS_MAX_QUEUE_PROBES) {
+      state->probes[state->nprobes].ctx = queue_ctx;
+      state->probes[state->nprobes].is_busy = is_busy;
+      state->nprobes++;
+   }
+   pthread_mutex_unlock(&state->probe_lock);
+}
+
+void
+panvk_kbase_dvfs_unregister_queue(struct panvk_kbase_dvfs_state *state,
+                                  void *queue_ctx)
+{
+   if (!state || !queue_ctx || !state->probe_lock_init)
+      return;
+   pthread_mutex_lock(&state->probe_lock);
+   for (unsigned i = 0; i < state->nprobes; i++) {
+      if (state->probes[i].ctx == queue_ctx) {
+         state->probes[i] = state->probes[--state->nprobes];
+         break;
+      }
+   }
+   pthread_mutex_unlock(&state->probe_lock);
+}
+
+void
+panvk_kbase_dvfs_notify_present(struct panvk_kbase_dvfs_state *state)
+{
+   if (!state)
+      return;
+
+   uint64_t now = kbase_dvfs_now_ticks();
+   uint64_t prev =
+      __atomic_exchange_n(&state->last_present_ticks, now, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&state->present_counter, 1, __ATOMIC_RELAXED);
+   if (prev != 0 && now > prev) {
+      uint64_t dt_us = kbase_dvfs_ticks_to_us(now - prev);
+      if (dt_us >= 500ull && dt_us <= 250000ull) {
+         uint64_t old = __atomic_load_n(&state->ema_frame_us, __ATOMIC_RELAXED);
+         uint64_t ema = old == 0 ? dt_us : (old * 7ull + dt_us) / 8ull;
+         __atomic_store_n(&state->ema_frame_us, ema, __ATOMIC_RELAXED);
+      }
+   }
+}
+
+void
+panvk_kbase_dvfs_notify_active(struct panvk_kbase_dvfs_state *state)
+{
+   if (!state)
+      return;
+
+   __atomic_fetch_add(&state->submit_counter, 1, __ATOMIC_RELAXED);
+   uint64_t now = kbase_dvfs_now_ticks();
+   uint64_t prev = __atomic_load_n(&state->last_submit_ticks, __ATOMIC_RELAXED);
+   /* Coalesce ARM64 SEQ_CST Dekker barriers when already active and unparked.
+    * 250 us is 1/1000th of KBASE_POWER_IDLE_PARK_US (250 ms), so the client
+    * thread cannot transition to parked while last_submit_ticks is this fresh. */
+   if (likely(state->hysteresis_ns == 0 &&
+              !__atomic_load_n(&state->client_parked, __ATOMIC_RELAXED) &&
+              prev != 0 && now >= prev &&
+              (now - prev) < state->notify_coalesce_ticks))
+      return;
+
+   __atomic_store_n(&state->last_submit_ticks, now, __ATOMIC_SEQ_CST);
+
+   /* Hot path: SEQ_CST pair prevents missed wakeup on ARM64 when client_thread
+    * transitions to parked concurrently. */
+   bool wake = __atomic_load_n(&state->arbiter_enabled, __ATOMIC_RELAXED) &&
+               __atomic_load_n(&state->client_parked, __ATOMIC_SEQ_CST);
+   if (likely(!wake && state->hysteresis_ns == 0))
+      return;
+
+   pthread_mutex_lock(&state->power_lock);
+   if (!state->power_stop) {
+      if (wake) {
+         __atomic_store_n(&state->client_parked, false, __ATOMIC_RELEASE);
+         if (!state->client_thread_started) {
+            if (pthread_create(&state->client_thread, NULL,
+                               kbase_power_client_thread, state) == 0)
+               state->client_thread_started = true;
+            else
+               __atomic_store_n(&state->arbiter_enabled, false,
+                                __ATOMIC_RELEASE);
+         } else {
+            pthread_cond_broadcast(&state->power_cond);
+         }
+      }
+      if (state->hysteresis_ns > 0)
+         kbase_power_policy_touch(state, os_time_get_nano());
+   }
+   pthread_mutex_unlock(&state->power_lock);
+}
+
+static void
+kbase_dvfs_stop(struct panvk_kbase_dvfs_state *state, bool join)
+{
+   if (!state->power_lock_init)
+      return;
+
+   bool locked = join ? pthread_mutex_lock(&state->power_lock) == 0
+                      : pthread_mutex_trylock(&state->power_lock) == 0;
+   if (locked) {
+      state->power_stop = true;
+      pthread_cond_broadcast(&state->power_cond);
+   }
+   bool join_client = state->client_thread_started;
+   bool join_power = state->power_thread_started;
+   if (locked)
+      pthread_mutex_unlock(&state->power_lock);
+
+   if (join) {
+      if (join_client)
+         pthread_join(state->client_thread, NULL);
+      if (join_power)
+         pthread_join(state->power_thread, NULL);
+      state->client_thread_started = false;
+      state->power_thread_started = false;
+   }
+
+   if ((join || locked) && (state->power_always_on || state->active_lock_held)) {
+      state->power_always_on = false;
+      kbase_restore_power_policy_if_last(state);
+   }
+
+   /* Closing the connection revokes our vote; the arbiter re-aggregates
+    * immediately. A process that dies without reaching this point gets the
+    * same effect from the kernel closing the socket. */
+   if (join && state->sock >= 0) {
+      close(state->sock);
+      state->sock = -1;
+   }
+}
+
+__attribute__((destructor)) static void
+panvk_kbase_dvfs_process_cleanup(void)
+{
+   /* Apps that exit without vkDestroyInstance(): only the opt-in
+    * power_policy needs explicit cleanup, arbiter votes die with the
+    * process. Never block in exit(). */
+   pthread_mutex_lock(&g_dvfs_list_lock);
+   struct panvk_kbase_dvfs_state *head = g_dvfs_list_head;
+   g_dvfs_list_head = NULL;
+   pthread_mutex_unlock(&g_dvfs_list_lock);
+
+   for (; head; head = head->next)
+      kbase_dvfs_stop(head, false);
+}
+
+void
+panvk_kbase_dvfs_destroy(struct panvk_kbase_dvfs_state *state)
+{
+   if (!state)
+      return;
+
+   kbase_dvfs_list_remove(state);
+   kbase_dvfs_stop(state, true);
+   if (state->probe_lock_init)
+      pthread_mutex_destroy(&state->probe_lock);
+   if (state->power_lock_init) {
+      pthread_cond_destroy(&state->power_cond);
+      pthread_mutex_destroy(&state->power_lock);
+   }
+   if (state->sock >= 0)
+      close(state->sock);
+   free(state);
 }

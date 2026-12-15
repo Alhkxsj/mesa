@@ -75,9 +75,12 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
  * points to 0.
  */
 static void
-flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
+flush_sync_points(struct panvk_cmd_buffer *cmdbuf, uint8_t subqueue_mask)
 {
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      if (!(subqueue_mask & BITFIELD_BIT(i)))
+         continue;
+
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
 
       if (!cs_is_valid(b)) {
@@ -112,8 +115,12 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
 
    cs_wait_slots(b, dev->csf.sb.all_mask);
 
-   /* save CS error if non-zero */
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+   /* save CS error if non-zero (Panthor reads subq_ctx->last_error in
+    * gpu_queue_check_status(); kbase checks kbase_csf_context_status_fast()
+    * and ring cs_error_barrier(), never reading last_error, so skip the
+    * blocking pointer-chased cs_flush_loads() stall on kbase). */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !panvk_device_uses_kbase(dev)) {
       struct cs_index sync_addr = cs_scratch_reg64(b, 0);
       struct cs_index error = cs_scratch_reg32(b, 2);
 
@@ -248,6 +255,8 @@ VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
 
    const bool has_timestamp_queries =
       cmdbuf->state.contains_timestamp_queries;
@@ -281,16 +290,46 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
          work_subqueues |= BITFIELD_BIT(i);
    }
    cmdbuf->state.work_subqueues = work_subqueues;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
+      cmdbuf->state.final_sync_points[i] = cmdbuf->state.cs[i].relative_sync_point;
 
-   flush_sync_points(cmdbuf);
+   const bool is_secondary =
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   /* On primary kbase command buffers with at least one active subqueue, leave
+    * completely idle subqueues (e.g. COMPUTE on pure-graphics frames) empty
+    * instead of emitting register-only progress_seqno updates + ringing their
+    * CSF doorbell. kbase_compute_submit_immediate() accumulates final_sync_points
+    * on the CPU and flushes them in the ring prologue before the idle subqueue's
+    * next real stream executes. */
+   const bool defer_idle_subqueues =
+      kbase_compute && !is_secondary && work_subqueues != 0 &&
+      !PANVK_DEBUG(ALIAS_WRITEBACK) && !PANVK_DEBUG(ALIAS_GEOMETRY);
+
+   flush_sync_points(cmdbuf,
+                     defer_idle_subqueues
+                        ? work_subqueues
+                        : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   /* Secondary command buffers run inline via cs_call inside a primary; never
+    * drain L2+LSC mid-frame at secondary end. On kbase with submit batching,
+    * cs_pool/desc_pool are ACE-Lite IO_COHERENT and a single submit-end CLEAN
+    * is emitted in the ring epilogue right before seqno publication. */
+   const bool defer_clean_to_submit =
+      is_secondary || (kbase_compute && PANVK_PERF(KBASE_SUBMIT_BATCH));
    const bool skip_vt_clean =
       kbase_compute &&
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       (work_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
       !cmdbuf->state.gfx.render.suspended &&
+      !cmdbuf->state.vt_writes_global &&
+      !cmdbuf->state.vt_has_unwaited_writes &&
+      !cmdbuf->state.contains_timestamp_queries &&
+      !cmdbuf->state.uses_poly_heap &&
+      !u_trace_has_points(&cmdbuf->utrace.uts[PANVK_SUBQUEUE_VERTEX_TILER]) &&
+      !PANVK_DEBUG(DUMP) &&
       !dev->vk.enabled_features.vertexPipelineStoresAndAtomics;
+   cmdbuf->state.skip_vt_clean = skip_vt_clean;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
@@ -299,6 +338,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
       } else if (kbase_compute && !(work_subqueues & BITFIELD_BIT(i))) {
+         if (defer_idle_subqueues) {
+            /* Subqueue was 100% empty before flush_sync_points() and skipped
+             * above: keep root_chunk empty so submit skips ringing its doorbell. */
+            continue;
+         }
          /* A subqueue with no work before flush_sync_points() either is
           * completely empty or contains only register-only progress_seqno
           * updates (ADD_IMM64), so it never needs a full L2+LSC cache clean.
@@ -308,10 +352,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
              b->root_chunk.size != 0 || b->cur_chunk.pos != 0)
             cs_end(b);
          else
-            finish_cs(cmdbuf, i, false);
+            finish_cs(cmdbuf, i, defer_clean_to_submit);
       } else {
          finish_cs(cmdbuf, i,
-                   i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean);
+                   defer_clean_to_submit ||
+                      (i == PANVK_SUBQUEUE_VERTEX_TILER && skip_vt_clean));
       }
    }
 
@@ -322,30 +367,56 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 }
 
 static void
-add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
-                         VkPipelineStageFlags2 src_stages,
-                         VkPipelineStageFlags2 dst_stages)
+panvk_cs_barrier_sync_activity(struct panvk_cmd_buffer *cmdbuf)
 {
-   /* convert stages to subqueues */
-   uint32_t src_subqueues = 0;
-   uint32_t dst_subqueues = 0;
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      const VkPipelineStageFlags2 subqueue_stages = panvk_get_subqueue_stages(i);
-      if (src_stages & subqueue_stages)
-         src_subqueues |= BITFIELD_BIT(i);
-      if (dst_stages & subqueue_stages)
-         dst_subqueues |= BITFIELD_BIT(i);
-   }
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool vt_can_write =
+      dev->vk.enabled_features.vertexPipelineStoresAndAtomics;
 
+   for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
+      struct panvk_cs_state *cs_state = &cmdbuf->state.cs[s];
+      struct cs_builder *b = &cs_state->builder;
+
+      if (b->cur_chunk.buffer.cpu != cs_state->last_barrier_chunk ||
+          b->cur_chunk.pos != cs_state->last_barrier_pos ||
+          b->blocks.stack != NULL) {
+         for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++)
+            cmdbuf->state.barrier_unsynced_src[d] |= BITFIELD_BIT(s);
+
+         if (s != PANVK_SUBQUEUE_VERTEX_TILER || vt_can_write) {
+            cmdbuf->state.barrier_ro_l1_dirty =
+               BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+            cmdbuf->state.barrier_push_ubo_dirty =
+               BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+         }
+      }
+   }
+}
+
+static void
+add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                         uint32_t src_subqueues, uint32_t dst_subqueues,
+                         VkPipelineStageFlags2 src_stages,
+                         VkPipelineStageFlags2 dst_stages,
+                         const uint8_t *unsynced_src,
+                         uint32_t *waited_srcs_out)
+{
    const bool dst_host = dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
 
    /* nothing to wait */
-   if (!src_subqueues || (!dst_subqueues && !dst_host))
+   if (!src_subqueues || (!dst_subqueues && !dst_host)) {
+      if (waited_srcs_out)
+         *waited_srcs_out = 0;
       return;
+   }
+
+   uint32_t waited_srcs = dst_host ? src_subqueues : 0;
 
    u_foreach_bit(i, dst_subqueues) {
       /* each dst subqueue should wait for all src subqueues */
       uint32_t wait_mask = src_subqueues;
+      if (unsynced_src)
+         wait_mask &= unsynced_src[i];
 
       switch (i) {
       case PANVK_SUBQUEUE_VERTEX_TILER:
@@ -368,24 +439,43 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
       }
 
       wait_masks[i] |= wait_mask;
+      waited_srcs |= wait_mask;
    }
 
-   /* The host does not wait for src subqueues.  All src subqueues should
-    * self-wait instead.
-    *
-    * Also, our callers currently expect src subqueues to self-wait when there
-    * are dst subqueues.  Until that changes, make all src subqueues self-wait.
+   /* Even though FRAGMENT skips an explicit sync_wait on VERTEX_TILER (due to
+    * implicit tiler->fragment ordering per render pass), VERTEX_TILER must
+    * still self-wait when it is a real producer so a prior pass's vertex/tiler
+    * jobs finish before the next pass's tiler job begins.
     */
-   if (dst_host || dst_subqueues) {
-      u_foreach_bit(i, src_subqueues)
-         wait_masks[i] |= BITFIELD_BIT(i);
-   }
+   uint32_t frag_src_mask = src_subqueues;
+   if (unsynced_src)
+      frag_src_mask &= unsynced_src[PANVK_SUBQUEUE_FRAGMENT];
+   if ((dst_subqueues & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
+       (frag_src_mask & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) &&
+       (src_stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_VERTEX_TILER)) !=
+          VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+      waited_srcs |= BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+
+   /* The host does not wait for src subqueues; waited src subqueues self-wait
+    * before signaling sync objects or completing for host visibility.
+    */
+   u_foreach_bit(i, waited_srcs)
+      wait_masks[i] |= BITFIELD_BIT(i);
+
+   if (waited_srcs_out)
+      *waited_srcs_out = waited_srcs;
 }
 
 static void
-add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
-                      VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
+collect_subqueue_cache_flushes(struct panvk_cmd_buffer *cmdbuf,
+                               struct panvk_cs_deps *deps,
+                               const uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                               uint32_t src_subqueues, uint32_t dst_subqueues,
+                               struct panvk_sync_scope src,
+                               struct panvk_sync_scope dst,
+                               bool prune_idle)
 {
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    /* Note on the cache organization:
     *
     * - L2 cache is unified, so all changes to this cache are automatically
@@ -406,56 +496,137 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
     * - A visibility operation from the device domain to device accesses that
     *   are coherent with L2/LS is nop.
     * - A visibility operation from the device domain to device accesses that
-    *   are incoherent with L2/LS invalidates the other RO L1 caches.
-    * - A host-to-device domain operation invalidates all caches.
-    * - A device-to-host domain operation flushes L2/LS.
+    *   are incoherent with L2/LS invalidates the other RO L1 caches on the
+    *   participating subqueues only (avoiding redundant flushes and waking
+    *   idle subqueues such as COMPUTE on pure graphics barriers).
+    * - A host-to-device domain operation invalidates all caches on consuming
+    *   dst subqueues.
+    * - A device-to-host domain operation flushes L2/LS on producing src
+    *   subqueues.
     */
    const VkAccessFlags2 ro_l1_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
 
-   /* visibility op */
-   if (dst_access & ro_l1_access)
-      cache_flush->others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
-
-   /* host-to-device domain op */
-   if (src_access & VK_ACCESS_2_HOST_WRITE_BIT) {
-      cache_flush->l2 |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
-      cache_flush->lsc |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
-      cache_flush->others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+   /* host-to-device domain op: only consuming GPU subqueues need invalidation */
+   if ((src.access & VK_ACCESS_2_HOST_WRITE_BIT) && dst_subqueues) {
+      u_foreach_bit(i, dst_subqueues) {
+         deps->src[i].cache_flush.l2 |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
+         deps->src[i].cache_flush.lsc |= MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE;
+         deps->src[i].cache_flush.others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+      }
    }
 
-   /* device-to-host domain op */
-   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) {
-      cache_flush->l2 |= MALI_CS_FLUSH_MODE_CLEAN;
-      cache_flush->lsc |= MALI_CS_FLUSH_MODE_CLEAN;
+   /* device-to-host domain op: only producing GPU subqueues need L2/LSC clean */
+   if ((dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
+       src_subqueues) {
+      u_foreach_bit(i, src_subqueues) {
+         deps->src[i].cache_flush.l2 |= MALI_CS_FLUSH_MODE_CLEAN;
+         deps->src[i].cache_flush.lsc |= MALI_CS_FLUSH_MODE_CLEAN;
+      }
+   }
+
+   /* visibility op for non-coherent RO L1 caches: filter per consumer subqueue
+    * against its actual dst stages rather than blindly across all subqueues.
+    */
+   if (dst.access & ro_l1_access) {
+      uint32_t ro_dst_subqueues = 0;
+      u_foreach_bit(i, dst_subqueues) {
+         const VkPipelineStageFlags2 sq_dst_stages =
+            dst.stages & panvk_get_subqueue_stages(i);
+         const VkAccessFlags2 sq_dst_access =
+            vk_filter_dst_access_flags2(sq_dst_stages, dst.access);
+         if (sq_dst_access & ro_l1_access)
+            ro_dst_subqueues |= BITFIELD_BIT(i);
+      }
+
+      if (prune_idle)
+         ro_dst_subqueues &= cmdbuf->state.barrier_ro_l1_dirty;
+
+      if (ro_dst_subqueues) {
+         if (!src_subqueues) {
+            u_foreach_bit(i, ro_dst_subqueues)
+               deps->src[i].cache_flush.others |=
+                  MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+         } else {
+            uint32_t flush_src_subqueues = src_subqueues;
+            /* When vertexPipelineStoresAndAtomics is disabled, VERTEX_TILER
+             * never writes to Vulkan memory (XFB runs on COMPUTE). If another
+             * producing subqueue already flushes RO L1 and every consuming
+             * subqueue waits on it, omit the redundant flush on VERTEX_TILER. */
+            if (!dev->vk.enabled_features.vertexPipelineStoresAndAtomics &&
+                (flush_src_subqueues &
+                 ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER))) {
+               uint32_t writer_srcs =
+                  flush_src_subqueues &
+                  ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+               bool all_wait_on_writers = true;
+               u_foreach_bit(d, ro_dst_subqueues) {
+                  if ((wait_masks[d] & writer_srcs) != writer_srcs) {
+                     all_wait_on_writers = false;
+                     break;
+                  }
+               }
+               if (all_wait_on_writers)
+                  flush_src_subqueues = writer_srcs;
+            }
+
+            u_foreach_bit(s, flush_src_subqueues)
+               deps->src[s].cache_flush.others |=
+                  MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+
+            /* If a consuming subqueue skips an explicit wait on any source
+             * subqueue (e.g. BY_REGION intra-RP barrier or FRAGMENT omitting
+             * explicit sync_wait on VERTEX_TILER), also invalidate on dst so
+             * the visibility op is guaranteed to execute before dst reads.
+             */
+            u_foreach_bit(d, ro_dst_subqueues) {
+               if ((wait_masks[d] & flush_src_subqueues) != flush_src_subqueues)
+                  deps->src[d].cache_flush.others |=
+                     MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+            }
+         }
+      }
    }
 }
 
 static void
-collect_cache_flush_info(enum panvk_subqueue_id subqueue,
-                         struct panvk_cache_flush_info *cache_flush,
-                         VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
-{
-   /* limit access to the subqueue and host */
-   const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
-   src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
-   dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
-
-   add_memory_dependency(cache_flush, src_access, dst_access);
-}
-
-static void
-collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
-                struct panvk_sync_scope src, struct panvk_sync_scope dst,
-                struct panvk_cs_deps *deps)
+collect_cs_deps_masked(struct panvk_cmd_buffer *cmdbuf,
+                       const VkDependencyInfo *info,
+                       struct panvk_sync_scope src, struct panvk_sync_scope dst,
+                       uint32_t src_sq_mask, uint32_t dst_sq_mask,
+                       struct panvk_cs_deps *deps, bool prune_idle)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_masks[PANVK_SUBQUEUE_COUNT] = {0};
-   add_execution_dependency(wait_masks, src.stages, dst.stages);
+   uint32_t src_subqueues = 0;
+   uint32_t dst_subqueues = 0;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      const VkPipelineStageFlags2 sq_stages = panvk_get_subqueue_stages(i);
+      if (src.stages & sq_stages)
+         src_subqueues |= BITFIELD_BIT(i);
+      if (dst.stages & sq_stages)
+         dst_subqueues |= BITFIELD_BIT(i);
+   }
+   src_subqueues &= src_sq_mask;
+   dst_subqueues &= dst_sq_mask;
+
+   const bool has_host_op =
+      (src.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+      (dst.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+      (src.access & VK_ACCESS_2_HOST_WRITE_BIT) ||
+      (dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT));
+   const bool can_prune = prune_idle && !has_host_op;
+
+   uint32_t waited_srcs = 0;
+   add_execution_dependency(wait_masks, src_subqueues, dst_subqueues,
+                            src.stages, dst.stages,
+                            can_prune ? cmdbuf->state.barrier_unsynced_src : NULL,
+                            &waited_srcs);
 
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf)) {
       if (info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) {
@@ -495,11 +666,62 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
-                               dst.access);
-
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
    }
+
+   const uint32_t effective_src_subqueues =
+      can_prune ? waited_srcs : src_subqueues;
+
+   collect_subqueue_cache_flushes(cmdbuf, deps, wait_masks,
+                                  effective_src_subqueues, dst_subqueues,
+                                  src, dst, can_prune);
+
+   if (dst.access & VK_ACCESS_2_UNIFORM_READ_BIT) {
+      if ((dst.stages & (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT)) &&
+          (!can_prune ||
+           (cmdbuf->state.barrier_push_ubo_dirty &
+            BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER))))
+         deps->dirty_vs_push_ubo = true;
+      if ((dst.stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+          (!can_prune ||
+           (cmdbuf->state.barrier_push_ubo_dirty &
+            BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT))))
+         deps->dirty_fs_push_ubo = true;
+      if ((dst.stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
+          (!can_prune ||
+           (cmdbuf->state.barrier_push_ubo_dirty &
+            BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE))))
+         deps->dirty_cs_push_ubo = true;
+   }
+}
+
+static void
+collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
+                struct panvk_sync_scope src, struct panvk_sync_scope dst,
+                struct panvk_cs_deps *deps, bool prune_idle)
+{
+   collect_cs_deps_masked(cmdbuf, info, src, dst, ~0u, ~0u, deps, prune_idle);
+}
+
+static inline uint32_t
+buffer_barrier_subqueue_mask(const struct panvk_sync_scope *scope)
+{
+   /* Buffer TRANSFER_WRITE ops (CmdCopyBuffer, CmdUpdateBuffer, CmdFillBuffer,
+    * CmdCopyImageToBuffer) execute strictly on COMPUTE, never FRAGMENT. Only
+    * AFBC CmdCopyBufferToImage reads a buffer on FRAGMENT (TRANSFER_READ).
+    * Stripping FRAGMENT on pure buffer TRANSFER_WRITE scopes avoids false
+    * FRAGMENT -> VERTEX_TILER stalls that break TBDR overlap. */
+   const VkPipelineStageFlags2 transfer_expanded =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   if (scope->stages && !(scope->stages & ~transfer_expanded) &&
+       (scope->access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
+       !(scope->access & VK_ACCESS_2_TRANSFER_READ_BIT))
+      return ~BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
+   return ~0u;
 }
 
 static void
@@ -548,11 +770,12 @@ normalize_dependency(struct panvk_sync_scope *src,
    dst->access = vk_filter_dst_access_flags2(dst->stages, dst->access);
 }
 
-void
-panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
-                            const VkDependencyInfo *in,
-                            struct panvk_cs_deps *out,
-                            bool is_set_event)
+static void
+add_cs_deps_ex(struct panvk_cmd_buffer *cmdbuf,
+               const VkDependencyInfo *in,
+               struct panvk_cs_deps *out,
+               bool is_set_event,
+               bool prune_idle)
 {
    bool is_asymmetric_event =
       is_set_event &&
@@ -576,7 +799,7 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
       normalize_dependency(&src, &dst, VK_QUEUE_FAMILY_IGNORED,
                            VK_QUEUE_FAMILY_IGNORED);
 
-      collect_cs_deps(cmdbuf, in, src, dst, out);
+      collect_cs_deps(cmdbuf, in, src, dst, out, prune_idle);
    }
 
    for (uint32_t i = 0; i < in->bufferMemoryBarrierCount; i++) {
@@ -586,7 +809,10 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
       normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
                            barrier->dstQueueFamilyIndex);
 
-      collect_cs_deps(cmdbuf, in, src, dst, out);
+      collect_cs_deps_masked(cmdbuf, in, src, dst,
+                             buffer_barrier_subqueue_mask(&src),
+                             buffer_barrier_subqueue_mask(&dst),
+                             out, prune_idle);
    }
 
    for (uint32_t i = 0; i < in->imageMemoryBarrierCount; i++) {
@@ -596,8 +822,17 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
       normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
                            barrier->dstQueueFamilyIndex);
 
-      collect_cs_deps(cmdbuf, in, src, dst, out);
+      collect_cs_deps(cmdbuf, in, src, dst, out, prune_idle);
    }
+}
+
+void
+panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
+                            const VkDependencyInfo *in,
+                            struct panvk_cs_deps *out,
+                            bool is_set_event)
+{
+   add_cs_deps_ex(cmdbuf, in, out, is_set_event, false);
 }
 
 static void
@@ -658,6 +893,11 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
                 dev->csf.sb.all_iters_mask) {
             cmdbuf->state.gfx.frag_written =
                (struct panvk_frag_written){.valid = true};
+         } else if (i == PANVK_SUBQUEUE_COMPUTE &&
+                    (deps.src[i].wait_sb_mask & dev->csf.sb.all_iters_mask) ==
+                       dev->csf.sb.all_iters_mask) {
+            if (cmdbuf->state.compute.wls_cache.epoch < UINT32_MAX - 1)
+               cmdbuf->state.compute.wls_cache.epoch++;
          }
       }
 
@@ -723,12 +963,109 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       panvk_per_arch(panvk_instr_end_work)(
          i, cmdbuf, PANVK_INSTR_WORK_TYPE_BARRIER, &info);
    }
+
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      const uint32_t all_iters = dev->csf.sb.all_iters_mask;
+      const bool outside_rp =
+         !cmdbuf->state.gfx.render.tiler && !inherits_render_ctx(cmdbuf);
+
+      for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
+         const bool drained =
+            (deps.src[s].wait_sb_mask & all_iters) == all_iters;
+         const bool flushed_ro =
+            (deps.src[s].cache_flush.others &
+             MALI_CS_OTHER_FLUSH_MODE_INVALIDATE) != 0;
+
+         if (drained) {
+            cmdbuf->state.barrier_unsynced_src[s] &= ~BITFIELD_BIT(s);
+            if (s == PANVK_SUBQUEUE_VERTEX_TILER && outside_rp) {
+               /* Outside a render pass, any subsequent FRAGMENT job belongs to
+                * a future render pass whose tiler job runs after this VT wait. */
+               cmdbuf->state.barrier_unsynced_src[PANVK_SUBQUEUE_FRAGMENT] &=
+                  ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+            }
+            for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++) {
+               if (d != s && !deps.dst[d].conditional &&
+                   (deps.dst[d].wait_subqueue_mask & BITFIELD_BIT(s))) {
+                  cmdbuf->state.barrier_unsynced_src[d] &= ~BITFIELD_BIT(s);
+               }
+            }
+         }
+
+         if (flushed_ro) {
+            cmdbuf->state.barrier_ro_l1_dirty &= ~BITFIELD_BIT(s);
+            for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++) {
+               if (d != s && !deps.dst[d].conditional &&
+                   (deps.dst[d].wait_subqueue_mask & BITFIELD_BIT(s))) {
+                  cmdbuf->state.barrier_ro_l1_dirty &= ~BITFIELD_BIT(d);
+               }
+            }
+         }
+      }
+
+      /* Snapshot cursors AFTER barrier instructions so barrier ops themselves
+       * are not mistaken for new GPU work by subsequent barriers. */
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
+         cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
+         cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+      }
+   }
 }
 
 void
 panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_cs_deps deps)
 {
+   /* Only refresh CSF FAU-pushed UBOs when the barrier makes UBO backing
+    * memory visible to the corresponding shader stage (UNIFORM_READ_BIT,
+    * which vk_filter_dst_access_flags2 also expands from MEMORY_READ_BIT).
+    */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      if (deps.dirty_vs_push_ubo)
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      if (deps.dirty_fs_push_ubo)
+         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+      if (deps.dirty_cs_push_ubo)
+         compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+   } else {
+      if (deps.dirty_vs_push_ubo) {
+         const struct panvk_shader_variant *vs = NULL;
+         if (cmdbuf->state.gfx.gs.shader)
+            vs = panvk_shader_gs_rast_variant(cmdbuf->state.gfx.gs.shader);
+         else if (cmdbuf->state.gfx.tes.shader)
+            vs = panvk_shader_tes_hw_variant(cmdbuf->state.gfx.tes.shader);
+         else if (cmdbuf->state.gfx.vs.shader)
+            vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+         if (vs && vs->fau.push_ubo_count > 0)
+            gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+         cmdbuf->state.barrier_push_ubo_dirty &=
+            ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      }
+
+      if (deps.dirty_fs_push_ubo) {
+         const struct panvk_shader *fs_sh = cmdbuf->state.gfx.fs.shader;
+         if (fs_sh) {
+            const struct panvk_shader_variant *fs = panvk_shader_hw_variant(fs_sh);
+            if (fs && fs->fau.push_ubo_count > 0)
+               gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+         }
+         cmdbuf->state.barrier_push_ubo_dirty &=
+            ~BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
+      }
+
+      if (deps.dirty_cs_push_ubo) {
+         if (cmdbuf->state.compute.shader) {
+            const struct panvk_shader_variant *cs =
+               panvk_shader_only_variant(cmdbuf->state.compute.shader);
+            if (cs && cs->fau.push_ubo_count > 0)
+               compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+         }
+         cmdbuf->state.barrier_push_ubo_dirty &=
+            ~BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+      }
+   }
+
    /* Execute CRC invalidation after all source work and before releasing any
     * destination subqueue. One subqueue performs the state writes.
     */
@@ -755,6 +1092,10 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
       }
 
       uint32_t other_dst = crc.dst_subqueue_mask & ~BITFIELD_BIT(exec);
+      if (exec == PANVK_SUBQUEUE_VERTEX_TILER &&
+          !(other_dst & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT))) {
+         cmdbuf->state.vt_has_unwaited_writes = true;
+      }
       if (other_dst) {
          struct panvk_cs_deps post = {0};
          post.src[exec].wait_sb_mask = SB_MASK(LS);
@@ -777,9 +1118,217 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   if (unlikely(cmdbuf->state.deferred_rp.active)) {
+      const VkPipelineStageFlags2 att_stages =
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      const VkAccessFlags2 att_access =
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      bool att_only = true;
+
+      for (uint32_t i = 0; att_only && i < pDependencyInfo->memoryBarrierCount; i++) {
+         const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+         if ((mb->srcStageMask & ~att_stages) || (mb->dstStageMask & ~att_stages) ||
+             (mb->srcAccessMask & ~att_access) || (mb->dstAccessMask & ~att_access))
+            att_only = false;
+      }
+      if (pDependencyInfo->bufferMemoryBarrierCount > 0)
+         att_only = false;
+      for (uint32_t i = 0; att_only && i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
+         const bool layout_leaves_att =
+            ib->oldLayout != ib->newLayout &&
+            ib->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+            ib->newLayout != VK_IMAGE_LAYOUT_GENERAL;
+         if (ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
+             ib->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+             layout_leaves_att ||
+             (ib->srcStageMask & ~att_stages) || (ib->dstStageMask & ~att_stages) ||
+             (ib->srcAccessMask & ~att_access) || (ib->dstAccessMask & ~att_access))
+            att_only = false;
+      }
+      if (att_only && !cmdbuf->state.deferred_rp.has_pending_barrier)
+         return;
+
+      /* If the deferred RP only touched color/depth attachments in strict
+       * attachment-only layouts and performed no global memory writes, a pure
+       * device-scope global VkMemoryBarrier2 (e.g. ALL_COMMANDS/MEM_RW emitted
+       * between consecutive dynamic rendering passes on the same FBO) can be
+       * deferred and either elided on RP merge or replayed verbatim if the RP
+       * ends up flushing. */
+      if (!cmdbuf->state.deferred_rp.rp_writes_global &&
+          cmdbuf->state.deferred_rp.strict_att_layouts &&
+          pDependencyInfo->dependencyFlags == 0 &&
+          pDependencyInfo->bufferMemoryBarrierCount == 0 &&
+          pDependencyInfo->imageMemoryBarrierCount == 0 &&
+          pDependencyInfo->memoryBarrierCount > 0) {
+         panvk_cs_barrier_sync_activity(cmdbuf);
+         const uint8_t comp_bit = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+         bool comp_pending = false;
+         for (uint32_t d = 0; d < PANVK_SUBQUEUE_COUNT; d++) {
+            if (cmdbuf->state.barrier_unsynced_src[d] & comp_bit)
+               comp_pending = true;
+         }
+
+         bool can_defer = !comp_pending;
+         for (uint32_t i = 0; can_defer && i < pDependencyInfo->memoryBarrierCount; i++) {
+            const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+            if (mb->pNext != NULL ||
+                (mb->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+                (mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+                (mb->srcAccessMask &
+                 (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+                (mb->dstAccessMask &
+                 (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)))
+               can_defer = false;
+         }
+
+         if (can_defer) {
+            VkMemoryBarrier2 *dst = &cmdbuf->state.deferred_rp.pending_barrier;
+            for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+               const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+               dst->srcStageMask |= mb->srcStageMask;
+               dst->srcAccessMask |= mb->srcAccessMask;
+               dst->dstStageMask |= mb->dstStageMask;
+               dst->dstAccessMask |= mb->dstAccessMask;
+            }
+            cmdbuf->state.deferred_rp.has_pending_barrier = true;
+            return;
+         }
+      }
+
+      /* A pure COMPUTE-producer barrier (e.g. buffer upload/copy TRANSFER_WRITE
+       * -> VERTEX_INPUT/UNIFORM_READ/FRAGMENT_SHADER) with no HOST op and no
+       * image barrier touching deferred_rp attachments can emit directly
+       * without flushing deferred_rp: VT waits between RP1 and RP2 draws, and
+       * FRAG waits before the merged fragment job. */
+      bool pure_compute_src =
+         !cmdbuf->state.deferred_rp.has_pending_barrier &&
+         pDependencyInfo->dependencyFlags == 0 &&
+         (pDependencyInfo->memoryBarrierCount > 0 ||
+          pDependencyInfo->bufferMemoryBarrierCount > 0 ||
+          pDependencyInfo->imageMemoryBarrierCount > 0);
+      for (uint32_t i = 0; pure_compute_src && i < pDependencyInfo->memoryBarrierCount; i++) {
+         const VkMemoryBarrier2 *mb = &pDependencyInfo->pMemoryBarriers[i];
+         struct panvk_sync_scope src = {mb->srcStageMask, mb->srcAccessMask};
+         struct panvk_sync_scope dst = {mb->dstStageMask, mb->dstAccessMask};
+         normalize_dependency(&src, &dst, VK_QUEUE_FAMILY_IGNORED,
+                              VK_QUEUE_FAMILY_IGNORED);
+         if ((src.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (dst.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (src.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_VERTEX_TILER)) ||
+             (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_FRAGMENT)))
+            pure_compute_src = false;
+      }
+      for (uint32_t i = 0; pure_compute_src && i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+         const VkBufferMemoryBarrier2 *bb = &pDependencyInfo->pBufferMemoryBarriers[i];
+         struct panvk_sync_scope src = {bb->srcStageMask, bb->srcAccessMask};
+         struct panvk_sync_scope dst = {bb->dstStageMask, bb->dstAccessMask};
+         normalize_dependency(&src, &dst, bb->srcQueueFamilyIndex,
+                              bb->dstQueueFamilyIndex);
+         uint32_t src_mask = buffer_barrier_subqueue_mask(&src);
+         if ((src.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (dst.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (src.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             ((src_mask & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) &&
+              (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_VERTEX_TILER))) ||
+             ((src_mask & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
+              (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_FRAGMENT))))
+            pure_compute_src = false;
+      }
+      for (uint32_t i = 0; pure_compute_src && i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
+         VK_FROM_HANDLE(panvk_image, img, ib->image);
+         struct panvk_sync_scope src = {ib->srcStageMask, ib->srcAccessMask};
+         struct panvk_sync_scope dst = {ib->dstStageMask, ib->dstAccessMask};
+         normalize_dependency(&src, &dst, ib->srcQueueFamilyIndex,
+                              ib->dstQueueFamilyIndex);
+         if (panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp, &img->vk) ||
+             (src.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (dst.stages & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (src.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) ||
+             (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_VERTEX_TILER)) ||
+             (src.stages & panvk_get_subqueue_stages(PANVK_SUBQUEUE_FRAGMENT)))
+            pure_compute_src = false;
+      }
+
+      if (!pure_compute_src)
+         panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   }
+   if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
+                !cmdbuf->state.in_rendering)) {
+      /* Global memory barriers can make deferred-cleared images visible to
+       * subsequent shader/transfer/host accesses without naming an image, so
+       * flush all deferred clears before emitting the barrier. */
+      bool flush_all = pDependencyInfo->memoryBarrierCount > 0;
+      for (uint32_t i = 0; !flush_all && i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+         const VkBufferMemoryBarrier2 *bb = &pDependencyInfo->pBufferMemoryBarriers[i];
+         if (bb->srcQueueFamilyIndex != bb->dstQueueFamilyIndex ||
+             (bb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+             (bb->dstAccessMask &
+              (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))) {
+            flush_all = true;
+            break;
+         }
+      }
+      if (flush_all) {
+         panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
+      } else {
+         const VkAccessFlags2 att_access =
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+         const VkPipelineStageFlags2 att_stages =
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+         for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+            const VkImageMemoryBarrier2 *ib = &pDependencyInfo->pImageMemoryBarriers[i];
+            const bool layout_leaves_att =
+               ib->oldLayout != ib->newLayout &&
+               ib->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+               ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+               ib->newLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL &&
+               ib->newLayout != VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL &&
+               ib->newLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+               ib->newLayout != VK_IMAGE_LAYOUT_GENERAL;
+            const bool non_att_dst =
+               (ib->dstAccessMask & ~att_access) != 0 ||
+               (ib->dstStageMask & ~att_stages) != 0;
+            if (ib->srcQueueFamilyIndex != ib->dstQueueFamilyIndex ||
+                layout_leaves_att || non_att_dst) {
+               VK_FROM_HANDLE(panvk_image, img, ib->image);
+               panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, &img->vk);
+            }
+         }
+      }
+   }
    struct panvk_cs_deps deps = {0};
 
-   panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
+   const bool prune_idle =
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      !cmdbuf->state.gfx.render.tiler &&
+      !inherits_render_ctx(cmdbuf);
+
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      panvk_cs_barrier_sync_activity(cmdbuf);
+
+   add_cs_deps_ex(cmdbuf, pDependencyInfo, &deps, false, prune_idle);
 
    if (deps.needs_fb_barrier)
       panvk_per_arch(cmd_fb_barrier)(cmdbuf);
@@ -924,8 +1473,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 {
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
-   struct panvk_cmd_pool *pool =
-      container_of(vk_cmdbuf->pool, struct panvk_cmd_pool, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
    vk_command_buffer_reset(&cmdbuf->vk);
@@ -933,13 +1480,15 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->cs_pool);
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
-   list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
-   list_inithead(&cmdbuf->push_sets);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++) {
       struct u_trace *ut = &cmdbuf->utrace.uts[i];
-      u_trace_fini(ut);
-      u_trace_init(ut, &dev->utrace.utctx);
+      if (unlikely(u_trace_enabled(&dev->utrace.utctx) || ut->events.size ||
+                   ut->linear_alloc || ut->buffers[0].size ||
+                   ut->buffers[1].size)) {
+         u_trace_fini(ut);
+         u_trace_init(ut, &dev->utrace.utctx);
+      }
    }
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
@@ -955,8 +1504,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
 {
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
-   struct panvk_cmd_pool *pool =
-      container_of(vk_cmdbuf->pool, struct panvk_cmd_pool, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++)
@@ -969,7 +1516,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->cs_pool);
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
-   list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
 }
@@ -996,7 +1542,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       return result;
    }
 
-   list_inithead(&cmdbuf->push_sets);
    cmdbuf->vk.dynamic_graphics_state.vi = &cmdbuf->state.gfx.dynamic.vi;
    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
       &cmdbuf->state.gfx.dynamic.sl;
@@ -1004,7 +1549,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    struct panvk_pool_properties cs_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 64 * 1024,
+      .slab_size = 256 * 1024,
       .label = "Command buffer CS pool",
       .prealloc = false,
       .owns_bos = true,
@@ -1015,7 +1560,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    struct panvk_pool_properties desc_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 64 * 1024,
+      .slab_size = 256 * 1024,
       .label = "Command buffer descriptor pool",
       .prealloc = false,
       .owns_bos = true,
@@ -1064,9 +1609,9 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       cmdbuf->flags &= ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
    }
 
-   panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
+   if (unlikely(cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
+      panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
 
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond_info =
          vk_find_struct_const(
             pBeginInfo->pInheritanceInfo->pNext,
@@ -1092,6 +1637,8 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       panvk_per_arch(panvk_instr_begin_work)(i, cmdbuf,
                                              PANVK_INSTR_WORK_TYPE_CMDBUF);
+
+   panvk_cs_barrier_state_reset_dirty(cmdbuf);
 
    return VK_SUCCESS;
 }
@@ -1128,9 +1675,12 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    if (commandBufferCount == 0)
       return;
 
+   panvk_per_arch(cmd_flush_deferred_rp_end)(primary);
+   panvk_per_arch(cmd_flush_deferred_clears)(primary, NULL);
+
    /* Write out any pending seqno changes to registers before calling
     * secondary command buffers. */
-   flush_sync_points(primary);
+   flush_sync_points(primary, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
@@ -1161,6 +1711,9 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
               secondary->state.tls.info.tls.size);
       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
       primary->state.draw_count += secondary->state.draw_count;
+      primary->state.vt_writes_global |= secondary->state.vt_writes_global;
+      primary->state.vt_has_unwaited_writes |= secondary->state.vt_has_unwaited_writes;
+      primary->state.frag_lsc_dirty |= secondary->state.frag_lsc_dirty;
 
       /* Write the conditional rendering flag into the subqueue context
        * for inherited secondaries. The secondary's draws load from this
@@ -1330,6 +1883,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
     * GPU state if we don't invalidate all our internal tracking.
     */
    panvk_cmd_invalidate_state(primary);
+   panvk_cs_barrier_state_reset_dirty(primary);
 }
 
 static bool

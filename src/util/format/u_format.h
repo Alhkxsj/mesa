@@ -592,6 +592,16 @@ util_format_is_astc_hdr(enum pipe_format format)
    case PIPE_FORMAT_ASTC_10x10_FLOAT:
    case PIPE_FORMAT_ASTC_12x10_FLOAT:
    case PIPE_FORMAT_ASTC_12x12_FLOAT:
+   case PIPE_FORMAT_ASTC_3x3x3_FLOAT:
+   case PIPE_FORMAT_ASTC_4x3x3_FLOAT:
+   case PIPE_FORMAT_ASTC_4x4x3_FLOAT:
+   case PIPE_FORMAT_ASTC_4x4x4_FLOAT:
+   case PIPE_FORMAT_ASTC_5x4x4_FLOAT:
+   case PIPE_FORMAT_ASTC_5x5x4_FLOAT:
+   case PIPE_FORMAT_ASTC_5x5x5_FLOAT:
+   case PIPE_FORMAT_ASTC_6x5x5_FLOAT:
+   case PIPE_FORMAT_ASTC_6x6x5_FLOAT:
+   case PIPE_FORMAT_ASTC_6x6x6_FLOAT:
       return true;
    default:
       return false;;

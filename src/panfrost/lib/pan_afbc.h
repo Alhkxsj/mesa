@@ -676,8 +676,10 @@ pan_afbc_can_ytr(enum pipe_format format)
    if (desc->nr_channels != 3 && desc->nr_channels != 4)
       return false;
 
-   /* The fourth channel if it exists doesn't matter */
-   return desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB;
+   /* The fourth channel if it exists doesn't matter; YTR also applies to sRGB
+    * RGB(A) formats since it operates directly on the encoded 8-bit channels. */
+   return desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB ||
+          desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB;
 }
 
 static inline bool

@@ -5,6 +5,7 @@
  */
 
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "vk_log.h"
 
 #include "pan_props.h"
@@ -66,7 +67,9 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       reports_per_query = PANVK_SUBQUEUE_COUNT + 1;
       break;
    }
-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: {
       reports_per_query = 1;
       break;
    }
@@ -167,6 +170,10 @@ panvk_query_wait_for_available(struct panvk_device *dev,
                                struct panvk_query_pool *pool, uint32_t query)
 {
    int64_t abs_timeout_ns = os_time_get_absolute_timeout(PANVK_QUERY_TIMEOUT);
+   /* Spin briefly for short GPU query waits, then back off exponentially up to
+    * 1 ms so long waits do not pin a CPU core at 100% and heat up the SoC. */
+   unsigned spins = 0;
+   int64_t sleep_us = 20;
 
    while (os_time_get_nano() < abs_timeout_ns) {
       if (panvk_query_is_available(pool, query))
@@ -175,6 +182,11 @@ panvk_query_wait_for_available(struct panvk_device *dev,
       VkResult status = vk_device_check_status(&dev->vk);
       if (status != VK_SUCCESS)
          return status;
+
+      if (++spins > 64) {
+         os_time_sleep(sleep_us);
+         sleep_us = MIN2(sleep_us * 2, 1000);
+      }
    }
 
    return vk_device_set_lost(&dev->vk, "query timeout");
@@ -289,7 +301,9 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
                                                 pool->reports_per_query);
             break;
          }
-         case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+         case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: {
             if (write_results)
                cpu_write_query_result(dst, 0, flags, src[0].value);
             break;

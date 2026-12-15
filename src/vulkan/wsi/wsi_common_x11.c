@@ -1774,6 +1774,27 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
 /**
  * Send image to X server via Present extension.
  */
+/* On composited non-explicit-sync X11 servers (e.g. Termux:X11 on Android
+ * SurfaceFlinger with raw-fd DRI3 / no PresentIdle fences), there is no
+ * direct CRTC scanout tearing. Sending XCB_PRESENT_OPTION_ASYNC floods the
+ * single-threaded X11 compositor with CPU copies and causes broken/glitched
+ * display. Follow the AOSP BufferQueue async-mode / Wayland wl_surface
+ * model instead: keep at most 1 in-flight PresentPixmap in the X server and
+ * atomically supersede unconsumed frames in present_queue with the newest
+ * completed frame. Native desktop Xorg (explicit_sync or hardware idle
+ * fences) continues to use true XCB_PRESENT_OPTION_ASYNC_MAY_TEAR. */
+static inline bool
+x11_use_composited_immediate(const struct x11_swapchain *chain,
+                             VkPresentModeKHR present_mode)
+{
+   return present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+          chain->base.async_present_fence_wait &&
+          !chain->base.image_info.explicit_sync &&
+          (chain->no_present_idle_fence ||
+           chain->base.wsi->x11.use_raw_fd_modifier) &&
+          chain->base.image_count >= 3;
+}
+
 static VkResult
 x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
                         uint64_t target_msc, VkPresentModeKHR present_mode)
@@ -1792,14 +1813,20 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
    if (!wsi_conn)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+   const bool coalesce_immediate =
+      x11_use_composited_immediate(chain, present_mode) &&
+      image->present_id == 0 &&
+      image->timing_request.serial == 0;
+
+   if ((present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR && !coalesce_immediate) ||
        (present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
         wsi_conn->is_xwayland) ||
        present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)
       options |= XCB_PRESENT_OPTION_ASYNC;
 
-   if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR
-      && chain->has_async_may_tear)
+   if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+       !coalesce_immediate &&
+       chain->has_async_may_tear)
       options |= XCB_PRESENT_OPTION_ASYNC_MAY_TEAR;
 
    if (chain->has_dri3_modifiers &&
@@ -2225,9 +2252,35 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
 
    assert(*image_index < chain->base.image_count);
    if (chain->images[*image_index].needs_fence_wait) {
+      /* Fast non-blocking check: if this replaced image is still rendering on
+       * the GPU and acquire_queue has another image ready, prefer the older
+       * already-retired image before blocking on WaitForFences. */
       VkResult wait_res = chain->base.wsi->WaitForFences(
          chain->base.device, 1, &chain->base.fences[*image_index],
-         true, timeout);
+         true, 0);
+      if (wait_res == VK_TIMEOUT && timeout > 0) {
+         for (uint32_t tries = 1; tries < chain->base.image_count; tries++) {
+            uint32_t next_idx = 0;
+            if (wsi_queue_pull(&chain->acquire_queue, &next_idx, 0) != VK_SUCCESS)
+               break;
+            wsi_queue_push(&chain->acquire_queue, *image_index);
+            *image_index = next_idx;
+            if (!chain->images[*image_index].needs_fence_wait) {
+               wait_res = VK_SUCCESS;
+               break;
+            }
+            wait_res = chain->base.wsi->WaitForFences(
+               chain->base.device, 1, &chain->base.fences[*image_index],
+               true, 0);
+            if (wait_res != VK_TIMEOUT)
+               break;
+         }
+         if (wait_res == VK_TIMEOUT) {
+            wait_res = chain->base.wsi->WaitForFences(
+               chain->base.device, 1, &chain->base.fences[*image_index],
+               true, timeout);
+         }
+      }
       if (wait_res == VK_TIMEOUT) {
          wsi_queue_push(&chain->acquire_queue, *image_index);
          return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
@@ -2299,8 +2352,7 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
 
    const bool can_replace_pending =
       (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-       (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-        chain->base.async_present_fence_wait)) &&
+       x11_use_composited_immediate(chain, chain->base.present_mode)) &&
       !chain->base.image_info.explicit_sync &&
       !chain->base.present_timing.active &&
       present_id == 0 &&
@@ -2316,8 +2368,7 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
          uint32_t prev = *last;
          if (prev < chain->base.image_count &&
              (chain->images[prev].present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-              (chain->images[prev].present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-               chain->base.async_present_fence_wait)) &&
+              x11_use_composited_immediate(chain, chain->images[prev].present_mode)) &&
              chain->images[prev].present_id == 0 &&
              chain->images[prev].timing_request.serial == 0) {
             *last = image_index;
@@ -2642,6 +2693,7 @@ x11_manage_present_queue(void *state)
        * while the kernel invalidates cachelines. */
       if (!chain->base.wsi->sw &&
           chain->base.wsi->wait_present_before_queue &&
+          !chain->base.wsi->x11.skip_dmabuf_sync &&
           chain->images[image_index].base.dma_buf_fd >= 0) {
          struct dma_buf_sync sync = {
             .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
@@ -2692,8 +2744,7 @@ x11_manage_present_queue(void *state)
           * present. If FIFO, we need to ensure MSC is larger than the COMPLETED frame. */
          target_msc = chain->last_present_msc + 1;
       } else if ((present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-                  (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-                   chain->base.async_present_fence_wait)) &&
+                  x11_use_composited_immediate(chain, present_mode)) &&
                  !chain->base.image_info.explicit_sync &&
                  chain->base.image_count >= 3 &&
                  chain->images[image_index].present_id == 0 &&
@@ -3307,14 +3358,16 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       }
       /* When background present thread waits on image fences and runs
        * DMA_BUF_IOCTL_SYNC before PresentPixmap (kbase / Termux:X11),
-       * allocate at least 4 images in IMMEDIATE/MAILBOX so clients like Zink
-       * (max_acquires = num_images - minImageCount + 1) can overlap rendering
-       * and latest-frame replacement without stalling on X11 presentation. */
+       * allocate 6 images in IMMEDIATE/MAILBOX: 1 in-flight in the X server,
+       * 1 pending latest-frame replacement in present_queue, and up to 4 for
+       * CPU/GPU pipelining so clients like Zink (max_acquires = num_images -
+       * minImageCount + 1) do not stall waiting on the previous frame's fence
+       * on every acquire. */
       if ((wsi_device->x11.no_present_idle_fence ||
            wsi_device->x11.use_raw_fd_modifier) &&
           (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
            present_mode == VK_PRESENT_MODE_MAILBOX_KHR)) {
-         num_images = MAX2(num_images, X11_SWAPCHAIN_MAILBOX_IMAGES);
+         num_images = MAX2(num_images, X11_SWAPCHAIN_MAILBOX_IMAGES + 2);
       }
    }
 
