@@ -803,6 +803,8 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.vk_meta = false;
 #if PAN_ARCH >= 10
    cmdbuf->state.gfx.csf_dirty_sets_valid = false;
+   cmdbuf->state.gfx.zsd_cache.valid = false;
+   cmdbuf->state.gfx.dcd_cache.valid_mask = 0;
    cmdbuf->state.gfx.fs.unused = false;
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
@@ -1134,7 +1136,9 @@ panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 #if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    if (csf_try_copy_memory_inline(cmdbuf, pCopyMemoryInfo))
       return;
 #endif
@@ -1229,9 +1233,12 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
-#if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
-#endif
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 copy_to_image_use_gfx_pipeline(img) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
 #endif
 
    /* Early out if this operation was lowered. */
@@ -1316,9 +1323,11 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
-#if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
-#endif
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    if (is_u_tiled_compressed_image(img)) {
       copy_u_tiled_compressed_mem_image(cmdbuf, pCopyMemoryInfo, false);
       return;
@@ -1349,7 +1358,9 @@ panvk_per_arch(cmd_fill_buffer_addr)(VkCommandBuffer commandBuffer,
       return;
 
 #if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    if (csf_try_fill_buffer_inline(cmdbuf, addr, range, data))
       return;
 #endif
@@ -1410,7 +1421,9 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 #if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    VK_FROM_HANDLE(panvk_buffer, buffer, dstBuffer);
    if (csf_try_update_buffer_inline(
           cmdbuf, panvk_buffer_gpu_ptr(buffer, dstOffset), dataSize, pData))
@@ -1508,9 +1521,14 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH >= 10
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
    panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
-#if PAN_ARCH >= 10
-   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
-#endif
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 copy_to_image_use_gfx_pipeline(dst_img) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &src_img->vk) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &dst_img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
 #endif
 
    /* Early out if this operation was lowered. */

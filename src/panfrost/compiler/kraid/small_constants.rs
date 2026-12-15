@@ -7,7 +7,7 @@ use compiler::smallvec::SmallVec;
 
 use crate::ir::*;
 use crate::model::SmallConstantTable;
-use crate::ops::LogicOp;
+use crate::ops::{LogicOp, ShiftOp};
 
 fn supported_swizzles(
     model: &dyn Model,
@@ -241,6 +241,31 @@ fn lower_instr(instr: &mut Instr, model: &dyn Model, ctx: &mut VecCtx) {
                         v.get(),
                     ) {
                         p.unapply(instr);
+                    }
+                }
+            }
+        }
+    } else if let Op::ShiftLop(lop) = &mut instr.op {
+        // Commute plain AND/OR/XOR when src0 is a non-small Imm32 so src2
+        // can use AND_IMM / OR_IMM / XOR_IMM.
+        if lop.shift_op == ShiftOp::None
+            && matches!(lop.logic_op, LogicOp::And | LogicOp::Or | LogicOp::Xor)
+            && !lop.not_result
+            && lop.src0.src_mod.is_none()
+            && lop.src2.src_mod.is_none()
+            && lop.src0.swizzle == Swizzle::NONE
+            && lop.src2.swizzle == Swizzle::NONE
+            && !matches!(lop.src2.src_ref, SrcRef::Imm32(_))
+        {
+            if let SrcRef::Imm32(v) = lop.src0.src_ref {
+                std::mem::swap(&mut lop.src0, &mut lop.src2);
+                if !model.op_src_supports_imm32(
+                    &instr.op,
+                    &instr.srcs()[2],
+                    v.get(),
+                ) {
+                    if let Op::ShiftLop(lop) = &mut instr.op {
+                        std::mem::swap(&mut lop.src0, &mut lop.src2);
                     }
                 }
             }

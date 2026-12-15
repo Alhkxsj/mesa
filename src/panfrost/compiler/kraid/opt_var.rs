@@ -196,7 +196,12 @@ impl Shader<'_> {
                     if ld.dst_type.scalar_type() == DataType::F32
                         && matches!(ld.mem_type, DataType::F32 | DataType::F16)
                         && (arch >= 10 || ld.mem_type == DataType::F32)
-                        && ld.sample_position == SamplePosition::Center
+                        && matches!(
+                            ld.sample_position,
+                            SamplePosition::Center
+                                | SamplePosition::Centroid
+                                | SamplePosition::Sample
+                        )
                         && ld.update == VaryingUpdateMode::Store
                         && ld.src.is_zero()
                     {

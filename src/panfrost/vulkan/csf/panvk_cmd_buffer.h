@@ -701,7 +701,8 @@ struct panvk_cmd_buffer {
       uint32_t deferred_clear_count;
       bool deferred_clear_saw_barrier;
       bool in_rendering;
-      struct panvk_deferred_clear active_clear_candidate;
+      struct panvk_deferred_clear active_clear_candidates[2];
+      uint32_t active_clear_candidate_count;
       struct panvk_deferred_rp deferred_rp;
    } state;
 };
@@ -710,6 +711,23 @@ void panvk_per_arch(flush_deferred_clears_for_image)(
    struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image);
 
 void panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf);
+
+static inline bool
+panvk_deferred_rp_uses_image(const struct panvk_deferred_rp *rp,
+                             const struct vk_image *image)
+{
+   if (!rp->active || !image)
+      return false;
+   for (uint32_t i = 0; i < rp->color_att_count; i++) {
+      if (rp->colors[i].image == image)
+         return true;
+   }
+   if (rp->has_depth && rp->depth.image == image)
+      return true;
+   if (rp->has_stencil && rp->stencil.image == image)
+      return true;
+   return false;
+}
 
 static inline void
 panvk_per_arch(cmd_flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
@@ -1154,6 +1172,7 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
              VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
              VK_PIPELINE_STAGE_2_COPY_BIT |
+             VK_PIPELINE_STAGE_2_CLEAR_BIT |
              VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
              VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |

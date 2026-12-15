@@ -109,6 +109,7 @@ impl Default for InstrIdx {
 #[derive(Clone, Copy, Default)]
 struct SSAEntry {
     use_count: u32,
+    mux_foldable_uses: u32,
     def_site: InstrIdx,
 }
 
@@ -147,19 +148,13 @@ impl Fuse {
         Some((cmp.res_type(), cmp.src_type().bits()))
     }
 
-    /// Returns a FCmp/ICmp entry only when its result is used once
-    fn get_foldable_cmp<'a>(
-        &self,
-        s: &'a Shader,
-        ssa: SSAValue,
-    ) -> Option<CmpRef<'a>> {
+    /// Returns a FCmp/ICmp entry regardless of use count
+    fn get_cmp<'a>(&self, s: &'a Shader, ssa: SSAValue) -> Option<CmpRef<'a>> {
         let entry = &self.ssa_map[ssa];
-
-        if entry.use_count != 1 {
+        let def = entry.def_site;
+        if def.block_idx == usize::MAX {
             return None;
         }
-
-        let def = entry.def_site;
         let i = &s.blocks[def.block_idx].instrs[def.instr_idx];
 
         let cmp = CmpRef::from_op(&i.op)?;
@@ -168,6 +163,18 @@ impl Fuse {
         debug_assert!(cmp.src_type().bits() <= 32);
 
         Some(cmp)
+    }
+
+    /// Returns a FCmp/ICmp entry only when its result is used once
+    fn get_foldable_cmp<'a>(
+        &self,
+        s: &'a Shader,
+        ssa: SSAValue,
+    ) -> Option<CmpRef<'a>> {
+        if self.ssa_map[ssa].use_count != 1 {
+            return None;
+        }
+        self.get_cmp(s, ssa)
     }
 
     // y.h0 = FCMP.v2f16.lt.m1 x 0
@@ -216,11 +223,7 @@ impl Fuse {
         }))
     }
 
-    // c = FCMP.f32.lt a, b
-    // d = MUX.i32.int_zero y, x, c
-    //      =>
-    // d = CSEL.f32.lt a, b, x, y
-    fn fuse_mux_csel(&self, s: &Shader, mux: &OpMux) -> Option<Op> {
+    fn build_mux_csel(&self, s: &Shader, mux: &OpMux) -> Option<(SSAValue, Op)> {
         if mux.mux_op != MuxOp::IntZero || !mux.sel.src_mod.is_none() {
             return None;
         }
@@ -230,7 +233,7 @@ impl Fuse {
             return None;
         };
         let sel_ssa = sel_ssa[0];
-        let cmp = self.get_foldable_cmp(s, sel_ssa)?;
+        let cmp = self.get_cmp(s, sel_ssa)?;
         if cmp.accum_op() != CmpAccumOp::None
             || cmp.src_type().bits() != mux.dst_type.bits()
         {
@@ -249,7 +252,22 @@ impl Fuse {
         if !op.is_valid_variant(op.cmp_type) {
             return None;
         }
-        Some(op.into())
+        Some((sel_ssa, op.into()))
+    }
+
+    // c = FCMP.f32.lt a, b
+    // d = MUX.i32.int_zero y, x, c
+    //      =>
+    // d = CSEL.f32.lt a, b, x, y
+    fn fuse_mux_csel(&self, s: &Shader, mux: &OpMux) -> Option<Op> {
+        let (sel_ssa, op) = self.build_mux_csel(s, mux)?;
+        let entry = &self.ssa_map[sel_ssa];
+        // Allow multi-use vector selects when EVERY use of `c` folds into CSEL,
+        // so the original FCMP/ICMP becomes dead (-1 instr, -1 live reg).
+        if entry.use_count != 1 && entry.mux_foldable_uses != entry.use_count {
+            return None;
+        }
+        Some(op)
     }
 
     // c = FCMP.f32.lt a, b
@@ -381,6 +399,21 @@ impl Shader<'_> {
                     block_idx,
                 };
                 ctx.prepass_visit(instr, idx);
+            }
+        }
+
+        // Pass 1b: count how many uses of multi-use compares are foldable OpMux
+        for block in self.blocks.iter() {
+            for instr in block.instrs.iter() {
+                if let Op::Mux(mux) = &instr.op {
+                    if let Some((sel_ssa, op)) = ctx.build_mux_csel(self, mux) {
+                        if ctx.ssa_map[sel_ssa].use_count > 1
+                            && op_supports_srcs(self.model, &op)
+                        {
+                            ctx.ssa_map[sel_ssa].mux_foldable_uses += 1;
+                        }
+                    }
+                }
             }
         }
 

@@ -293,7 +293,7 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
       kbase_sync64_wait(&b, addr64, val64, wait->address, wait->value);
    }
 
-   if (info->post_clean || info->timeline_signal_count)
+   if (info->post_clean)
       kbase_clean_caches(&b, info, val32);
 
    if (info->timeline_signal_count) {

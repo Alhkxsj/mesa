@@ -383,6 +383,29 @@ fn mkvec_vni8<const N: usize>(
                 });
                 return;
             }
+
+            // Single-instruction MKVEC.v2i8 fast path when the upper 16 bits
+            // are already an aligned i16/zero/imm16 source accepted as accum.
+            let cand = Op::from(OpMkVecV2I8I16 {
+                dst: dst.clone(),
+                srcs: [bytes[0].as_src(), bytes[1].as_src()],
+                accum: y16,
+            });
+            let Op::MkVecV2I8I16(op_ref) = &cand else {
+                unreachable!();
+            };
+            if b.model().op_src_supports_swizzle(
+                &cand,
+                &op_ref.accum,
+                op_ref.accum.swizzle,
+            ) && b.model().op_src_supports_mod(
+                &cand,
+                &op_ref.accum,
+                op_ref.accum.src_mod,
+            ) {
+                b.push_op(cand);
+                return;
+            }
         }
 
         // If we get here, we're all out of options. We have to do a 2-step

@@ -314,6 +314,15 @@ struct panvk_cmd_graphics_state {
    bool csf_dirty_sets_valid;
    uint64_t csf_push_set_dirty_descs;
    bool csf_push_set_dirty_valid;
+   struct {
+      struct mali_depth_stencil_packed packed;
+      uint64_t gpu;
+      bool valid;
+   } zsd_cache;
+   struct {
+      uint32_t vals[3];
+      uint8_t valid_mask;
+   } dcd_cache;
    struct panvk_frag_written frag_written;
 #endif
 
@@ -338,6 +347,8 @@ struct panvk_cmd_graphics_state {
    do {                                                                        \
       BITSET_ONES((__cmdbuf)->state.gfx.dirty);                                \
       (__cmdbuf)->state.gfx.csf_dirty_sets_valid = false;                      \
+      (__cmdbuf)->state.gfx.zsd_cache.valid = false;                           \
+      (__cmdbuf)->state.gfx.dcd_cache.valid_mask = 0;                          \
       (__cmdbuf)->state.gfx.fs.unused = false;                                 \
    } while (0)
 #else

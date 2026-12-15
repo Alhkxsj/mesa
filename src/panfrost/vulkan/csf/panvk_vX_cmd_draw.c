@@ -2600,22 +2600,32 @@ set_provoking_vertex_mode(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static void
+panvk_deferred_clear_build_ri_multi(const struct panvk_deferred_clear *dcs,
+                                    uint32_t count, VkRenderingInfo *ri)
+{
+   assert(count > 0 && count <= 2);
+   *ri = (VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = dcs[0].render_area,
+      .layerCount = 1,
+   };
+   for (uint32_t i = 0; i < count; i++) {
+      if (!dcs[i].is_depth) {
+         ri->colorAttachmentCount = 1;
+         ri->pColorAttachments = &dcs[i].att;
+      } else {
+         ri->pDepthAttachment = &dcs[i].att;
+         if (dcs[i].has_stencil)
+            ri->pStencilAttachment = &dcs[i].s_att;
+      }
+   }
+}
+
+static void
 panvk_deferred_clear_build_ri(const struct panvk_deferred_clear *dc,
                               VkRenderingInfo *ri)
 {
-   *ri = (VkRenderingInfo){
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = dc->render_area,
-      .layerCount = 1,
-   };
-   if (!dc->is_depth) {
-      ri->colorAttachmentCount = 1;
-      ri->pColorAttachments = &dc->att;
-   } else {
-      ri->pDepthAttachment = &dc->att;
-      if (dc->has_stencil)
-         ri->pStencilAttachment = &dc->s_att;
-   }
+   panvk_deferred_clear_build_ri_multi(dc, 1, ri);
 }
 
 static inline bool
@@ -2634,7 +2644,7 @@ panvk_defer_clear_enabled(void)
 static VkResult
 get_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (likely(!cmdbuf->state.active_clear_candidate.valid &&
+   if (likely(cmdbuf->state.active_clear_candidate_count == 0 &&
               cmdbuf->state.gfx.render.fb.layout.sample_count != 0 &&
               cmdbuf->state.gfx.render.tiler != 0 &&
               (cmdbuf->state.gfx.render.fbds.gpu != 0 ||
@@ -2644,14 +2654,17 @@ get_render_ctx(struct panvk_cmd_buffer *cmdbuf)
       return VK_SUCCESS;
    }
 
-   if (unlikely(cmdbuf->state.active_clear_candidate.valid)) {
-      struct panvk_deferred_clear cur = cmdbuf->state.active_clear_candidate;
-      cmdbuf->state.active_clear_candidate.valid = false;
+   if (unlikely(cmdbuf->state.active_clear_candidate_count > 0)) {
+      uint32_t cur_count = cmdbuf->state.active_clear_candidate_count;
+      struct panvk_deferred_clear cur[2];
+      memcpy(cur, cmdbuf->state.active_clear_candidates,
+             cur_count * sizeof(cur[0]));
+      cmdbuf->state.active_clear_candidate_count = 0;
       if (cmdbuf->state.deferred_clear_count > 0) {
          cmdbuf->state.in_rendering = false;
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
          VkRenderingInfo ri;
-         panvk_deferred_clear_build_ri(&cur, &ri);
+         panvk_deferred_clear_build_ri_multi(cur, cur_count, &ri);
          panvk_per_arch(cmd_init_render_state)(cmdbuf, &ri);
          cmdbuf->state.in_rendering = true;
       }
@@ -3224,7 +3237,8 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
 static VkResult
 build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
-          const struct vk_rasterization_state *rs, uint64_t *zsd_gpu)
+          const struct vk_rasterization_state *rs, uint64_t *zsd_gpu,
+          bool *unchanged)
 {
    const struct vk_dynamic_graphics_state *dyns =
       &cmdbuf->vk.dynamic_graphics_state;
@@ -3235,11 +3249,8 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
    bool test_z = !rast_discard && has_depth_att(cmdbuf) && ds->depth.test_enable;
    const struct panvk_shader_variant *fs = get_fs_variant(cmdbuf);
 
-   struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
-   if (!zsd.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   pan_cast_and_pack(zsd.cpu, DEPTH_STENCIL, cfg) {
+   struct mali_depth_stencil_packed packed;
+   pan_pack(&packed, DEPTH_STENCIL, cfg) {
       cfg.stencil_test_enable = test_s;
       if (test_s) {
          cfg.front_compare_function =
@@ -3287,6 +3298,24 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
       cfg.depth_bias_clamp = rs->depth_bias.clamp;
    }
 
+   if (unchanged && cmdbuf->state.gfx.zsd_cache.valid &&
+       memcmp(&cmdbuf->state.gfx.zsd_cache.packed, &packed, sizeof(packed)) == 0) {
+      *zsd_gpu = cmdbuf->state.gfx.zsd_cache.gpu;
+      *unchanged = true;
+      return VK_SUCCESS;
+   }
+
+   struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+   if (!zsd.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   memcpy(zsd.cpu, &packed, sizeof(packed));
+   if (unchanged) {
+      cmdbuf->state.gfx.zsd_cache.packed = packed;
+      cmdbuf->state.gfx.zsd_cache.gpu = zsd.gpu;
+      cmdbuf->state.gfx.zsd_cache.valid = true;
+      *unchanged = false;
+   }
    *zsd_gpu = zsd.gpu;
 
    return VK_SUCCESS;
@@ -3320,11 +3349,15 @@ prepare_ds(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs)
       return VK_SUCCESS;
 
    uint64_t zsd_gpu;
+   bool unchanged = false;
    const struct vk_rasterization_state *rs =
       &cmdbuf->vk.dynamic_graphics_state.rs;
-   VkResult result = build_zsd(cmdbuf, earlyzs, rs, &zsd_gpu);
+   VkResult result = build_zsd(cmdbuf, earlyzs, rs, &zsd_gpu, &unchanged);
    if (result != VK_SUCCESS)
       return result;
+
+   if (unchanged)
+      return VK_SUCCESS;
 
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
@@ -3710,19 +3743,34 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
    *earlyzs = dcd_flags.earlyzs;
 
    if (dcd0_dirty) {
-      cs_update_vt_ctx(b)
-         cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0),
-                      dcd_flags.flags_0.opaque[0]);
+      uint32_t v0 = dcd_flags.flags_0.opaque[0];
+      if (!(cmdbuf->state.gfx.dcd_cache.valid_mask & 1u) ||
+          cmdbuf->state.gfx.dcd_cache.vals[0] != v0) {
+         cs_update_vt_ctx(b)
+            cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), v0);
+         cmdbuf->state.gfx.dcd_cache.vals[0] = v0;
+         cmdbuf->state.gfx.dcd_cache.valid_mask |= 1u;
+      }
    }
    if (dcd1_dirty) {
-      cs_update_vt_ctx(b)
-         cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD1),
-                      dcd_flags.flags_1.opaque[0]);
+      uint32_t v1 = dcd_flags.flags_1.opaque[0];
+      if (!(cmdbuf->state.gfx.dcd_cache.valid_mask & 2u) ||
+          cmdbuf->state.gfx.dcd_cache.vals[1] != v1) {
+         cs_update_vt_ctx(b)
+            cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD1), v1);
+         cmdbuf->state.gfx.dcd_cache.vals[1] = v1;
+         cmdbuf->state.gfx.dcd_cache.valid_mask |= 2u;
+      }
    }
    if (dcd2_dirty) {
-      cs_update_vt_ctx(b)
-         cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2),
-                      dcd_flags.flags_2.opaque[0]);
+      uint32_t v2 = dcd_flags.flags_2.opaque[0];
+      if (!(cmdbuf->state.gfx.dcd_cache.valid_mask & 4u) ||
+          cmdbuf->state.gfx.dcd_cache.vals[2] != v2) {
+         cs_update_vt_ctx(b)
+            cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), v2);
+         cmdbuf->state.gfx.dcd_cache.vals[2] = v2;
+         cmdbuf->state.gfx.dcd_cache.valid_mask |= 4u;
+      }
    }
 }
 
@@ -10218,10 +10266,10 @@ panvk_rect2d_equal(VkRect2D a, VkRect2D b)
           a.extent.width == b.extent.width && a.extent.height == b.extent.height;
 }
 
-static bool
+static uint32_t
 panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
                               const VkRenderingInfo *ri,
-                              struct panvk_deferred_clear *out)
+                              struct panvk_deferred_clear out[2])
 {
    if (!panvk_defer_clear_enabled() ||
        cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
@@ -10232,19 +10280,19 @@ panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
        cmdbuf->state.gfx.render.oq.last ||
        PANVK_DEBUG(TRACE) ||
        ri->flags != 0 || ri->viewMask != 0 || ri->layerCount != 1)
-      return false;
+      return 0;
 
    if (vk_find_struct_const(ri->pNext,
                             MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT) ||
        vk_find_struct_const(ri->pNext,
                             RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR))
-      return false;
+      return 0;
 
    uint32_t active_color_idx = UINT32_MAX;
    for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
       if (ri->pColorAttachments[i].imageView != VK_NULL_HANDLE) {
          if (active_color_idx != UINT32_MAX)
-            return false;
+            return 0;
          active_color_idx = i;
       }
    }
@@ -10259,12 +10307,13 @@ panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
          ? ri->pStencilAttachment
          : NULL;
 
-   /* Single color clear OR depth(/stencil) clear (not mixed). */
-   if (active_color_idx != UINT32_MAX && (z_att || s_att))
-      return false;
+   /* Allow single color clear, depth(/stencil) clear, or combined color+DS. */
    if (active_color_idx == UINT32_MAX && !z_att)
-      return false;
+      return 0;
+   if (!z_att && s_att)
+      return 0;
 
+   uint32_t count = 0;
    if (active_color_idx != UINT32_MAX) {
       const VkRenderingAttachmentInfo *ca =
          &ri->pColorAttachments[active_color_idx];
@@ -10272,14 +10321,14 @@ panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
           ca->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
           ca->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
           ca->resolveMode != VK_RESOLVE_MODE_NONE)
-         return false;
+         return 0;
       VK_FROM_HANDLE(panvk_image_view, iview, ca->imageView);
       if (iview->vk.level_count != 1 || iview->vk.layer_count != 1 ||
           ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
           ri->renderArea.extent.width != iview->vk.extent.width ||
           ri->renderArea.extent.height != iview->vk.extent.height)
-         return false;
-      *out = (struct panvk_deferred_clear){
+         return 0;
+      out[count] = (struct panvk_deferred_clear){
          .valid = true,
          .is_depth = false,
          .has_stencil = false,
@@ -10290,47 +10339,51 @@ panvk_extract_clear_candidate(struct panvk_cmd_buffer *cmdbuf,
          .render_area = ri->renderArea,
          .att = *ca,
       };
-      out->att.pNext = NULL;
-      return true;
+      out[count].att.pNext = NULL;
+      count++;
    }
 
-   if (z_att->pNext != NULL ||
-       z_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-       z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
-       z_att->resolveMode != VK_RESOLVE_MODE_NONE)
-      return false;
-   if (s_att &&
-       (s_att->pNext != NULL ||
-        s_att->imageView != z_att->imageView ||
-        s_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-        s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
-        s_att->resolveMode != VK_RESOLVE_MODE_NONE))
-      return false;
+   if (z_att) {
+      if (z_att->pNext != NULL ||
+          z_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+          z_att->resolveMode != VK_RESOLVE_MODE_NONE)
+         return 0;
+      if (s_att &&
+          (s_att->pNext != NULL ||
+           s_att->imageView != z_att->imageView ||
+           s_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+           s_att->resolveMode != VK_RESOLVE_MODE_NONE))
+         return 0;
 
-   VK_FROM_HANDLE(panvk_image_view, zview, z_att->imageView);
-   if (zview->vk.level_count != 1 || zview->vk.layer_count != 1 ||
-       ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
-       ri->renderArea.extent.width != zview->vk.extent.width ||
-       ri->renderArea.extent.height != zview->vk.extent.height)
-      return false;
+      VK_FROM_HANDLE(panvk_image_view, zview, z_att->imageView);
+      if (zview->vk.level_count != 1 || zview->vk.layer_count != 1 ||
+          ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
+          ri->renderArea.extent.width != zview->vk.extent.width ||
+          ri->renderArea.extent.height != zview->vk.extent.height)
+         return 0;
 
-   *out = (struct panvk_deferred_clear){
-      .valid = true,
-      .is_depth = true,
-      .has_stencil = s_att != NULL,
-      .image = zview->vk.image,
-      .format = zview->vk.format,
-      .mip_level = zview->vk.base_mip_level,
-      .array_layer = zview->vk.base_array_layer,
-      .render_area = ri->renderArea,
-      .att = *z_att,
-   };
-   out->att.pNext = NULL;
-   if (s_att) {
-      out->s_att = *s_att;
-      out->s_att.pNext = NULL;
+      out[count] = (struct panvk_deferred_clear){
+         .valid = true,
+         .is_depth = true,
+         .has_stencil = s_att != NULL,
+         .image = zview->vk.image,
+         .format = zview->vk.format,
+         .mip_level = zview->vk.base_mip_level,
+         .array_layer = zview->vk.base_array_layer,
+         .render_area = ri->renderArea,
+         .att = *z_att,
+      };
+      out[count].att.pNext = NULL;
+      if (s_att) {
+         out[count].s_att = *s_att;
+         out[count].s_att.pNext = NULL;
+      }
+      count++;
    }
-   return true;
+
+   return count;
 }
 
 static bool
@@ -10518,7 +10571,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          cmdbuf->state.deferred_rp.has_pending_barrier = false;
          cmdbuf->state.deferred_rp.pending_barrier = (VkMemoryBarrier2){0};
          cmdbuf->state.in_rendering = true;
-         cmdbuf->state.active_clear_candidate.valid = false;
+         cmdbuf->state.active_clear_candidate_count = 0;
          return;
       }
       panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
@@ -10623,17 +10676,23 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          pRenderingInfo = &dc_ri;
    }
 
-   struct panvk_deferred_clear candidate = {0};
-   bool is_candidate = panvk_extract_clear_candidate(cmdbuf, pRenderingInfo, &candidate);
+   struct panvk_deferred_clear candidates[2] = {{0}, {0}};
+   uint32_t candidate_count =
+      panvk_extract_clear_candidate(cmdbuf, pRenderingInfo, candidates);
 
    if (unlikely(cmdbuf->state.deferred_clear_count > 0)) {
-      bool must_flush = !is_candidate ||
-                        cmdbuf->state.deferred_clear_count >= PANVK_MAX_DEFERRED_CLEARS;
+      bool must_flush =
+         candidate_count == 0 ||
+         cmdbuf->state.deferred_clear_count + candidate_count >
+            PANVK_MAX_DEFERRED_CLEARS;
       if (!must_flush) {
-         for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
-            if (cmdbuf->state.deferred_clears[d].image == candidate.image) {
-               must_flush = true;
-               break;
+         for (uint32_t c = 0; !must_flush && c < candidate_count; c++) {
+            for (uint32_t d = 0; d < cmdbuf->state.deferred_clear_count; d++) {
+               if (cmdbuf->state.deferred_clears[d].image ==
+                   candidates[c].image) {
+                  must_flush = true;
+                  break;
+               }
             }
          }
       }
@@ -10641,7 +10700,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, NULL);
    }
 
-   cmdbuf->state.active_clear_candidate = candidate;
+   cmdbuf->state.active_clear_candidate_count = candidate_count;
+   if (candidate_count > 0) {
+      memcpy(cmdbuf->state.active_clear_candidates, candidates,
+             candidate_count * sizeof(candidates[0]));
+   }
    panvk_extract_mergeable_rp(cmdbuf, pRenderingInfo,
                               &cmdbuf->state.deferred_rp);
    cmdbuf->state.in_rendering = true;
@@ -11737,18 +11800,25 @@ panvk_per_arch(CmdEndRendering2KHR)(
    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
    VkResult result;
 
-   struct panvk_deferred_clear candidate = cmdbuf->state.active_clear_candidate;
-   cmdbuf->state.active_clear_candidate.valid = false;
+   uint32_t cand_count = cmdbuf->state.active_clear_candidate_count;
+   struct panvk_deferred_clear candidates[2];
+   if (cand_count > 0)
+      memcpy(candidates, cmdbuf->state.active_clear_candidates,
+             cand_count * sizeof(candidates[0]));
+   cmdbuf->state.active_clear_candidate_count = 0;
    cmdbuf->state.in_rendering = false;
 
-   if (candidate.valid && !suspending && !inherits_render_ctx(cmdbuf) &&
+   if (cand_count > 0 && !suspending && !inherits_render_ctx(cmdbuf) &&
        !cmdbuf->state.gfx.render.fbds.gpu && !cmdbuf->state.gfx.render.tiler &&
        !cmdbuf->state.gfx.render.oq.last &&
        !cmdbuf->state.gfx.occlusion_query.syncobj &&
        !cmdbuf->state.contains_timestamp_queries &&
-       cmdbuf->state.deferred_clear_count < PANVK_MAX_DEFERRED_CLEARS) {
-      cmdbuf->state.deferred_clears[cmdbuf->state.deferred_clear_count++] =
-         candidate;
+       cmdbuf->state.deferred_clear_count + cand_count <=
+          PANVK_MAX_DEFERRED_CLEARS) {
+      for (uint32_t c = 0; c < cand_count; c++) {
+         cmdbuf->state.deferred_clears[cmdbuf->state.deferred_clear_count++] =
+            candidates[c];
+      }
       memset(&cmdbuf->state.gfx.render.fbds, 0,
              sizeof(cmdbuf->state.gfx.render.fbds));
       memset(&cmdbuf->state.gfx.render.oq, 0,
@@ -11942,7 +12012,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
       rs.depth_bias.clamp = rects[0].z;
    }
 
-   result = build_zsd(cmdbuf, dcd_flags.earlyzs, &rs, &zsd_gpu);
+   result = build_zsd(cmdbuf, dcd_flags.earlyzs, &rs, &zsd_gpu, NULL);
    if (result != VK_SUCCESS)
       return;
 
@@ -11959,7 +12029,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
          z = rect.z;
          rs.depth_bias.enable = rect.z != 0.0f;
          rs.depth_bias.clamp = rect.z;
-         result = build_zsd(cmdbuf, dcd_flags.earlyzs, &rs, &zsd_gpu);
+         result = build_zsd(cmdbuf, dcd_flags.earlyzs, &rs, &zsd_gpu, NULL);
          if (result != VK_SUCCESS)
             return;
       }

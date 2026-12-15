@@ -254,13 +254,6 @@ impl WordCopies<'_> {
                 }
             }
             SrcMod::FAbs | SrcMod::FNeg | SrcMod::FNegAbs => {
-                // If we are trying to propagate a float modifier into this
-                // source, both instructions need to have the same float type,
-                // up to a vector.
-                if copy.src_type.scalar_type() != src_type.scalar_type() {
-                    return;
-                }
-
                 // If we have a float source modifier sitting between the two
                 // swizzles, we need to ensure that src.swizzle respects it so
                 // that we can re-order the copy source modifier and the
@@ -696,6 +689,18 @@ impl ByteCopies<'_> {
                         let ssa = vec[usize::from(w)];
                         self.add_word_copy(ssa, op.src.clone().word(w));
                     }
+                }
+            }
+            Op::MkVecV2I8(op) => {
+                if let DstRef::SSA(vec) = &op.dst.dst_ref {
+                    let bytes = [
+                        self.chase_src_byte(&op.srcs[0], 0),
+                        self.chase_src_byte(&op.srcs[1], 0),
+                        ByteCopy::ZERO,
+                        ByteCopy::ZERO,
+                    ];
+                    debug_assert!(vec.comps() == 1);
+                    self.copies.insert(vec[0], PerByteWordCopy::new(bytes));
                 }
             }
             Op::MkVecV2I16(op) => {

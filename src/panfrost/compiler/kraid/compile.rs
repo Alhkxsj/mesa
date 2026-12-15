@@ -302,12 +302,12 @@ pub extern "C" fn kraid_compile_nir(
     }
     pass!(s.opt_var());
     pass!(s.opt_dce());
+    pass!(s.opt_exec_units());
     pass!(s.opt_normalize_consts());
     pass!(s.lower_small_constants());
     if inputs.fau.promote_immediates {
         pass!(s.opt_promote_consts(&mut info.fau));
     }
-    pass!(s.opt_exec_units());
     pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
     pass!(s.legalize_late());
