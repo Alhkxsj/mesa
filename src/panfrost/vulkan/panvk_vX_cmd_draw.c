@@ -1307,6 +1307,9 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    /* We mask the dirty sysvals by the shader usage, and only flag
     * the push uniforms dirty if those intersect. */
+   if (BITSET_IS_EMPTY(dirty_sysvals))
+      return;
+
    BITSET_DECLARE(dirty_shader_sysvals, MAX_SYSVAL_FAUS);
    BITSET_AND(dirty_shader_sysvals, dirty_sysvals, vs->fau.used_sysvals);
    if (!BITSET_IS_EMPTY(dirty_shader_sysvals))

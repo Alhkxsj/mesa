@@ -358,11 +358,10 @@ struct panvk_cmd_graphics_state {
 
 #define set_gfx_sysval(__cmdbuf, __dirty, __name, __val)                       \
    do {                                                                        \
-      struct panvk_graphics_sysvals __new_sysval;                              \
-      __new_sysval.__name = __val;                                             \
-      if (memcmp(&(__cmdbuf)->state.gfx.sysvals.__name, &__new_sysval.__name,  \
-                 sizeof(__new_sysval.__name))) {                               \
-         (__cmdbuf)->state.gfx.sysvals.__name = __new_sysval.__name;           \
+      __typeof__((__cmdbuf)->state.gfx.sysvals.__name) __new_val = (__val);    \
+      if (memcmp(&(__cmdbuf)->state.gfx.sysvals.__name, &__new_val,            \
+                 sizeof(__new_val))) {                                         \
+         (__cmdbuf)->state.gfx.sysvals.__name = __new_val;                     \
          BITSET_SET_RANGE(__dirty, sysval_fau_start(graphics, __name),         \
                           sysval_fau_end(graphics, __name));                   \
       }                                                                        \

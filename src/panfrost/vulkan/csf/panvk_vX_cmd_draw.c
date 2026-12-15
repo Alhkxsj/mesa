@@ -3001,6 +3001,121 @@ cmd_emit_fau_push_ubos_impl(
          gpu_desc_loaded = true;
       }
 
+      const bool emit_oob =
+         dev->vk.enabled_features.robustBufferAccess && total_bytes >= 16u;
+      const uint32_t burst_instrs =
+         DIV_ROUND_UP(total_bytes, 32u) * (5u + 3u * repeat_count) + 6u;
+      const uint32_t oob_instrs = emit_oob ? (18u + 2u * repeat_count) : 0u;
+      const uint32_t max_flat_instrs = 6u + burst_instrs + oob_instrs;
+
+      cs_flush_pending_if(b);
+      if (likely(cs_cur_block(b) == NULL &&
+                 cs_is_valid(b) &&
+                 b->cur_chunk.buffer.cpu != NULL &&
+                 max_flat_instrs + JUMP_SEQ_INSTR_COUNT <=
+                    b->cur_chunk.buffer.capacity &&
+                 cs_reserve_instrs(b, max_flat_instrs))) {
+         uint64_t *chunk_cpu = b->cur_chunk.buffer.cpu;
+         const uint32_t br_type_pos = b->cur_chunk.pos;
+         cs_branch(b, 0, MALI_CS_CONDITION_NEQUAL, desc_type);
+
+         /* Fast path: entire pushed span fits inside the bound UBO range. */
+         cs_add_imm32(b, rem_size, buf_size, -(int32_t)end_bytes);
+         const uint32_t br_size_pos = b->cur_chunk.pos;
+         cs_branch(b, 0, MALI_CS_CONDITION_LESS, rem_size);
+
+         emit_fau_push_ubo_burst_copy(b, ubo_ptr, fau_dst, push_uniforms_gpu,
+                                      pu->ubo_offset, dst_base, total_bytes,
+                                      repeat_count, repeat_stride, wide_repeat);
+
+         if (emit_oob) {
+            const bool fast_pending_stores = b->cur_ls_tracker->pending_stores;
+            const uint32_t br_done_pos = b->cur_chunk.pos;
+            cs_emit(b, BRANCH, I) {
+               I.offset = 0;
+               I.condition = MALI_CS_CONDITION_ALWAYS;
+               I.value = 0;
+            }
+
+            const uint32_t oob_pos = b->cur_chunk.pos;
+            chunk_cpu[br_size_pos] =
+               (chunk_cpu[br_size_pos] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(oob_pos - br_size_pos - 1);
+
+            struct cs_index dst_cur = cs_scratch_reg64(b, 0);
+            struct cs_index src_cur = cs_scratch_reg64(b, 14);
+            if (pu->ubo_offset)
+               cs_add_imm64(b, src_cur, ubo_ptr, (int32_t)pu->ubo_offset);
+            else
+               cs_move_reg64(b, src_cur, ubo_ptr);
+            cs_move64_to(b, dst_cur, push_uniforms_gpu + dst_base);
+            cs_add_imm32(b, rem_size, buf_size,
+                         -(int32_t)((uint32_t)pu->ubo_offset + 16u));
+
+            const uint32_t loop_top = b->cur_chunk.pos;
+            const uint32_t br_loop_exit = b->cur_chunk.pos;
+            cs_branch(b, 0, MALI_CS_CONDITION_LESS, rem_size);
+
+            struct cs_index data = cs_scratch_reg_tuple(b, 8, 4);
+            cs_load_to(b, data, src_cur, BITFIELD_MASK(4), 0);
+            cs_flush_loads(b);
+            if (repeat_count == 1) {
+               cs_store(b, data, dst_cur, BITFIELD_MASK(4), 0);
+            } else if (!wide_repeat) {
+               for (uint32_t r = 0; r < repeat_count; r++)
+                  cs_store(b, data, dst_cur, BITFIELD_MASK(4),
+                           (int32_t)(r * repeat_stride));
+            } else {
+               cs_move_reg64(b, fau_dst, dst_cur);
+               for (uint32_t r = 0; r < repeat_count; r++) {
+                  cs_store(b, data, fau_dst, BITFIELD_MASK(4), 0);
+                  if (r + 1 < repeat_count)
+                     cs_add_imm64(b, fau_dst, fau_dst,
+                                  (int32_t)repeat_stride);
+               }
+            }
+            cs_flush_stores(b);
+            cs_add_imm64(b, src_cur, src_cur, 16);
+            cs_add_imm64(b, dst_cur, dst_cur, 16);
+            cs_add_imm32(b, rem_size, rem_size, -16);
+
+            const int32_t back_off =
+               (int32_t)loop_top - (int32_t)b->cur_chunk.pos - 1;
+            cs_emit(b, BRANCH, I) {
+               I.offset = back_off;
+               I.condition = MALI_CS_CONDITION_ALWAYS;
+               I.value = 0;
+            }
+
+            const uint32_t loop_end = b->cur_chunk.pos;
+            chunk_cpu[br_loop_exit] =
+               (chunk_cpu[br_loop_exit] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(loop_end - br_loop_exit - 1);
+
+            if (wide_repeat)
+               cs_move64_to(b, fau_dst, push_uniforms_gpu);
+
+            const uint32_t done_pos = b->cur_chunk.pos;
+            chunk_cpu[br_done_pos] =
+               (chunk_cpu[br_done_pos] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(done_pos - br_done_pos - 1);
+            chunk_cpu[br_type_pos] =
+               (chunk_cpu[br_type_pos] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(done_pos - br_type_pos - 1);
+            b->cur_ls_tracker->pending_stores |= fast_pending_stores;
+         } else {
+            const uint32_t done_pos = b->cur_chunk.pos;
+            chunk_cpu[br_size_pos] =
+               (chunk_cpu[br_size_pos] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(done_pos - br_size_pos - 1);
+            chunk_cpu[br_type_pos] =
+               (chunk_cpu[br_type_pos] & ~BITFIELD64_MASK(16)) |
+               (uint16_t)(int16_t)(done_pos - br_type_pos - 1);
+         }
+         assert(b->cur_chunk.buffer.cpu == chunk_cpu);
+         continue;
+      }
+
       cs_if(b, MALI_CS_CONDITION_EQUAL, desc_type) {
          /* Fast path: entire pushed span fits inside the bound UBO range. */
          cs_add_imm32(b, rem_size, buf_size, -(int32_t)end_bytes);
@@ -3009,7 +3124,7 @@ cmd_emit_fau_push_ubos_impl(
                                          pu->ubo_offset, dst_base, total_bytes,
                                          repeat_count, repeat_stride, wide_repeat);
          }
-         if (dev->vk.enabled_features.robustBufferAccess && total_bytes >= 16u) {
+         if (emit_oob) {
             cs_else(b) {
                /* Partial-OOB robustness fallback: because buf_size <
                 * ubo_offset + total_bytes here, every in-bounds 16B chunk is

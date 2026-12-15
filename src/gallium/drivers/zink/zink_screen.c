@@ -3889,6 +3889,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       case VK_DRIVER_ID_MESA_VENUS:
       /* db descriptor mode is known to be broken on IMG proprietary drivers */
       case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
+      /* On PanVK CSF, push descriptors unlock CPU-side FAU push-UBO resolution
+       * (avoiding GPU descriptor loads, waits, and CSF branches per draw) and
+       * eliminate per-draw vkGetDescriptorEXT overhead. */
+      case VK_DRIVER_ID_MESA_PANVK:
          zink_descriptor_mode = ZINK_DESCRIPTOR_MODE_LAZY;
 	 break;
       default:

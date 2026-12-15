@@ -60,7 +60,7 @@ get_desc_slot_ptr(struct panvk_descriptor_set *set, uint32_t binding,
    return (char *)set->descs.host + offset * PANVK_DESCRIPTOR_SIZE;
 }
 
-static void
+static inline void
 write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
                 uint32_t elem, uint32_t desc_offset, const void *desc_data,
                 size_t desc_size)
@@ -199,7 +199,7 @@ write_combined_image_sampler(struct panvk_descriptor_set *set,
    }
 }
 
-static void
+static inline void
 write_buffer_desc(struct panvk_descriptor_set *set,
                   const VkDescriptorBufferInfo *const info, uint32_t binding,
                   uint32_t elem, VkDescriptorType type)

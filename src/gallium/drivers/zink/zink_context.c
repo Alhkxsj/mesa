@@ -3626,8 +3626,13 @@ zink_batch_rp(struct zink_context *ctx)
 {
    assert(!(ctx->in_rp && ctx->rp_changed));
    if (!ctx->track_renderpasses && !ctx->blitting) {
-      if (ctx->rp_tc_info_updated)
+      if (ctx->rp_tc_info_updated) {
          zink_parse_tc_info(ctx);
+         if (ctx->in_rp && !ctx->rp_layout_changed) {
+            ctx->rp_tc_info_updated = false;
+            return;
+         }
+      }
    }
    if (ctx->in_rp && !ctx->rp_layout_changed)
       return;
@@ -3717,6 +3722,8 @@ zink_batch_no_rp_safe(struct zink_context *ctx)
       }
    }
    ctx->in_rp = false;
+   if (!ctx->track_renderpasses)
+      ctx->rp_tc_info_updated = true;
    for (unsigned i = 0; i < ctx->fb_state.nr_cbufs; i++) {
       ctx->dynamic_fb.attachments[i].resolveImageView = VK_NULL_HANDLE;
       if (ctx->fb_state.cbufs[i].texture && ctx->dynamic_fb.attachments[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)
