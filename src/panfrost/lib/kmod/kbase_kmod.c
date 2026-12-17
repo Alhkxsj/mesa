@@ -586,12 +586,14 @@ to_kbase_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
       value |= ((uint64_t)kdev->gpu_mem_group << 22) & (0xfull << 22);
    if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
       value |= BASE_MEM_PROT_GPU_EX;
-      value &= ~BASE_MEM_PROT_GPU_WR;
+      value &= ~(BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA |
+                 BASE_MEM_CACHED_CPU | BASE_MEM_COHERENT_LOCAL |
+                 BASE_MEM_COHERENT_SYSTEM);
    } else {
       value |= BASE_MEM_SAME_VA;
+      if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+         value |= BASE_MEM_CACHED_CPU;
    }
-   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
-      value |= BASE_MEM_CACHED_CPU;
    if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
       value |= BASE_MEM_UNCACHED_GPU;
    if (flags & PAN_KMOD_BO_FLAG_CSF_EVENT) {
@@ -854,11 +856,14 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    uint64_t req_memory_flags = to_kbase_mem_flags(base, flags);
    uint64_t memory_flags = 0;
    uint64_t handle = 0;
+   bool use_ex = dev->is_csf &&
+                 pan_kmod_driver_version_at_least(&base->driver, 1, 9);
    int prot = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) ? PROT_NONE :
                                                 PROT_READ | PROT_WRITE;
 
    for (unsigned attempt = 0; attempt < 2; attempt++) {
-      if (dev->is_csf && pan_kmod_driver_version_at_least(&base->driver, 1, 9)) {
+      bool allocated = false;
+      if (use_ex) {
          union kbase_ioctl_mem_alloc_ex req = {
             .in = {
                .va_pages = size / KBASE_PAGE_SIZE,
@@ -867,14 +872,21 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
             },
          };
          if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
-            if (attempt == 0 && errno == ENOMEM &&
-                kbase_bo_cache_purge(dev, NULL))
+            if (errno == ENOTTY) {
+               use_ex = false;
+            } else if (attempt == 0 && errno == ENOMEM &&
+                       kbase_bo_cache_purge(dev, NULL)) {
                continue;
-            goto error;
+            } else {
+               goto error;
+            }
+         } else {
+            memory_flags = req.out.flags;
+            handle = req.out.gpu_va;
+            allocated = true;
          }
-         memory_flags = req.out.flags;
-         handle = req.out.gpu_va;
-      } else {
+      }
+      if (!allocated) {
          union kbase_ioctl_mem_alloc req = {
             .in = {
                .va_pages = size / KBASE_PAGE_SIZE,

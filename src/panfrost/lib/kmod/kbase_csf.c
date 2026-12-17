@@ -326,7 +326,7 @@ kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
    *out = (struct drm_panthor_csif_info){
       .csg_slot_count = ctx->caps.group_count,
       .cs_slot_count = ctx->caps.streams_per_group,
-      .cs_reg_count = 128,
+      .cs_reg_count = pan_arch(ctx->dev->props.gpu_id) >= 12 ? 128 : 96,
       .scoreboard_slot_count = cs_slots,
       .unpreserved_cs_reg_count = 4,
    };
@@ -634,14 +634,18 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
             .dvs_buf = dvs_buf,
          },
       };
-      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+         group->handle = req.out.group_handle;
+         return group;
+      }
+      if (errno != ENOTTY) {
          int error = errno;
          free(group);
          errno = error;
          return NULL;
       }
-      group->handle = req.out.group_handle;
-   } else {
+   }
+   {
       union kbase_ioctl_cs_queue_group_create_1_6 req = {
          .in = {
             .tiler_mask = 1,
@@ -778,40 +782,47 @@ queue_create_common(struct kbase_csf_context *ctx,
       queue->group = group;
       queue->group_handle = group->handle;
       atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
-   } else if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      union kbase_ioctl_cs_queue_group_create_1_18 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
-         goto fail;
-      queue->group_handle = req.out.group_handle;
-      queue->group_valid = 1;
    } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
-         goto fail;
-      queue->group_handle = req.out.group_handle;
-      queue->group_valid = 1;
+      bool created = false;
+      if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
+         union kbase_ioctl_cs_queue_group_create_1_18 req = {
+            .in = {
+               .tiler_mask = 1,
+               .fragment_mask = core_mask,
+               .compute_mask = core_mask,
+               .cs_min = 1,
+               .priority = priority,
+               .tiler_max = 1,
+               .fragment_max = core_max,
+               .compute_max = core_max,
+            },
+         };
+         if (!ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+            queue->group_handle = req.out.group_handle;
+            queue->group_valid = 1;
+            created = true;
+         } else if (errno != ENOTTY) {
+            goto fail;
+         }
+      }
+      if (!created) {
+         union kbase_ioctl_cs_queue_group_create_1_6 req = {
+            .in = {
+               .tiler_mask = 1,
+               .fragment_mask = core_mask,
+               .compute_mask = core_mask,
+               .cs_min = 1,
+               .priority = priority,
+               .tiler_max = 1,
+               .fragment_max = core_max,
+               .compute_max = core_max,
+            },
+         };
+         if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
+            goto fail;
+         queue->group_handle = req.out.group_handle;
+         queue->group_valid = 1;
+      }
    }
 
    union kbase_ioctl_cs_queue_bind bind = {0};

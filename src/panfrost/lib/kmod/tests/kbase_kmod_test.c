@@ -83,6 +83,7 @@ static unsigned drm_version_calls;
 static unsigned ioctl_calls;
 static unsigned exec_init_calls;
 static unsigned mem_alloc_calls;
+static unsigned mem_alloc_ex_calls;
 static unsigned mem_free_calls;
 static unsigned mem_sync_calls;
 static unsigned jit_init_calls;
@@ -122,6 +123,8 @@ static bool fail_set_flags;
 static bool fail_tracking_mmap;
 static bool fail_bo_mmap;
 static bool fail_mem_alloc;
+static bool reject_mem_alloc_ex;
+static uint64_t last_mem_alloc_in_flags;
 static bool fail_exec_init;
 static bool large_props;
 static bool malformed_props;
@@ -197,7 +200,7 @@ reset_fake(void)
    }
    memset(mappings, 0, sizeof(mappings));
    mapping_count = mmap_calls = munmap_calls = close_calls = drm_version_calls = 0;
-   ioctl_calls = exec_init_calls = mem_alloc_calls = mem_free_calls = 0;
+   ioctl_calls = exec_init_calls = mem_alloc_calls = mem_alloc_ex_calls = mem_free_calls = 0;
    mem_sync_calls = last_sync_type = 0;
    jit_init_calls = heap_init_calls = heap_term_calls = alias_calls = 0;
    heap_context = 0x90000000ull;
@@ -213,6 +216,8 @@ reset_fake(void)
    unexpected_calls = 0;
    reject_csf = reject_jm = fail_set_flags = fail_tracking_mmap = false;
    fail_bo_mmap = fail_exec_init = fail_mem_alloc = large_props = malformed_props = false;
+   reject_mem_alloc_ex = false;
+   last_mem_alloc_in_flags = 0;
    import_reject_flags_mask = 0;
    last_import_in_flags = 0;
    csf = true;
@@ -346,7 +351,13 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    if (request == KBASE_IOCTL_MEM_ALLOC_EX) {
       union kbase_ioctl_mem_alloc_ex *req = arg;
       mem_alloc_calls++;
+      mem_alloc_ex_calls++;
       check(csf && version_major == 1 && version_minor >= 9);
+      last_mem_alloc_in_flags = req->in.flags;
+      if (reject_mem_alloc_ex) {
+         errno = ENOTTY;
+         return -1;
+      }
       check(req->in.va_pages > 0 && req->in.commit_pages == req->in.va_pages);
       if (fail_mem_alloc) {
          errno = ENOMEM;
@@ -363,7 +374,8 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    if (request == KBASE_IOCTL_MEM_ALLOC) {
       union kbase_ioctl_mem_alloc *req = arg;
       mem_alloc_calls++;
-      check(!csf || version_major != 1 || version_minor < 9);
+      check(!csf || version_major != 1 || version_minor < 9 || reject_mem_alloc_ex);
+      last_mem_alloc_in_flags = req->in.flags;
       check(req->in.va_pages > 0 && req->in.commit_pages == req->in.va_pages);
       if (fail_mem_alloc) {
          errno = ENOMEM;
@@ -842,9 +854,14 @@ test_executable_alloc(void)
    reset_fake();
    struct pan_kmod_dev *dev = create_device(0);
    check(dev != NULL);
-   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
-                                               PAN_KMOD_BO_FLAG_EXECUTABLE);
+   struct pan_kmod_bo *bo =
+      pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
+                        PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP);
    check(bo != NULL && mem_alloc_calls == 1);
+   check(last_mem_alloc_in_flags & BASE_MEM_PROT_GPU_EX);
+   check(!(last_mem_alloc_in_flags &
+           (BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA | BASE_MEM_CACHED_CPU |
+            BASE_MEM_COHERENT_LOCAL | BASE_MEM_COHERENT_SYSTEM)));
    check(pan_kmod_bo_size(bo) == PAGE_SIZE);
    pan_kmod_bo_put(bo);
    check(mem_free_calls == 1 && munmap_calls == 1);
@@ -882,6 +899,24 @@ test_executable_alloc(void)
    check(pan_kmod_bo_alloc(dev, NULL, UINT64_MAX, 0) == NULL && errno == EINVAL);
    check(pan_kmod_bo_alloc(dev, NULL, 0, 0) == NULL && errno == EINVAL);
    check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) == NULL && errno == EINVAL);
+   kbase_kmod_ops.dev_destroy(dev);
+}
+
+static void
+test_mem_alloc_ex_fallback(void)
+{
+   reset_fake();
+   reject_mem_alloc_ex = true;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev);
+
+   struct pan_kmod_vm *vm =
+      pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm);
+   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE, 0);
+   check(bo && mem_alloc_ex_calls == 1 && mem_alloc_calls == 2);
+   pan_kmod_bo_put(bo);
+   pan_kmod_vm_destroy(vm);
    kbase_kmod_ops.dev_destroy(dev);
 }
 
@@ -1279,6 +1314,34 @@ test_g925_model(void)
 }
 
 static void
+test_g710_model(void)
+{
+   uint8_t blob[128];
+   size_t size = 0;
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_ID, 4, 0xa8620000);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_CORE_FEATURES, 4, 0);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_SHADER_PRESENT, 8, 0x3ff);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_MMU_FEATURES, 4, 48);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_FEATURES, 8, 1ull << 2);
+   struct pan_kmod_dev_props props;
+   check(kbase_kmod_parse_props(blob, size, &props));
+   const struct pan_model *model =
+      pan_get_model(props.gpu_id, props.gpu_variant,
+                    util_bitcount64(props.shader_present), props.gpu_features);
+   check(model && strcmp(model->name, "Mali-G710") == 0);
+
+   reset_fake();
+   version_minor = 18;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev);
+   struct pan_kmod_dev_props saved = dev->props;
+   dev->props = props;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props = saved;
+   kbase_kmod_ops.dev_destroy(dev);
+}
+
+static void
 test_bo_cache(void)
 {
    /* 1. Basic HIT, LIFO order, flags/size isolation, and vm_destroy purge */
@@ -1376,6 +1439,7 @@ main(int argc, char **argv)
       test_reopen();
       test_alloc_map_vm();
       test_executable_alloc();
+      test_mem_alloc_ex_fallback();
       test_jit_heap();
       test_alias();
       test_sync_provider();
@@ -1383,6 +1447,7 @@ main(int argc, char **argv)
       test_import();
       test_perf_unsupported();
       test_g925_model();
+      test_g710_model();
       test_bo_cache();
    }
    check(unexpected_calls == 0);
