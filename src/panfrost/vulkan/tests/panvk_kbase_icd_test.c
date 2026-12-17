@@ -579,11 +579,26 @@ ioctl(int fd, unsigned long request, ...)
       return 0;
    }
    if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 ||
+       request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35 ||
        request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
-      union kbase_ioctl_cs_queue_group_create_1_18 *r = arg;
-      CHECK(r->in.cs_min >= 1 && r->in.cs_min <= 3);
-      current_group = next_group++;
-      r->out.group_handle = current_group;
+      uint32_t cs_min;
+      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) {
+         union kbase_ioctl_cs_queue_group_create_1_18 *r = arg;
+         cs_min = r->in.cs_min;
+         current_group = next_group++;
+         r->out.group_handle = current_group;
+      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35) {
+         union kbase_ioctl_cs_queue_group_create_1_35 *r = arg;
+         cs_min = r->in.cs_min;
+         current_group = next_group++;
+         r->out.group_handle = current_group;
+      } else {
+         union kbase_ioctl_cs_queue_group_create *r = arg;
+         cs_min = r->in.cs_min;
+         current_group = next_group++;
+         r->out.group_handle = current_group;
+      }
+      CHECK(cs_min >= 1 && cs_min <= 3);
       return 0;
    }
    if (request == KBASE_IOCTL_CS_QUEUE_BIND) {

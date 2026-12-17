@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,8 @@ struct kbase_kmod_dev {
    bool jit_initialized;
    bool is_csf;
    bool alias_cleanup_uncertain;
+   atomic_int mem_alloc_ex_variant;
+   atomic_int mem_import_variant;
    uint8_t gpu_mem_group;
    bool dma_heap_uncached;
    int dma_heap_fd;
@@ -363,6 +366,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       return NULL;
    }
    dev->dma_heap_fd = -1;
+   atomic_init(&dev->mem_alloc_ex_variant, -1);
+   atomic_init(&dev->mem_import_variant, -1);
    struct util_sync_provider *sync = kbase_sync_provider_create();
    if (!sync) {
       int error = errno;
@@ -856,14 +861,20 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    uint64_t req_memory_flags = to_kbase_mem_flags(base, flags);
    uint64_t memory_flags = 0;
    uint64_t handle = 0;
-   bool use_ex = dev->is_csf &&
-                 pan_kmod_driver_version_at_least(&base->driver, 1, 9);
+   int alloc_variant =
+      atomic_load_explicit(&dev->mem_alloc_ex_variant, memory_order_relaxed);
+   if (alloc_variant < 0) {
+      alloc_variant = dev->is_csf &&
+                      pan_kmod_driver_version_at_least(&base->driver, 1, 9);
+      atomic_store_explicit(&dev->mem_alloc_ex_variant, alloc_variant,
+                            memory_order_relaxed);
+   }
    int prot = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) ? PROT_NONE :
                                                 PROT_READ | PROT_WRITE;
 
    for (unsigned attempt = 0; attempt < 2; attempt++) {
       bool allocated = false;
-      if (use_ex) {
+      if (alloc_variant) {
          union kbase_ioctl_mem_alloc_ex req = {
             .in = {
                .va_pages = size / KBASE_PAGE_SIZE,
@@ -873,7 +884,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
          };
          if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
             if (errno == ENOTTY) {
-               use_ex = false;
+               alloc_variant = 0;
+               atomic_store_explicit(&dev->mem_alloc_ex_variant, 0,
+                                     memory_order_relaxed);
             } else if (attempt == 0 && errno == ENOMEM &&
                        kbase_bo_cache_purge(dev, NULL)) {
                continue;
@@ -959,6 +972,41 @@ kbase_kmod_bo_free(struct pan_kmod_bo *base)
    kbase_kmod_bo_destroy_now(bo);
 }
 
+static int
+kbase_mem_import_ioctl(int fd, bool pbha, uint64_t flags, int *handle_fd,
+                       uint64_t *out_flags, uint64_t *out_gpu_va,
+                       uint64_t *out_pages)
+{
+   if (pbha) {
+      union kbase_ioctl_mem_import_pbha req = {
+         .in = {
+            .flags = flags,
+            .phandle = (uintptr_t)handle_fd,
+            .type = BASE_MEM_IMPORT_TYPE_UMM,
+         },
+      };
+      if (ioctl(fd, KBASE_IOCTL_MEM_IMPORT_PBHA, &req))
+         return -1;
+      *out_flags = req.out.flags;
+      *out_gpu_va = req.out.gpu_va;
+      *out_pages = req.out.va_pages;
+      return 0;
+   }
+   union kbase_ioctl_mem_import req = {
+      .in = {
+         .flags = flags,
+         .phandle = (uintptr_t)handle_fd,
+         .type = BASE_MEM_IMPORT_TYPE_UMM,
+      },
+   };
+   if (ioctl(fd, KBASE_IOCTL_MEM_IMPORT, &req))
+      return -1;
+   *out_flags = req.out.flags;
+   *out_gpu_va = req.out.gpu_va;
+   *out_pages = req.out.va_pages;
+   return 0;
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
 {
@@ -1001,29 +1049,40 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL,
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
    };
-   union kbase_ioctl_mem_import req;
+   uint64_t import_out_flags = 0;
+   uint64_t cookie = 0;
+   uint64_t pages = 0;
    int import_ret = -1;
+   int import_variant =
+      atomic_load_explicit(&dev->mem_import_variant, memory_order_relaxed);
+   if (import_variant < 0)
+      import_variant = pan_kmod_driver_version_at_least(&base->driver, 1, 36);
    for (unsigned i = 0; i < ARRAY_SIZE(import_flag_sets); i++) {
-      req = (union kbase_ioctl_mem_import){
-         .in = {
-            .flags = import_flag_sets[i],
-            .phandle = (uintptr_t)&handle_fd,
-            .type = BASE_MEM_IMPORT_TYPE_UMM,
-         },
-      };
-      import_ret = ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req);
+      import_ret = -1;
+      for (unsigned pass = 0; pass < 2; pass++) {
+         bool pbha = pass ? !import_variant : import_variant;
+         import_ret = kbase_mem_import_ioctl(base->fd, pbha,
+                                              import_flag_sets[i], &handle_fd,
+                                              &import_out_flags, &cookie, &pages);
+         if (import_ret == 0 || errno != ENOTTY) {
+            import_variant = pbha;
+            if (atomic_load_explicit(&dev->mem_import_variant,
+                                     memory_order_relaxed) != pbha)
+               atomic_store_explicit(&dev->mem_import_variant, pbha,
+                                     memory_order_relaxed);
+            break;
+         }
+      }
       if (import_ret == 0 || errno != EINVAL)
          break;
    }
    if (import_ret)
       goto error;
 
-   uint64_t cookie = req.out.gpu_va;
-   uint64_t pages = req.out.va_pages;
    bool valid = cookie && cookie <= INT64_MAX &&
                 !(cookie & (KBASE_PAGE_SIZE - 1)) &&
                 pages && pages <= SIZE_MAX / KBASE_PAGE_SIZE &&
-                !(req.out.flags & (BASE_MEM_UNCACHED_GPU | BASE_MEM_PROT_GPU_EX));
+                !(import_out_flags & (BASE_MEM_UNCACHED_GPU | BASE_MEM_PROT_GPU_EX));
    if (!valid) {
       /* The output is unverified, so we cannot tell whether the cookie belongs
        * to this call.  Only local cleanup is safe.
@@ -1042,7 +1101,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
     *  - otherwise the kernel reserved and mapped the region itself and the
     *    returned value is already a real GPU VA.
     */
-   if (req.out.flags & (BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA)) {
+   if (import_out_flags & (BASE_MEM_NEED_MMAP | BASE_MEM_SAME_VA)) {
       /* PROT_NONE is required, not merely preferable.  The mmap consistency
        * check is "CPU_RD || !VM_READ" and "CPU_WR || !VM_WRITE", so a mapping
        * with neither VM_READ nor VM_WRITE always passes, while asking for CPU
@@ -1090,11 +1149,11 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
       if (cpu != MAP_FAILED)
          bo->dmabuf_cpu = cpu;
    }
-   bo->memory_flags = req.out.flags;
+   bo->memory_flags = import_out_flags;
    pan_kmod_bo_init(&bo->base, base, NULL, size,
                     PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP,
                     previous + 1);
-   if (!(req.out.flags & BASE_MEM_COHERENT_SYSTEM))
+   if (!(import_out_flags & BASE_MEM_COHERENT_SYSTEM))
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
    if (bo->dmabuf_cpu) {
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
@@ -1277,7 +1336,7 @@ kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
    if (!dev || !kbase_kmod_is_csf(dev))
       return false;
-   if (dev->driver.version.major != 1 || dev->driver.version.minor < 18)
+   if (dev->driver.version.major != 1 || dev->driver.version.minor < 12)
       return false;
    if (pan_arch(dev->props.gpu_id) < 10)
       return false;

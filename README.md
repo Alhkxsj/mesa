@@ -10,6 +10,7 @@ Independent fork — not affiliated with Mesa, Arm, MediaTek, or Khronos. Report
 
 Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991, `mali_kbase` r49p1, UAPI `1.30`), with runtime support for **Mali-G720-Immortalis MC12** (Dimensity 9300+ / MT6989, `mali_kbase` r44, UAPI `>= 1.18`):
 
+- **Kernel compatibility**: UAPI `1.12`–`1.38`; group creation probes the 120/112/40/32-byte CSG layouts with 1.18/1.6 and legacy `MEM_ALLOC` fallbacks, plus MTK PBHA `MEM_IMPORT`/`MEM_ALLOC_EX` variants. Pre-v12 GPUs report 96 CS registers; G710 (Pixel 7, UAPI `1.14`) is modeled.
 - **Vulkan 1.4** (195 device extensions on `main`) with a 4-tier API version fallback (`1.4` → `1.0`) for debugging.
 - **OpenGL 4.6 / GLES 3.2 via Zink** (including `GL_EXT_texture_compression_s3tc`, `rgtc`, `bptc`, `GL_KHR_shader_subgroup`, EDS3/GPL fast-linking, and zero-stall UMA buffer shadowing).
 - **Two Valhall shader compilers**: KRAID Rust (enabled by default in `/etc/profile.d/panvk-kbase.sh` via `PAN_USE_KRAID=all`, ~9% faster on `vkmark` and RT; instant fallback via `PAN_USE_KRAID=none`) and Bifrost C, both built in GitHub Actions arm64 CI (`.github/workflows/build-panvk-kraid.yml`).
