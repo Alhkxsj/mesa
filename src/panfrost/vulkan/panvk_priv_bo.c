@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * Copyright © 2021 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -37,6 +38,7 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
    struct pan_kmod_bo *bo =
       pan_kmod_bo_alloc(dev->kmod.dev, dev->kmod.vm, size, flags);
    if (!bo) {
+
       result = panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err_free_priv_bo;
    }
@@ -73,18 +75,22 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
          panvk_as_alloc(dev, heap, op.va.size,
                         pan_choose_gpu_va_alignment(dev->kmod.vm, op.va.size));
       if (!op.va.start) {
+
          result = panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_munmap_bo;
       }
    }
 
+
    ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
    if (ret) {
+
       result = panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err_return_va;
    }
 
    priv_bo->addr.dev = op.va.start;
+
 
    panvk_address_binding_report(dev, NULL, priv_bo->addr.dev,
                                 pan_kmod_bo_size(priv_bo->bo),

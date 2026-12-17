@@ -84,6 +84,8 @@ flush_sync_points(struct panvk_cmd_buffer *cmdbuf, uint8_t subqueue_mask)
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
 
       if (!cs_is_valid(b)) {
+         fprintf(stderr, "CS_INVALID subqueue=%u root_size=%zu cur_pos=%zu\n",
+                 i, (size_t)b->root_chunk.size, (size_t)b->cur_chunk.pos);
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
@@ -335,6 +337,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
 
       if (!cs_is_valid(b)) {
+         fprintf(stderr, "CS_INVALID_END subqueue=%u root_size=%zu cur_pos=%zu\n",
+                 i, (size_t)b->root_chunk.size, (size_t)b->cur_chunk.pos);
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
       } else if (kbase_compute && !(work_subqueues & BITFIELD_BIT(i))) {

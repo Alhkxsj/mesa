@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * Copyright © 2022 Collabora Ltd
  *
@@ -493,8 +494,10 @@ vk_meta_create_compute_pipeline(struct vk_device *device,
    VkPipeline pipeline;
    VkResult result = disp->CreateComputePipelines(_device, meta->pipeline_cache,
                                                   1, info, NULL, &pipeline);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+
       return result;
+   }
 
    *pipeline_out = (VkPipeline)vk_meta_cache_object(device, meta,
                                                     key_data, key_size,

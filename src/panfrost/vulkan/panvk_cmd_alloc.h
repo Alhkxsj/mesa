@@ -37,6 +37,7 @@ panvk_cmd_alloc_from_pool(struct panvk_cmd_buffer *cmdbuf,
       pan_pool_alloc_aligned(&pool->base, info.size, info.alignment);
 
    if (!ptr.gpu) {
+
       VkResult error =
          panvk_catch_indirect_alloc_failure(VK_ERROR_OUT_OF_DEVICE_MEMORY);
       vk_command_buffer_set_error(&cmdbuf->vk, error);

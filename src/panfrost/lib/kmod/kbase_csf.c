@@ -326,7 +326,7 @@ kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
    *out = (struct drm_panthor_csif_info){
       .csg_slot_count = ctx->caps.group_count,
       .cs_slot_count = ctx->caps.streams_per_group,
-      .cs_reg_count = 128,
+      .cs_reg_count = pan_arch(ctx->dev->props.gpu_id) >= 12 ? 128 : 96,
       .scoreboard_slot_count = cs_slots,
       .unpreserved_cs_reg_count = 4,
    };
@@ -598,7 +598,12 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
             .dvs_buf = dvs_buf,
          },
       };
-      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req)) {
+      int ret = csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req);
+      int saved_errno = ret ? errno : 0;
+      if (getenv("PANVK_KBASE_DIAG_CSF"))
+         fprintf(stderr, "KBASE_GROUP_CREATE abi=1.25 ret=%d errno=%d\\n",
+                 ret, saved_errno);
+      if (!ret) {
          group->handle = req.out.group_handle;
          if (getenv("PANVK_KBASE_DIAG_CSF"))
             fprintf(stderr,
@@ -634,14 +639,23 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
             .dvs_buf = dvs_buf,
          },
       };
-      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
-         int error = errno;
+      int ret = csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req);
+      int saved_errno = ret ? errno : 0;
+      if (getenv("PANVK_KBASE_DIAG_CSF"))
+         fprintf(stderr, "KBASE_GROUP_CREATE abi=1.18 ret=%d errno=%d\n",
+                 ret, saved_errno);
+      if (!ret) {
+         group->handle = req.out.group_handle;
+         return group;
+      }
+      if (saved_errno != ENOTTY) {
+         int error = saved_errno;
          free(group);
          errno = error;
          return NULL;
       }
-      group->handle = req.out.group_handle;
-   } else {
+   }
+   {
       union kbase_ioctl_cs_queue_group_create_1_6 req = {
          .in = {
             .tiler_mask = 1,
@@ -654,8 +668,13 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
             .compute_max = core_max,
          },
       };
-      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req)) {
-         int error = errno;
+      int ret = csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req);
+      int saved_errno = ret ? errno : 0;
+      if (getenv("PANVK_KBASE_DIAG_CSF"))
+         fprintf(stderr, "KBASE_GROUP_CREATE abi=1.6 ret=%d errno=%d\\n",
+                 ret, saved_errno);
+      if (ret) {
+         int error = saved_errno;
          free(group);
          errno = error;
          return NULL;
@@ -778,40 +797,47 @@ queue_create_common(struct kbase_csf_context *ctx,
       queue->group = group;
       queue->group_handle = group->handle;
       atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
-   } else if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      union kbase_ioctl_cs_queue_group_create_1_18 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
-         goto fail;
-      queue->group_handle = req.out.group_handle;
-      queue->group_valid = 1;
    } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
-         goto fail;
-      queue->group_handle = req.out.group_handle;
-      queue->group_valid = 1;
+      bool created = false;
+      if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
+         union kbase_ioctl_cs_queue_group_create_1_18 req = {
+            .in = {
+               .tiler_mask = 1,
+               .fragment_mask = core_mask,
+               .compute_mask = core_mask,
+               .cs_min = 1,
+               .priority = priority,
+               .tiler_max = 1,
+               .fragment_max = core_max,
+               .compute_max = core_max,
+            },
+         };
+         if (!ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+            queue->group_handle = req.out.group_handle;
+            queue->group_valid = 1;
+            created = true;
+         } else if (errno != ENOTTY) {
+            goto fail;
+         }
+      }
+      if (!created) {
+         union kbase_ioctl_cs_queue_group_create_1_6 req = {
+            .in = {
+               .tiler_mask = 1,
+               .fragment_mask = core_mask,
+               .compute_mask = core_mask,
+               .cs_min = 1,
+               .priority = priority,
+               .tiler_max = 1,
+               .fragment_max = core_max,
+               .compute_max = core_max,
+            },
+         };
+         if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
+            goto fail;
+         queue->group_handle = req.out.group_handle;
+         queue->group_valid = 1;
+      }
    }
 
    union kbase_ioctl_cs_queue_bind bind = {0};
@@ -1174,6 +1200,11 @@ queue_prepare_locked(struct kbase_csf_queue *queue, const void *commands,
    memcpy((uint8_t *)queue->ring_map + offset, commands, size);
    memset((uint8_t *)queue->ring_map + offset + size, 0, padded - size);
    if (csf_diag()) {
+      const uint8_t *b = commands;
+      fprintf(stderr, "RING_HEX q=%p off=%" PRIu64 " size=%u:", (const void *)queue, offset, size);
+      for (unsigned i = 0; i < size && i < 64; i++)
+         fprintf(stderr, " %02x", b[i]);
+      fprintf(stderr, "\n");
       queue->diag_write_off = offset;
       queue->diag_write_size = padded;
       queue->diag_write_ns = monotonic_ns();
@@ -1578,10 +1609,69 @@ check_notifications(struct kbase_csf_context *ctx)
    switch (notification.type) {
    case BASE_CSF_NOTIFICATION_EVENT:
       return 0;
-   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR:
+   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR: {
+      const struct base_gpu_queue_group_error *err =
+         &notification.payload.csg_error.error;
+      const uint8_t handle = notification.payload.csg_error.handle;
+
+      fprintf(stderr,
+              "[PANVK-KBASE] CSF group error: handle=%u type=%u\n",
+              (unsigned)handle, (unsigned)err->error_type);
+
+      switch (err->error_type) {
+      case BASE_GPU_QUEUE_GROUP_ERROR_FATAL:
+      case BASE_GPU_QUEUE_GROUP_ERROR_TIMEOUT:
+      case BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM:
+         fprintf(stderr,
+                 "[PANVK-KBASE] group payload: sideband=0x%016" PRIx64
+                 " status=0x%08" PRIx32 "\n",
+                 (uint64_t)err->payload.fatal_group.sideband,
+                 (uint32_t)err->payload.fatal_group.status);
+         break;
+
+      case BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FATAL:
+         fprintf(stderr,
+                 "[PANVK-KBASE] queue fatal: sideband=0x%016" PRIx64
+                 " status=0x%08" PRIx32
+                 " csi=%u has_extra=%u trace_id0=0x%08" PRIx32
+                 " trace_id1=0x%08" PRIx32 " trace_task=0x%08" PRIx32
+                 "\n",
+                 (uint64_t)err->payload.fatal_queue.sideband,
+                 (uint32_t)err->payload.fatal_queue.status,
+                 (unsigned)err->payload.fatal_queue.csi_index,
+                 (unsigned)err->payload.fatal_queue.has_extra,
+                 (uint32_t)err->payload.fatal_queue.trace_id0,
+                 (uint32_t)err->payload.fatal_queue.trace_id1,
+                 (uint32_t)err->payload.fatal_queue.trace_task);
+         break;
+
+      case BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FAULT:
+         fprintf(stderr,
+                 "[PANVK-KBASE] queue fault: sideband=0x%016" PRIx64
+                 " status=0x%08" PRIx32
+                 " csi=%u has_extra=%u trace_id0=0x%08" PRIx32
+                 " trace_id1=0x%08" PRIx32 " trace_task=0x%08" PRIx32
+                 "\n",
+                 (uint64_t)err->payload.fault_queue.sideband,
+                 (uint32_t)err->payload.fault_queue.status,
+                 (unsigned)err->payload.fault_queue.csi_index,
+                 (unsigned)err->payload.fault_queue.has_extra,
+                 (uint32_t)err->payload.fault_queue.trace_id0,
+                 (uint32_t)err->payload.fault_queue.trace_id1,
+                 (uint32_t)err->payload.fault_queue.trace_task);
+         break;
+
+      default:
+         fprintf(stderr,
+                 "[PANVK-KBASE] unknown CSF error type: %u\n",
+                 (unsigned)err->error_type);
+         break;
+      }
+
       ctx_mark_lost(ctx);
       errno = EIO;
       return -1;
+   }
    case BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP:
       return 0;
    default:

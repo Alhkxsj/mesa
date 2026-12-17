@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * Copyright © 2025 Arm Ltd.
  * Copyright © 2021 Collabora Ltd.
@@ -1639,8 +1640,11 @@ panvk_shader_upload(struct panvk_device *dev,
 
    shader->code_mem = panvk_pool_upload_aligned(
       &dev->mempools.exec, shader->bin_ptr, shader->bin_size, 128);
-   if (!panvk_priv_mem_check_alloc(shader->code_mem))
+
+   if (!panvk_priv_mem_check_alloc(shader->code_mem)) {
+
       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
 #if PAN_ARCH >= 9
    /* The inline constant pool is addressed as PC plus a 32-bit offset */
@@ -1670,8 +1674,10 @@ panvk_shader_upload(struct panvk_device *dev,
 #else
    if (shader->info.stage != MESA_SHADER_VERTEX) {
       shader->spd = panvk_pool_alloc_desc(&dev->mempools.rw, SHADER_PROGRAM);
-      if (!panvk_priv_mem_check_alloc(shader->spd))
+      if (!panvk_priv_mem_check_alloc(shader->spd)) {
+
          return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
 
       panvk_priv_mem_write_desc(shader->spd, 0, SHADER_PROGRAM, cfg) {
          cfg.stage = pan_shader_stage(&shader->info);

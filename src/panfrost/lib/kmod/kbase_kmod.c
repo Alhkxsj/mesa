@@ -323,6 +323,10 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       if (ioctl(fd, KBASE_IOCTL_VERSION_CHECK_JM, &ver))
          return NULL;
    }
+   if (getenv("PANVK_KBASE_DIAG_CSF"))
+      fprintf(stderr, "KBASE_VERSION_CHECK is_csf=%u major=%u minor=%u\\n",
+              is_csf, ver.major, ver.minor);
+
    if ((is_csf && ver.major != 1) || (!is_csf && ver.major < 11)) {
       errno = ENOTSUP;
       return NULL;
@@ -375,10 +379,14 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    struct pan_kmod_driver driver = {
       .version = {.major = ver.major, .minor = ver.minor},
    };
-   if (!is_csf || !pan_kmod_driver_version_at_least(&driver, 1, 9)) {
+   {
       struct kbase_ioctl_mem_exec_init exec_init = {.va_pages = 0x100000};
-      if (ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init))
+      if (ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init)) {
+
          props.supported_bo_flags &= ~PAN_KMOD_BO_FLAG_EXECUTABLE;
+      } else {
+
+      }
    }
 
    /* Non-imported kbase BOs use ARM64 userspace cache maintenance (dc cvac /
@@ -578,20 +586,24 @@ to_kbase_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
       (flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
       !(flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED);
    uint64_t value = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-                    BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                    (io_coherent ? BASE_MEM_COHERENT_SYSTEM
-                                 : BASE_MEM_COHERENT_LOCAL);
+                    BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
+   if (!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
+      value |= io_coherent ? BASE_MEM_COHERENT_SYSTEM
+                           : BASE_MEM_COHERENT_LOCAL;
+   }
    if (!io_coherent && kdev->gpu_mem_group &&
        !(flags & (PAN_KMOD_BO_FLAG_GPU_UNCACHED | PAN_KMOD_BO_FLAG_CSF_EVENT)))
       value |= ((uint64_t)kdev->gpu_mem_group << 22) & (0xfull << 22);
    if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
       value |= BASE_MEM_PROT_GPU_EX;
-      value &= ~BASE_MEM_PROT_GPU_WR;
+      value &= ~(BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA |
+                 BASE_MEM_CACHED_CPU | BASE_MEM_COHERENT_LOCAL |
+                 BASE_MEM_COHERENT_SYSTEM);
    } else {
       value |= BASE_MEM_SAME_VA;
+      if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+         value |= BASE_MEM_CACHED_CPU;
    }
-   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
-      value |= BASE_MEM_CACHED_CPU;
    if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
       value |= BASE_MEM_UNCACHED_GPU;
    if (flags & PAN_KMOD_BO_FLAG_CSF_EVENT) {
@@ -854,11 +866,17 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    uint64_t req_memory_flags = to_kbase_mem_flags(base, flags);
    uint64_t memory_flags = 0;
    uint64_t handle = 0;
+   /* Some vendor kernels (MTK 5.10, uAPI reported as 1.18) do not implement
+    * KBASE_IOCTL_MEM_ALLOC_EX (nr 59) and return ENOTTY.  Fall back to the
+    * legacy MEM_ALLOC request in that case. */
+   bool use_ex = dev->is_csf &&
+                 pan_kmod_driver_version_at_least(&base->driver, 1, 9);
    int prot = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) ? PROT_NONE :
                                                 PROT_READ | PROT_WRITE;
 
    for (unsigned attempt = 0; attempt < 2; attempt++) {
-      if (dev->is_csf && pan_kmod_driver_version_at_least(&base->driver, 1, 9)) {
+      bool allocated = false;
+      if (use_ex) {
          union kbase_ioctl_mem_alloc_ex req = {
             .in = {
                .va_pages = size / KBASE_PAGE_SIZE,
@@ -867,14 +885,22 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
             },
          };
          if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
-            if (attempt == 0 && errno == ENOMEM &&
-                kbase_bo_cache_purge(dev, NULL))
+            if (errno == ENOTTY) {
+               /* Kernel lacks MEM_ALLOC_EX; use the legacy ioctl below. */
+               use_ex = false;
+            } else if (attempt == 0 && errno == ENOMEM &&
+                       kbase_bo_cache_purge(dev, NULL)) {
                continue;
-            goto error;
+            } else {
+               goto error;
+            }
+         } else {
+            memory_flags = req.out.flags;
+            handle = req.out.gpu_va;
+            allocated = true;
          }
-         memory_flags = req.out.flags;
-         handle = req.out.gpu_va;
-      } else {
+      }
+      if (!allocated) {
          union kbase_ioctl_mem_alloc req = {
             .in = {
                .va_pages = size / KBASE_PAGE_SIZE,
@@ -883,6 +909,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
             },
          };
          if (ioctl(base->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
+
             if (attempt == 0 && errno == ENOMEM &&
                 kbase_bo_cache_purge(dev, NULL))
                continue;
@@ -1263,6 +1290,19 @@ kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
+   mesa_logw("DBG_SUPPORTS csf=%d ver=%u.%u arch=%u prod=%#x var=%u cores=%u va=%u model=%p",
+             dev ? kbase_kmod_is_csf(dev) : -1,
+             dev ? dev->driver.version.major : 0,
+             dev ? dev->driver.version.minor : 0,
+             dev ? pan_arch(dev->props.gpu_id) : 0,
+             dev ? pan_prod_id(dev->props.gpu_id) : 0,
+             dev ? dev->props.gpu_variant : 0,
+             dev ? util_bitcount64(dev->props.shader_present) : 0,
+             dev ? MMU_FEATURES_VA_BITS(dev->props.mmu_features) : 0,
+             dev ? (void *)pan_get_model(dev->props.gpu_id, dev->props.gpu_variant,
+                                         util_bitcount64(dev->props.shader_present),
+                                         dev->props.gpu_features) : NULL);
+
    if (!dev || !kbase_kmod_is_csf(dev))
       return false;
    if (dev->driver.version.major != 1 || dev->driver.version.minor < 18)

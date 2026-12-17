@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * Copyright © 2021 Intel Corporation
  *
@@ -235,6 +236,7 @@ __vk_command_buffer_set_error(struct vk_command_buffer *command_buffer,
                               VkResult error, const char *file, int line)
 {
    assert(error != VK_SUCCESS);
+
    error = __vk_errorf(command_buffer, error, file, line, NULL);
    if (command_buffer->record_result == VK_SUCCESS)
        command_buffer->record_result = error;

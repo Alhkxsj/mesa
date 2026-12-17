@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * Copyright © 2023 Collabora Ltd.
  *
@@ -2547,6 +2548,7 @@ copy_memory_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
    VkDeviceSize size = region->srcRange.size;
    VkDeviceAddress src_addr = region->srcRange.address;
    VkDeviceAddress dst_addr = region->dstRange.address;
+
 
    /* Combine the size and src/dst address to extract the alignment. */
    uint64_t align = src_addr | dst_addr | size;
