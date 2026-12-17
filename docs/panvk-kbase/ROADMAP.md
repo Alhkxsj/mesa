@@ -10,7 +10,7 @@ This page lists open work and the main differences from upstream Mesa. Completed
 |---|---|---|
 | Additional GPU/UAPI paths | G1 (1.36/1.38), G715 (1.18/1.38), G710 (1.14/1.18), G610 (1.18) and G615 (1.20–1.21) paths are implemented but only source- and host-mock-tested | Validate on hardware and record the results in STATUS |
 | Mali-G720 validation | Runtime-compatible on `main` (UAPI 1.21); full test matrix not run | Run CTS, ray tracing, `panvk-kbase-powerd`, WSI and Zink tests on G720 |
-| Termux validation | Current package is built by CI on `termux@3119e5c`; the previous package passed vkmark on G925 | Re-run hardware tests on the current package and on other SoCs |
+| Termux validation | Current package is `termux20261218.7`; its profile enables `panvk-kbase-powerd` and its driver source is unchanged from `termux20261217.6`. The `termux20261217.5` package passed vkmark on G925 | Re-run hardware tests on the current package and on other SoCs |
 | Controlled performance measurement | The latest `vkmark` A/B predates the current package; the test host's `vkmark` currently fails with `ErrorExtensionNotPresent` | Re-run with a working Vulkan instance and record the build and version |
 | Branch synchronization | `panfrost-9300` last merged `main` at `8a8f36e`; `dimensity-9300` at `29e76a4` | Merge `main` into these branches as needed |
 | `vertexPipelineStoresAndAtomics` | Opt-in because of `TILER_OOM` retry behavior on Mali-G925 | Check whether tiler-heap or scheduler changes can make the default safe |

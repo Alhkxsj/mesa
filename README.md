@@ -8,12 +8,12 @@ The fork is not affiliated with Mesa, Arm, MediaTek or Khronos. It reports `conf
 
 ## Current release
 
-The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208), updated on 2026-12-18. The release page has the packages, SHA-256 checksums and the full GPU/UAPI support table.
+The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208), updated on 2026-12-18. The release page has the packages, SHA-256 checksums, exact source commits and the full GPU/UAPI support table.
 
-- Debian 13 arm64: package `20261218-1`, built from `main@3574de8`.
-- Termux aarch64: package `termux20261217.6`, built from `termux@3119e5c`.
+- Debian 13 arm64: package `20261218-2`, built from the `kbase-20261208` tag on `main`.
+- Termux aarch64: package `termux20261218.7`, built by CI from the `termux` branch.
 
-The `kbase-20261208` tag currently resolves to `bc25abe`; use the source commits above for reproducible builds.
+The `kbase-20261208` tag points to the Debian package source commit. The release page lists the exact commits for both packages.
 
 Kernel UAPI support is 1.12–1.38. UAPI 1.18–1.30 has hardware validation on Mali-G925 and Mali-G720. UAPI 1.12–1.17 (Pixel 7, Mali-G710) and 1.35–1.38 (Mali-G1, Pixel 9 Mali-G715) are implemented from vendor kernel headers and covered by host-mock tests, but have not been verified on hardware. UAPI 1.6–1.11 is outside the supported range; the 1.6 CSG-create layout is kept only as a fallback.
 
@@ -49,7 +49,7 @@ Valhall-specific support includes native ASTC 3D, hardware VRS, DVS, HSR prepass
 [BRANCHES.md](docs/panvk-kbase/BRANCHES.md) describes branch selection, tags and sync rules.
 
 - `main`: Debian/glibc full-stack branch and primary development branch.
-- `termux`: native Termux (Bionic) branch. It tracks `main` and keeps the Bionic changes. The current release's Termux package is built from `3119e5c`. See [TERMUX.md](docs/panvk-kbase/TERMUX.md).
+- `termux`: native Termux (Bionic) branch. It tracks `main` and keeps the Bionic changes. The current release's Termux package is built from this branch. See [TERMUX.md](docs/panvk-kbase/TERMUX.md).
 - `panfrost-9300`: native Gallium Panfrost OpenGL 4.6 on Mali-G720. Its last merge from `main` is `8a8f36e` (2026-12-07), so it does not include the 2026-12-09 to 2026-12-18 changes.
 - `dimensity-9300`: G720 PanVK bring-up and 9300-specific experiment flags. Its last merge from `main` is `29e76a4` (2026-12-09).
 

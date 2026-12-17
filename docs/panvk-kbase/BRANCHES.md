@@ -15,13 +15,13 @@ This repository has four active branches. They target different userspace enviro
 
 The former `panfrost-g925-gl` branch was merged into `main` and deleted.
 
-The current release packages are built from `main@3574de8` (Debian) and `termux@3119e5c` (Termux).
+The current Debian package is built from the `kbase-20261208` tag on `main`; the Termux package is built from the `termux` branch. The release page lists the exact source commits.
 
 ## Tags
 
 | Tag | Notes |
 |---|---|
-| `kbase-20261208` | Release tag for the current release. The remote tag currently resolves to `bc25abe`; the packages on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208) were built from `main@3574de8` (Debian) and `termux@3119e5c` (Termux), updated on 2026-12-18. |
+| `kbase-20261208` | Release tag for the current release. It points to the Debian package source commit. The Termux package is built from the `termux` branch at the release commit; the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208) lists both commits and the package checksums. Updated on 2026-12-18. |
 | `g925-adpkg-26.3.0-devel` | Historical Termux `adpkg` snapshot at `6ef838e` (2026-12-04). It predates the Termux CI `.deb` packaging. |
 
 ## Choosing a branch

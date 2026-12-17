@@ -8,26 +8,20 @@
 
 | 项目 | 值 |
 |---|---|
-| 发布 | `kbase-20261208`（远端标签当前指向 `bc25abe`），发布文件更新于 2026-12-18 |
-| Debian 13 arm64 | 安装包 `20261218-1`，源码 `main@3574de8` |
-| Termux aarch64 | 安装包 `termux20261217.6`，源码 `termux@3119e5c`，由 GitHub Actions 构建 |
+| 发布 | `kbase-20261208`（标签指向 Debian 安装包的源码），发布文件更新于 2026-12-18 |
+| Debian 13 arm64 | 安装包 `20261218-2`，源码标签 `kbase-20261208` |
+| Termux aarch64 | 安装包 `termux20261218.7`，源码为发布时的 `termux` 分支，由 GitHub Actions 构建 |
 | 内核 UAPI | 1.12–1.38；1.18–1.30 已在 Mali-G925 和 Mali-G720 实机验证；1.12–1.17 和 1.35–1.38 仅有源码与主机侧模拟测试 |
 | Vulkan / OpenGL | Vulkan 1.4.0，196 项设备扩展；Zink OpenGL 4.6 / GLES 3.2；原生 Panfrost OpenGL 3.3 / GLES 3.1 |
 
-发布页提供安装包和 `SHA256SUMS.txt`：
-
-| 文件 | SHA-256 |
-|---|---|
-| `panvk-vulkan-debian13-arm64.deb` | `5a0b5f7df7dce17ae10474780101cf047829243369aef210e853f38277956e05` |
-| `panfrost-zink-gl-debian13-arm64.deb` | `f7ad60c8fa391dd05a142145bfbeb1401c94576604e16fec38f6b2d95a806218` |
-| `panvk-vulkan-termux-aarch64.deb` | `302c8a327dc2c0c55388495d96249d0768a8eeb8cabbf5acb474621fe9cf8c8e` |
+发布页提供安装包和 `SHA256SUMS.txt`。安装包校验值和各包的实际源码提交只发布在发布页，不在本文件重复列出：Debian 安装包内嵌本文档，重复的校验表会在重新打包后与所在安装包不一致。
 
 ## 当前版本验证
 
 - 宿主单元测试：`pan-kmod-host` 87/87，`panfrost` 12/12，通过。
-- Mali-G925 MC12（UAPI 1.30）：使用 Debian 安装包并启用 KRAID 时，`vkcube` 和 `rt_scene_probe` 通过。驱动报告的 `driverInfo` 为 `Mesa 26.3.0-devel (git-3574de86bd)`。
-- 当前安装包未重新运行 `vkmark`。测试主机上的 `vkmark` 在创建 Vulkan 实例时报 `ErrorExtensionNotPresent`，使用此前已安装的 ICD 也会复现，因此没有记录受控的 A/B 数据。
-- Termux：`termux@3119e5c` 的 CI 构建完成。前一个 Bionic 安装包（`termux20261217.5`）曾在 Mali-G925 上通过 7 场景 `vkmark` 和宿主测试；合并后的 `termux20261217.6` 安装包未单独进行硬件复测。
+- Mali-G925 MC12（UAPI 1.30）：使用 Debian 安装包并启用 KRAID 时，`vkcube` 和 `rt_scene_probe` 通过。驱动报告的 `driverInfo` 为 `Mesa 26.3.0-devel (git-3574de86bd)`。测试使用的是 `20261218-1`；`20261218-2` 的驱动二进制相同（`14226899…`），仅更新了包内文档。
+- 这些安装包未重新运行 `vkmark`。测试主机上的 `vkmark` 在创建 Vulkan 实例时报 `ErrorExtensionNotPresent`，使用此前已安装的 ICD 也会复现，因此没有记录受控的 A/B 数据。
+- Termux：`termux20261218.7` 的 CI 构建完成。驱动源码与 `termux20261217.6` 相同，profile 现在会导出 `PANVK_KBASE_POWERD`。该包未单独进行硬件复测；前一个 Bionic 安装包（`termux20261217.5`）曾在 Mali-G925 上通过 7 场景 `vkmark` 和宿主测试。
 - UAPI 1.12–1.17（Pixel 7，Mali-G710）和 1.35–1.38（Mali-G1、Pixel 9 Mali-G715）目前只有主机侧模拟测试，尚未在真机上运行。
 - Mali-G720 在 `main` 上可以运行（UAPI 1.21），但尚未完成完整 CTS、光线追踪和 `panvk-kbase-powerd` 测试矩阵。
 
