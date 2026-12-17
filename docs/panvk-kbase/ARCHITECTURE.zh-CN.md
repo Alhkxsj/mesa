@@ -145,7 +145,7 @@
 | `PANVK_KBASE_POWERD` | 自动查找库同目录或 `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` | 手动指定 `panvk-kbase-powerd` 可执行文件路径 |
 | `PANVK_KBASE_POWERD_SOCKET` | `panvk-kbase-powerd`（抽象命名空间 `@panvk-kbase-powerd`） | 覆盖仲裁器监听/连接的抽象 socket 名 |
 | `PANVK_KBASE_POWERD_VERBOSE` | 未设置 | 设为 `1` 让自动拉起的 `panvk-kbase-powerd` 输出详细调频日志 |
-| `PANVK_KBASE_DVFS` | 未设置 | 非 MTK 通用 devfreq 回退开关（如 `performance` / `simple_ondemand`） |
+| `PANVK_KBASE_DVFS` | 未设置 | 可选 devfreq 覆盖：`none`（禁用）、`auto`（`quickstep_use_mcu`，不可用时回退 `capacity_use_mcu`）、`default`（`quickstep`）、`max` 或数值频率 |
 
 ### 3.3 编译器、特性开关与性能旋钮
 

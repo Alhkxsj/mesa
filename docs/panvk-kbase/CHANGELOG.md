@@ -18,7 +18,7 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 
 ## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
 
-The current release is tagged [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208). The Debian package is built from `main@3574de8`; the Termux package is built from `termux@3119e5c`.
+The current release uses [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208); the remote tag target is currently `bc25abe`. The Debian package is built from `main@3574de8`; the Termux package is built from `termux@3119e5c`.
 
 ### UAPI 1.12–1.38
 
@@ -30,13 +30,15 @@ The current release is tagged [kbase-20261208](https://github.com/Alhkxsj/mesa/r
 
 ### Performance and platform series (2026-12-09 – 2026-12-15)
 
+The performance figures in this section are developer-local measurements on the Mali-G925 development system; run logs are not stored in this repository. They are not part of the current-release validation in [STATUS.md](STATUS.md).
+
 - Main gained multi-SoC probing, support for arbitrary G925/CSF core counts, default native WSI, EGLDevice Zink and native Wayland synchronization.
 - The submission path gained 2-queue pure-graphics submission, post-clean LSC skipping, deferred clear-only render passes, same-FBO render-pass merging, and tighter barrier and cache-flush attribution.
 - KRAID gained Valhall NIR optimizations, the global CFG scoreboard, 32-register remat and spill/FAU improvements. Zink gained lazy descriptors, `general_layout` fixes, self-transfer barrier merging and CPU recording hot-path reductions. PanVK disables its threaded command buffer path by default.
 - Indirect instanced attribute patching, cross-membar deferred clears and RO L1 clean skipping: Minecraft 26.3 at 1280×720 without Sodium, Vulkan 502 → 653 FPS and Zink about 510 → 750 FPS; related CTS 911/911 pass.
 - Two-level mipmap blit coalescing with `MALI_RT_DOWNSCALE_2X`: glmark2 `terrain` 511 → 636 FPS.
 - Lazy descriptors, `rp_tc_info`, `cs_builder` splitting and flat FAU push-UBO: glmark2 `ideas` CPU cycles per frame reduced by 51%.
-- The Termux workflow `.github/workflows/build-panvk-termux.yml` was added; pushes to `termux` build the `.deb`, and the release copy is synced manually.
+- The Termux workflow (`.github/workflows/build-panvk-termux.yml`, on the `termux` branch) was added; pushes to `termux` build the `.deb`, and the release copy is synced manually.
 
 ### Verification
 

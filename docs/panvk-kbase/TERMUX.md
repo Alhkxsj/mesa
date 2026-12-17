@@ -19,14 +19,16 @@ Download `panvk-vulkan-termux-aarch64.deb` from the [release page](https://githu
 ```sh
 dpkg -i panvk-vulkan-termux-aarch64.deb
 source $PREFIX/etc/profile.d/panvk-kbase.sh
+# Optional: use the bundled power arbiter
+export PANVK_KBASE_POWERD=$PREFIX/bin/panvk-kbase-powerd
 vulkaninfo --summary
 ```
 
-The profile sets `PANVK_KBASE_DEVICE`, `PAN_KMOD_RESTRICT_TO_BACKENDS`, `PANVK_KBASE_WSI_NATIVE`, `PANVK_KBASE_DRI3`, `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`. It does not set `PAN_USE_KRAID`: KRAID is the driver default. Set `PAN_USE_KRAID=0` before launching an application to use Bifrost.
+The profile sets `PANVK_KBASE_DEVICE`, `PAN_KMOD_RESTRICT_TO_BACKENDS`, `PANVK_KBASE_WSI_NATIVE`, `PANVK_KBASE_DRI3`, `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`. It does not set `PAN_USE_KRAID` (KRAID is the driver default) or `PANVK_KBASE_POWERD`. The package installs the arbiter at `$PREFIX/bin/panvk-kbase-powerd`; export that path as shown above to let the driver spawn it. Without the variable, the driver uses the kernel DVFS defaults. Add the export to your shell startup file if you want the arbiter enabled in new sessions.
 
 ## OpenGL and GLES
 
-The Termux package contains only the Vulkan ICD. For OpenGL 4.6 and GLES 3.2, use the Zink driver from Termux's `mesa` package:
+The package does not ship a Gallium driver. For OpenGL 4.6 and GLES 3.2, use the Zink driver from Termux's `mesa` package:
 
 ```sh
 GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
@@ -34,7 +36,7 @@ GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
 
 ## Build
 
-The supported build is `.github/workflows/build-panvk-termux.yml`. It cross-compiles with the Android NDK and a Termux aarch64 sysroot, builds the host precompilers and KRAID, and produces the `.deb`. Pushing to `termux` runs the workflow; the artifact is kept for 14 days, and the release page copy is synced manually.
+The supported build is the Termux workflow (`.github/workflows/build-panvk-termux.yml` on the `termux` branch). It cross-compiles with the Android NDK and a Termux aarch64 sysroot, builds the host precompilers and KRAID, and produces the `.deb`. Pushing to `termux` runs the workflow; the artifact is kept for 14 days, and the release page copy is synced manually.
 
 To reproduce or change the build, use the workflow as the reference for the Meson options and toolchain flags. The hand-written native build instructions in older revisions of this page predate KRAID and the current packaging and are no longer maintained.
 

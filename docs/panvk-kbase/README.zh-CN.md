@@ -13,14 +13,18 @@
 - Debian 13 arm64：安装包 `20261218-1`，源码 `main@3574de8`。
 - Termux aarch64：安装包 `termux20261217.6`，源码 `termux@3119e5c`。
 
+`kbase-20261208` 标签当前指向 `bc25abe`；需要复现构建时，请以上面的源码提交为准。
+
 内核 UAPI 支持范围为 1.12–1.38。UAPI 1.18–1.30 已在 Mali-G925 和 Mali-G720 实机验证。UAPI 1.12–1.17（Pixel 7，Mali-G710）与 1.35–1.38（Mali-G1、Pixel 9 Mali-G715）依据厂商内核头文件实现，并通过主机侧模拟测试，尚未实机验证。UAPI 1.6–1.11 不在支持范围内；1.6 的 CSG 创建布局仅作为回退保留。
 
 ## 硬件与维护者
 
-| 目标 | 维护者 | 分支 | GPU / SoC | 内核 | 验证 |
+| 目标 | 维护者 | 分支 | GPU / SoC | 内核 | 累计验证 |
 |---|---|---|---|---|---|
 | 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`、`termux` | Mali-G925 MC12（天玑 9400+ / MT6991） | `mali_kbase` r49p1（UAPI 1.30） | CTS、VVL、光追、Zink、原生 Panfrost、DVFS 和 WSI |
 | 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`、`dimensity-9300`；G720 修复已进入 `main` | Mali-G720 MC12（天玑 9300+ / MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 上可运行；完整 G720 测试矩阵尚未完成 |
+
+累计验证覆盖历次发布；当前发布的验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。
 
 Mali-G1、Mali-G715/G615、Mali-G710/G610 的其他 UAPI/GPU 路径已经实现，但尚未在本 fork 中进行硬件验证。
 
@@ -69,7 +73,7 @@ Valhall 特性包括原生 ASTC 3D、硬件 VRS、DVS、HSR 预通道、4 流 GS
 ./build.sh --deb-full
 ```
 
-`--deb` 只生成 `mesa-panvk-kbase`，`--deb-full` 同时生成 `mesa-panvk-kbase` 和 `mesa-panfrost-gl-kbase`。`--profile full` 和 `--deb-full` 会编入 KRAID；release 和 debug 配置默认不编入 KRAID，可通过 `--kraid` 启用 KRAID。Termux 安装包由 `.github/workflows/build-panvk-termux.yml` 构建，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
+`--deb` 只生成 `mesa-panvk-kbase`，`--deb-full` 同时生成 `mesa-panvk-kbase` 和 `mesa-panfrost-gl-kbase`。`--profile full` 和 `--deb-full` 会编入 KRAID；release 和 debug 配置默认不编入 KRAID，可通过 `--kraid` 启用 KRAID。Termux 安装包由 `termux` 分支上的 `.github/workflows/build-panvk-termux.yml` 构建，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
 
 安装本地包并锁定版本，避免被 APT 更新覆盖：
 

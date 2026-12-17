@@ -8,11 +8,11 @@
 
 | 项目 | 值 |
 |---|---|
-| 发布 | `kbase-20261208`，发布文件更新于 2026-12-18 |
+| 发布 | `kbase-20261208`（远端标签当前指向 `bc25abe`），发布文件更新于 2026-12-18 |
 | Debian 13 arm64 | 安装包 `20261218-1`，源码 `main@3574de8` |
 | Termux aarch64 | 安装包 `termux20261217.6`，源码 `termux@3119e5c`，由 GitHub Actions 构建 |
 | 内核 UAPI | 1.12–1.38；1.18–1.30 已在 Mali-G925 和 Mali-G720 实机验证；1.12–1.17 和 1.35–1.38 仅有源码与主机侧模拟测试 |
-| Vulkan / OpenGL | Vulkan 1.4.0，196 项设备扩展和 17 项实例扩展；Zink OpenGL 4.6 / GLES 3.2；原生 Panfrost OpenGL 3.3 / GLES 3.1 |
+| Vulkan / OpenGL | Vulkan 1.4.0，196 项设备扩展；Zink OpenGL 4.6 / GLES 3.2；原生 Panfrost OpenGL 3.3 / GLES 3.1 |
 
 发布页提供安装包和 `SHA256SUMS.txt`：
 

@@ -19,14 +19,16 @@ pkg install libandroid-shmem libdrm libx11 libxcb libxshmfence xcb-util-keysyms 
 ```sh
 dpkg -i panvk-vulkan-termux-aarch64.deb
 source $PREFIX/etc/profile.d/panvk-kbase.sh
+# 可选：启用包内的功耗仲裁器
+export PANVK_KBASE_POWERD=$PREFIX/bin/panvk-kbase-powerd
 vulkaninfo --summary
 ```
 
-profile 会设置 `PANVK_KBASE_DEVICE`、`PAN_KMOD_RESTRICT_TO_BACKENDS`、`PANVK_KBASE_WSI_NATIVE`、`PANVK_KBASE_DRI3`、`VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES`。它不设置 `PAN_USE_KRAID`，因为 KRAID 是驱动默认值。若需使用 Bifrost，请在启动应用前设置 `PAN_USE_KRAID=0`。
+profile 会设置 `PANVK_KBASE_DEVICE`、`PAN_KMOD_RESTRICT_TO_BACKENDS`、`PANVK_KBASE_WSI_NATIVE`、`PANVK_KBASE_DRI3`、`VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES`。它不设置 `PAN_USE_KRAID`（KRAID 是驱动默认值），也不设置 `PANVK_KBASE_POWERD`。安装包将仲裁器放在 `$PREFIX/bin/panvk-kbase-powerd`；按上面的安装步骤导出该路径后，驱动才会拉起仲裁器。不设置时，驱动使用内核默认调频。如果希望新会话也启用仲裁器，请把该 `export` 加入 shell 启动文件。若需使用 Bifrost，请在启动应用前设置 `PAN_USE_KRAID=0`。
 
 ## OpenGL 与 GLES
 
-Termux 安装包只包含 Vulkan ICD。OpenGL 4.6 和 GLES 3.2 使用 Termux `mesa` 包中的 Zink：
+安装包不包含 Gallium 驱动。OpenGL 4.6 和 GLES 3.2 使用 Termux `mesa` 包中的 Zink：
 
 ```sh
 GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
@@ -34,7 +36,7 @@ GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
 
 ## 构建
 
-受支持的构建入口是 `.github/workflows/build-panvk-termux.yml`。该工作流使用 Android NDK 和 Termux aarch64 sysroot 交叉编译，构建宿主预编译工具和 KRAID，并生成 `.deb`。推送到 `termux` 会触发构建；产物保留 14 天，发布页上的副本为手动同步。
+受支持的构建入口是 `termux` 分支上的 `.github/workflows/build-panvk-termux.yml`。该工作流使用 Android NDK 和 Termux aarch64 sysroot 交叉编译，构建宿主预编译工具和 KRAID，并生成 `.deb`。推送到 `termux` 会触发构建；产物保留 14 天，发布页上的副本为手动同步。
 
 本地复现或修改构建时，请以该工作流中的 Meson 选项和工具链参数为准。本页旧版本中的原生手写构建步骤早于 KRAID 和当前打包方式，已不再维护。
 

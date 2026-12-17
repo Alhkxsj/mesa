@@ -20,7 +20,9 @@ This page lists open work and the main differences from upstream Mesa. Completed
 | Sparse binding and fixed GPU VA | Not supported by MediaTek `mali_kbase` 1.30 | Revisit if a kernel exposes the required ioctls |
 | Anland Wayland bridge | Zero-copy path works; desktop compositor work is paused | Submit the Anland changes upstream; test KWin resize/rotation if compositor work resumes |
 
-## Completed
+## Implementation milestones
+
+The entries below record implemented work. They are not a validation claim for the current release; see [STATUS.md](STATUS.md).
 
 - UAPI 1.12–1.38 support, including the 1.35 CS_USER offsets, UAPI-dependent CSG layout fallbacks and MediaTek PBHA fallbacks (`3574de8`).
 - Termux branch merged with `main` and moved to the CI-built `.deb` (`3119e5c`, `29c9e79`).
