@@ -1,5 +1,3 @@
-[Project overview](../../README.md) | [简体中文](BRANCHES.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Branches and tags
 
 This repository has four active branches. They target different userspace environments and driver stacks; choose the branch before checking out source or applying patches.

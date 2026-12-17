@@ -1,5 +1,3 @@
-[English](TERMUX.md) | [简体中文](TERMUX.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Termux (Bionic)
 
 The `termux` branch builds the driver for Termux on Android without a chroot. It uses Bionic libc and the Termux sysroot. The release package is `panvk-vulkan-termux-aarch64.deb` (current version `termux20261218.7`, built by CI from the `termux` branch). It contains the PanVK Vulkan ICD, KRAID and `panvk-kbase-powerd`.

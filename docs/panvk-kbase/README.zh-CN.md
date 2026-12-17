@@ -1,6 +1,6 @@
 # Mesa PanVK 与 Panfrost 的 `mali_kbase` 后端
 
-[English](../../README.md) | [简体中文](README.zh-CN.md) | [文档索引](README.md) | [分支](BRANCHES.zh-CN.md) | [架构](ARCHITECTURE.zh-CN.md) | [开发](DEVELOPMENT.zh-CN.md) | [状态](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [文档索引](README.md)
 
 本仓库是 Mesa 26.3.0-devel 的独立 fork，为 PanVK、Zink 和原生 Gallium Panfrost 增加了 `mali_kbase` CSF 后端，使它们可以直接在 Arm 厂商内核驱动（`/dev/mali0`）上运行，不依赖 `panthor` DRM 驱动。目标环境为 Debian 13 arm64（chroot 或容器）和 Termux（Bionic）。
 
@@ -94,14 +94,24 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 
 ## 文档
 
-| 文档 | 语言 | 内容 |
-|---|---|---|
-| [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md) | 中文 / [EN](BRANCHES.md) | 分支布局、标签和同步规则 |
-| [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md) | 中文 / [EN](ARCHITECTURE.md) | 后端设计、`powerd`、光线追踪、环境变量和硬件限制 |
-| [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md) | 中文 / [EN](DEVELOPMENT.md) | 代码目录、构建、测试、CI 和打包 |
-| [STATUS.zh-CN.md](STATUS.zh-CN.md) | 中文 / [EN](STATUS.md) | 当前发布、验证结果、历史基准和未完成项 |
-| [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 中文 / [EN](CHANGELOG.md) | 发布历史与驱动哈希链 |
-| [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 中文 / [EN](ROADMAP.md) | 待办事项和与上游 Mesa 的差异 |
-| [TERMUX.zh-CN.md](TERMUX.zh-CN.md) | 中文 / [EN](TERMUX.md) | Termux 安装、OpenGL 与构建说明 |
-| [LICENSING.md](LICENSING.md) | EN / 中文 | MIT 许可证、SPDX 文件头和第三方依赖 |
-| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | 真机验收、光线追踪、DVFS 和 VVL 测试套件 |
+完整文档索引见 [README.md](README.md)（英文）。
+
+### 参考
+
+| 文档 | 内容 |
+|---|---|
+| [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md) | 分支布局、标签和同步规则 |
+| [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md) | 后端设计、`powerd`、光线追踪、环境变量和硬件限制 |
+| [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md) | 代码目录、构建、测试、CI 和打包 |
+| [STATUS.zh-CN.md](STATUS.zh-CN.md) | 当前发布、验证结果、历史基准和未完成项 |
+| [TERMUX.zh-CN.md](TERMUX.zh-CN.md) | Termux 安装、OpenGL 与构建说明 |
+
+### 历史与许可
+
+| 文档 | 内容 |
+|---|---|
+| [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 发布历史与驱动哈希链 |
+| [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 待办事项和与上游 Mesa 的差异 |
+| [LICENSING.md](LICENSING.md) | MIT 许可证、SPDX 文件头和第三方依赖 |
+
+相关仓库：[Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation)（真机验收、光线追踪、DVFS 和 VVL 测试套件）。

@@ -1,5 +1,3 @@
-[Project overview](../../README.md) | [简体中文](STATUS.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Current status
 
 Last updated: 2026-12-18. The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208). Release history, the driver hash chain and older measurements are in [CHANGELOG.md](CHANGELOG.md).

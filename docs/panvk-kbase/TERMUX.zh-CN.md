@@ -1,5 +1,3 @@
-[English](TERMUX.md) | [简体中文](TERMUX.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
-
 # Termux（Bionic）
 
 `termux` 分支在 Android 上为 Termux 构建驱动，不需要 chroot。构建使用 Bionic libc 和 Termux sysroot。发布包为 `panvk-vulkan-termux-aarch64.deb`（当前版本 `termux20261218.7`，由 CI 从 `termux` 分支构建），包含 PanVK Vulkan ICD、KRAID 和 `panvk-kbase-powerd`。

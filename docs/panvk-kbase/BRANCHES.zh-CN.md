@@ -1,5 +1,3 @@
-[English](BRANCHES.md) | [简体中文](BRANCHES.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
-
 # 分支与标签说明
 
 本仓库有四个活跃分支，分别面向不同的用户态环境和驱动栈。切换源码或应用补丁前，请先确认目标分支。

@@ -1,5 +1,3 @@
-[English](ARCHITECTURE.md) | [简体中文](ARCHITECTURE.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
-
 # 架构与运行时参数
 
 本文说明 PanVK `mali_kbase` 后端的内部模块、运行时环境变量，以及已验证的硬件与内核限制。

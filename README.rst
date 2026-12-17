@@ -26,26 +26,21 @@ in; the Debian package profile sets ``PAN_USE_KRAID=all``. OpenGL 4.6 /
 GLES 3.2 is provided by Zink, and native Gallium Panfrost is available on
 the Debian packages as an option.
 
-See `README.md <README.md>`__ for the English overview or
-`docs/panvk-kbase/README.zh-CN.md <docs/panvk-kbase/README.zh-CN.md>`__ for
-the Chinese overview.
-
 Documentation
 -------------
 
-- `Overview (English) <README.md>`__ /
-  `Docs Index <docs/panvk-kbase/README.md>`__ /
-  `中文说明 <docs/panvk-kbase/README.zh-CN.md>`__
-- `Branches <docs/panvk-kbase/BRANCHES.md>`__
-- `Architecture & Env Vars <docs/panvk-kbase/ARCHITECTURE.md>`__
-- `Development, CI & Packaging <docs/panvk-kbase/DEVELOPMENT.md>`__
-- `Status & Benchmarks <docs/panvk-kbase/STATUS.md>`__
-- `Changelog <docs/panvk-kbase/CHANGELOG.md>`__
-- `Roadmap & Upstream Diff <docs/panvk-kbase/ROADMAP.md>`__
-- `Termux <docs/panvk-kbase/TERMUX.md>`__
-- `Licensing <docs/panvk-kbase/LICENSING.md>`__
-- Companion validation suite:
-  `Alhkxsj/panvk-kbase-validation <https://github.com/Alhkxsj/panvk-kbase-validation>`__
+Full documentation (English and 中文) is in
+`docs/panvk-kbase/README.md <docs/panvk-kbase/README.md>`__:
+
+- `Branches and tags <docs/panvk-kbase/BRANCHES.md>`__ — branch roles, release tags and sync rules
+- `Architecture and environment variables <docs/panvk-kbase/ARCHITECTURE.md>`__ — backend design, ``powerd``, ray tracing and runtime switches
+- `Development and packaging <docs/panvk-kbase/DEVELOPMENT.md>`__ — code map, builds, tests, CI and ``.deb`` packaging
+- `Status <docs/panvk-kbase/STATUS.md>`__ — current release, validation results and open gaps
+- `Changelog <docs/panvk-kbase/CHANGELOG.md>`__ — release history and driver hash chain
+- `Roadmap <docs/panvk-kbase/ROADMAP.md>`__ — open work and differences from upstream Mesa
+- `Termux <docs/panvk-kbase/TERMUX.md>`__ — Termux installation, OpenGL and build notes
+- `Licensing <docs/panvk-kbase/LICENSING.md>`__ — MIT licensing, SPDX headers and third-party dependencies
+- Related repo: `Alhkxsj/panvk-kbase-validation <https://github.com/Alhkxsj/panvk-kbase-validation>`__ — on-device acceptance, ray-tracing, DVFS and VVL tests
 
 Notice
 ------

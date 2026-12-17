@@ -1,5 +1,3 @@
-[English](ROADMAP.md) | [简体中文](ROADMAP.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
-
 # 路线图
 
 本页列出待办事项以及与上游 Mesa 的主要差异。已完成的改动见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)，验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。

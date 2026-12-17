@@ -8,17 +8,29 @@ The documents describe the current release (`kbase-20261208`, 2026-12-18) unless
 
 ## Documents
 
+### Getting started
+
 | Document | Language | Contents |
 |---|---|---|
 | [../../README.md](../../README.md) | English | Project overview, release information, hardware support, build and install |
-| [README.zh-CN.md](README.zh-CN.md) | 中文 | 中文总览、发布信息、硬件支持、构建和安装 |
+| [README.zh-CN.md](README.zh-CN.md) | 中文 | 中文总览、发布信息、硬件支持、构建和安装；目录见[中文总览](README.zh-CN.md#文档) |
+| [TERMUX.md](TERMUX.md) | EN / [中文](TERMUX.zh-CN.md) | Termux installation, OpenGL and build notes |
+
+### Reference
+
+| Document | Language | Contents |
+|---|---|---|
 | [BRANCHES.md](BRANCHES.md) | EN / [中文](BRANCHES.zh-CN.md) | Branch roles, tags and sync state |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | EN / [中文](ARCHITECTURE.zh-CN.md) | Backend design, `powerd`, ray tracing, environment variable reference and hardware/kernel limits |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | EN / [中文](DEVELOPMENT.zh-CN.md) | Code map, local and CI builds, tests, and `.deb` packaging |
 | [STATUS.md](STATUS.md) | EN / [中文](STATUS.zh-CN.md) | Current release, validation results, benchmark history and open gaps |
+
+### History and licensing
+
+| Document | Language | Contents |
+|---|---|---|
 | [CHANGELOG.md](CHANGELOG.md) | EN / [中文](CHANGELOG.zh-CN.md) | Release history and driver hash chain |
 | [ROADMAP.md](ROADMAP.md) | EN / [中文](ROADMAP.zh-CN.md) | Open work items and differences from upstream Mesa |
-| [TERMUX.md](TERMUX.md) | EN / [中文](TERMUX.zh-CN.md) | Termux installation, OpenGL and build notes |
 | [LICENSING.md](LICENSING.md) | EN / 中文 | MIT licensing, SPDX headers and third-party dependencies |
 
 ## Related repositories

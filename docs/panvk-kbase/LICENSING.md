@@ -1,5 +1,3 @@
-[English](LICENSING.md) | [简体中文](README.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Licensing
 
 Mesa is distributed under the MIT license. This fork uses MIT for new code and preserves the original copyright and SPDX headers of inherited Mesa files. The full MIT text is in `licenses/MIT`.

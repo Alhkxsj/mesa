@@ -1,5 +1,3 @@
-[English](DEVELOPMENT.md) | [简体中文](DEVELOPMENT.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Development, builds, testing and packaging
 
 Practical guide for building, debugging, testing, and packaging this fork locally or in CI.

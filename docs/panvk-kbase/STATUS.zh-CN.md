@@ -1,5 +1,3 @@
-[English](STATUS.md) | [简体中文](STATUS.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
-
 # 当前状态
 
 最后更新：2026-12-18。当前发布为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)。发布历史、驱动哈希链和更早的实测数据见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。

@@ -1,5 +1,3 @@
-[English](ARCHITECTURE.md) | [简体中文](ARCHITECTURE.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Architecture and environment variables
 
 This page describes the PanVK `mali_kbase` CSF backend, its runtime environment variables and the verified hardware and kernel limits.

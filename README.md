@@ -1,6 +1,6 @@
 # Mesa PanVK and Panfrost on `mali_kbase`
 
-[简体中文](docs/panvk-kbase/README.zh-CN.md) | [Documentation](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Termux](docs/panvk-kbase/TERMUX.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
+[简体中文](docs/panvk-kbase/README.zh-CN.md) | [Documentation](docs/panvk-kbase/README.md)
 
 This is an independent fork of Mesa 26.3.0-devel. It adds a `mali_kbase` CSF backend to PanVK, Zink and the native Gallium Panfrost driver, so they can run on Arm's vendor kernel driver (`/dev/mali0`) without the `panthor` DRM driver. The fork targets Debian 13 arm64 (chroot or container) and Termux (Bionic).
 
@@ -94,15 +94,15 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 
 ## Documentation
 
-| Document | Language | Contents |
-|---|---|---|
-| [docs/panvk-kbase/README.zh-CN.md](docs/panvk-kbase/README.zh-CN.md) | 中文 | Chinese overview and quick start |
-| [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) | EN / [中文](docs/panvk-kbase/BRANCHES.zh-CN.md) | Branch layout, tags and sync rules |
-| [docs/panvk-kbase/ARCHITECTURE.md](docs/panvk-kbase/ARCHITECTURE.md) | EN / [中文](docs/panvk-kbase/ARCHITECTURE.zh-CN.md) | Backend design, `powerd`, ray tracing, environment variables and hardware limits |
-| [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) | EN / [中文](docs/panvk-kbase/DEVELOPMENT.zh-CN.md) | Codebase map, builds, tests, CI and packaging |
-| [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | EN / [中文](docs/panvk-kbase/STATUS.zh-CN.md) | Current release, validation results, historical benchmarks and open gaps |
-| [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | EN / [中文](docs/panvk-kbase/CHANGELOG.zh-CN.md) | Release history and driver hash chain |
-| [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | EN / [中文](docs/panvk-kbase/ROADMAP.zh-CN.md) | Open work items and differences from upstream Mesa |
-| [docs/panvk-kbase/TERMUX.md](docs/panvk-kbase/TERMUX.md) | EN / [中文](docs/panvk-kbase/TERMUX.zh-CN.md) | Termux installation, OpenGL and build notes |
-| [docs/panvk-kbase/LICENSING.md](docs/panvk-kbase/LICENSING.md) | EN / 中文 | MIT licensing, SPDX headers and third-party dependencies |
-| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | On-device acceptance, ray-tracing, DVFS and VVL tests |
+Full documentation (English and 中文) is in [docs/panvk-kbase/README.md](docs/panvk-kbase/README.md):
+
+- [Branches and tags](docs/panvk-kbase/BRANCHES.md) — branch roles, release tags and sync rules
+- [Architecture and environment variables](docs/panvk-kbase/ARCHITECTURE.md) — backend design, `powerd`, ray tracing and runtime switches
+- [Development and packaging](docs/panvk-kbase/DEVELOPMENT.md) — code map, builds, tests, CI and `.deb` packaging
+- [Status](docs/panvk-kbase/STATUS.md) — current release, validation results and open gaps
+- [Changelog](docs/panvk-kbase/CHANGELOG.md) — release history and driver hash chain
+- [Roadmap](docs/panvk-kbase/ROADMAP.md) — open work and differences from upstream Mesa
+- [Termux](docs/panvk-kbase/TERMUX.md) — Termux installation, OpenGL and build notes
+- [Licensing](docs/panvk-kbase/LICENSING.md) — MIT licensing, SPDX headers and third-party dependencies
+
+Related repo: [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) — on-device acceptance, ray-tracing, DVFS and VVL tests.

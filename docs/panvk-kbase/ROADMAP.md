@@ -1,5 +1,3 @@
-[English](ROADMAP.md) | [简体中文](ROADMAP.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Roadmap
 
 This page lists open work and the main differences from upstream Mesa. Completed changes are in [CHANGELOG.md](CHANGELOG.md); validation results are in [STATUS.md](STATUS.md).

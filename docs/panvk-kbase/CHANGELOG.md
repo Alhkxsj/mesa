@@ -1,5 +1,3 @@
-[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
-
 # Changelog
 
 This page records releases of the `mali_kbase` backend and the `-O3` `libvulkan_panfrost_kbase.so` SHA-256 chain on Mali-G925 MC12. Current release information and validation are in [STATUS.md](STATUS.md); packages and checksums are on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208).
