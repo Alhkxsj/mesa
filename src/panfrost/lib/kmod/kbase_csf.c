@@ -39,10 +39,11 @@ struct kbase_csf_context {
    atomic_uint refs;
    atomic_bool cancelled;
    atomic_bool lost;
-   /* Set once the kernel rejected the 112-byte CS_QUEUE_GROUP_CREATE with
-    * ENOTTY, so later groups go straight to the _1_18 layout instead of
-    * re-probing (and spamming dmesg) on every creation. */
+   /* Set once a group-create layout is rejected with ENOTTY, so later groups
+    * skip it instead of re-probing on every creation. */
+   atomic_bool csg_create_current_unsupported;
    atomic_bool csg_create_112_unsupported;
+   atomic_bool csg_create_118_unsupported;
    atomic_uint_least64_t last_status_poll_ns;
    mtx_t lock;
    mtx_t reader_lock;
@@ -77,6 +78,7 @@ struct kbase_csf_queue {
    void *seqno_map;
    volatile uint64_t *insert;
    volatile uint64_t *extract;
+   volatile uint32_t *active;
    uint64_t ring_va;
    uint64_t seqno_va;
    uint64_t prepared_insert;
@@ -151,6 +153,9 @@ kbase_csf_context_create(struct pan_kmod_dev *dev)
    atomic_init(&ctx->refs, 1);
    atomic_init(&ctx->cancelled, false);
    atomic_init(&ctx->lost, false);
+   atomic_init(&ctx->csg_create_current_unsupported, false);
+   atomic_init(&ctx->csg_create_112_unsupported, false);
+   atomic_init(&ctx->csg_create_118_unsupported, false);
    atomic_init(&ctx->last_status_poll_ns, 0);
    if (mtx_init(&ctx->lock, mtx_plain) != thrd_success) {
       free(ctx);
@@ -326,7 +331,7 @@ kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
    *out = (struct drm_panthor_csif_info){
       .csg_slot_count = ctx->caps.group_count,
       .cs_slot_count = ctx->caps.streams_per_group,
-      .cs_reg_count = 128,
+      .cs_reg_count = pan_arch(ctx->dev->props.gpu_id) >= 12 ? 128 : 96,
       .scoreboard_slot_count = cs_slots,
       .unpreserved_cs_reg_count = 4,
    };
@@ -538,6 +543,164 @@ power_of_two(uint32_t n)
    return n && !(n & (n - 1));
 }
 
+static int
+kbase_csg_create(struct kbase_csf_context *ctx, uint32_t stream_count,
+                 uint8_t priority, bool tiler_oom_handler, uint64_t dvs_buf,
+                 bool prefer_1_18, uint8_t *group_handle)
+{
+   const struct pan_kmod_driver *driver = &ctx->dev->driver;
+   const uint64_t core_mask =
+      ctx->dev->props.shader_present ? ctx->dev->props.shader_present : UINT64_MAX;
+   const uint8_t core_max =
+      ctx->dev->props.shader_present
+         ? (uint8_t)CLAMP(util_bitcount64(ctx->dev->props.shader_present), 1u, 64u)
+         : 64;
+   const uint8_t csi_handlers =
+      tiler_oom_handler ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG : 0;
+   bool tried_118 = false;
+
+   if (dvs_buf && !pan_kmod_driver_version_at_least(driver, 1, 19)) {
+      errno = ENOTSUP;
+      return -1;
+   }
+   if (tiler_oom_handler && !pan_kmod_driver_version_at_least(driver, 1, 12)) {
+      errno = ENOTSUP;
+      return -1;
+   }
+
+   if (prefer_1_18 && pan_kmod_driver_version_at_least(driver, 1, 18) &&
+       !atomic_load_explicit(&ctx->csg_create_118_unsupported,
+                             memory_order_relaxed)) {
+      union kbase_ioctl_cs_queue_group_create_1_18 req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = core_max,
+            .compute_max = core_max,
+            .csi_handlers = csi_handlers,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      tried_118 = true;
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+         *group_handle = req.out.group_handle;
+         return 0;
+      }
+      if (errno != ENOTTY)
+         return -1;
+      atomic_store_explicit(&ctx->csg_create_118_unsupported, true,
+                            memory_order_relaxed);
+   }
+   if (pan_kmod_driver_version_at_least(driver, 1, 36) &&
+       !atomic_load_explicit(&ctx->csg_create_current_unsupported,
+                             memory_order_relaxed)) {
+      union kbase_ioctl_cs_queue_group_create req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = core_max,
+            .compute_max = core_max,
+            .csi_handlers = csi_handlers,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req)) {
+         *group_handle = req.out.group_handle;
+         return 0;
+      }
+      if (errno != ENOTTY)
+         return -1;
+      atomic_store_explicit(&ctx->csg_create_current_unsupported, true,
+                            memory_order_relaxed);
+   }
+   if (pan_kmod_driver_version_at_least(driver, 1, 25) &&
+       !atomic_load_explicit(&ctx->csg_create_112_unsupported,
+                             memory_order_relaxed)) {
+      union kbase_ioctl_cs_queue_group_create_1_35 req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = core_max,
+            .compute_max = core_max,
+            .csi_handlers = csi_handlers,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35, &req)) {
+         *group_handle = req.out.group_handle;
+         if (getenv("PANVK_KBASE_DIAG_CSF"))
+            fprintf(stderr,
+                    "KBASE_CSF_GROUP_CREATE112 cs_min=%u csi_handlers=%u "
+                    "dvs_buf=0x%llx handle=%u\n",
+                    stream_count, req.in.csi_handlers,
+                    (unsigned long long)dvs_buf, *group_handle);
+         return 0;
+      }
+      if (errno != ENOTTY)
+         return -1;
+      atomic_store_explicit(&ctx->csg_create_112_unsupported, true,
+                            memory_order_relaxed);
+   }
+   if (!tried_118 && pan_kmod_driver_version_at_least(driver, 1, 12) &&
+       !atomic_load_explicit(&ctx->csg_create_118_unsupported,
+                             memory_order_relaxed)) {
+      union kbase_ioctl_cs_queue_group_create_1_18 req = {
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = core_mask,
+            .compute_mask = core_mask,
+            .cs_min = stream_count,
+            .priority = priority,
+            .tiler_max = 1,
+            .fragment_max = core_max,
+            .compute_max = core_max,
+            .csi_handlers = csi_handlers,
+            .dvs_buf = dvs_buf,
+         },
+      };
+      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
+         *group_handle = req.out.group_handle;
+         return 0;
+      }
+      if (errno != ENOTTY)
+         return -1;
+      atomic_store_explicit(&ctx->csg_create_118_unsupported, true,
+                            memory_order_relaxed);
+   }
+   if (tiler_oom_handler || dvs_buf) {
+      errno = ENOTSUP;
+      return -1;
+   }
+   union kbase_ioctl_cs_queue_group_create_1_6 req = {
+      .in = {
+         .tiler_mask = 1,
+         .fragment_mask = core_mask,
+         .compute_mask = core_mask,
+         .cs_min = stream_count,
+         .priority = priority,
+         .tiler_max = 1,
+         .fragment_max = core_max,
+         .compute_max = core_max,
+      },
+   };
+   if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
+      return -1;
+   *group_handle = req.out.group_handle;
+   return 0;
+}
+
 struct kbase_csf_group *
 kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
                        uint8_t priority, bool tiler_oom_handler,
@@ -551,13 +714,6 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
       errno = ECANCELED;
       return NULL;
    }
-   /* The 1.6 group-create layout has no csi_handlers or dvs_buf fields, so
-    * neither the OOM exception handler nor a DVS buffer can be requested. */
-   if ((tiler_oom_handler || dvs_buf) &&
-       !pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      errno = ENOTSUP;
-      return NULL;
-   }
 
    struct kbase_csf_group *group = calloc(1, sizeof(*group));
    if (!group)
@@ -566,101 +722,12 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
    group->ctx = ctx;
    group->stream_count = stream_count;
 
-   const uint64_t core_mask =
-      ctx->dev->props.shader_present ? ctx->dev->props.shader_present : UINT64_MAX;
-   const uint8_t core_max =
-      ctx->dev->props.shader_present
-         ? (uint8_t)CLAMP(util_bitcount64(ctx->dev->props.shader_present), 1u, 64u)
-         : 64;
-
-   /* uAPI >= 1.25: use the current 112-byte group-create layout, matching the
-    * vendor driver.  Keep csi_handlers (OOM exception) and dvs_buf, and leave
-    * the reserved tail and cs_fault_report_enable zeroed (C1 evidence: the
-    * vendor kernel ignores the tail, and enabling fault reporting would be a
-    * separate behaviour change).  Fall back to _1_18 when the kernel does not
-    * know the new request, so the OOM flag is never silently dropped. */
-   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25) &&
-       !atomic_load_explicit(&ctx->csg_create_112_unsupported,
-                             memory_order_relaxed)) {
-      union kbase_ioctl_cs_queue_group_create req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = stream_count,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-            .csi_handlers = tiler_oom_handler
-                               ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
-                               : 0,
-            .dvs_buf = dvs_buf,
-         },
-      };
-      if (!csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req)) {
-         group->handle = req.out.group_handle;
-         if (getenv("PANVK_KBASE_DIAG_CSF"))
-            fprintf(stderr,
-                    "KBASE_CSF_GROUP_CREATE112 cs_min=%u csi_handlers=%u "
-                    "dvs_buf=0x%llx handle=%u\n",
-                    stream_count, req.in.csi_handlers,
-                    (unsigned long long)dvs_buf, group->handle);
-         return group;
-      }
-      if (errno != ENOTTY) {
-         int error = errno;
-         free(group);
-         errno = error;
-         return NULL;
-      }
-      atomic_store_explicit(&ctx->csg_create_112_unsupported, true,
-                            memory_order_relaxed);
-   }
-   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      union kbase_ioctl_cs_queue_group_create_1_18 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = stream_count,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-            .csi_handlers = tiler_oom_handler
-                               ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
-                               : 0,
-            .dvs_buf = dvs_buf,
-         },
-      };
-      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req)) {
-         int error = errno;
-         free(group);
-         errno = error;
-         return NULL;
-      }
-      group->handle = req.out.group_handle;
-   } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = stream_count,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (csf_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req)) {
-         int error = errno;
-         free(group);
-         errno = error;
-         return NULL;
-      }
-      group->handle = req.out.group_handle;
+   if (kbase_csg_create(ctx, stream_count, priority, tiler_oom_handler,
+                        dvs_buf, false, &group->handle)) {
+      int error = errno;
+      free(group);
+      errno = error;
+      return NULL;
    }
    return group;
 }
@@ -767,50 +834,14 @@ queue_create_common(struct kbase_csf_context *ctx,
       goto fail;
    queue->queue_registered = 1;
 
-   const uint64_t core_mask =
-      ctx->dev->props.shader_present ? ctx->dev->props.shader_present : UINT64_MAX;
-   const uint8_t core_max =
-      ctx->dev->props.shader_present
-         ? (uint8_t)CLAMP(util_bitcount64(ctx->dev->props.shader_present), 1u, 64u)
-         : 64;
-
    if (group) {
       queue->group = group;
       queue->group_handle = group->handle;
       atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
-   } else if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
-      union kbase_ioctl_cs_queue_group_create_1_18 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
-         goto fail;
-      queue->group_handle = req.out.group_handle;
-      queue->group_valid = 1;
    } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 req = {
-         .in = {
-            .tiler_mask = 1,
-            .fragment_mask = core_mask,
-            .compute_mask = core_mask,
-            .cs_min = 1,
-            .priority = priority,
-            .tiler_max = 1,
-            .fragment_max = core_max,
-            .compute_max = core_max,
-         },
-      };
-      if (ioctl(ctx->dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
+      if (kbase_csg_create(ctx, 1, priority, false, 0, true,
+                           &queue->group_handle))
          goto fail;
-      queue->group_handle = req.out.group_handle;
       queue->group_valid = 1;
    }
 
@@ -830,10 +861,19 @@ queue_create_common(struct kbase_csf_context *ctx,
    if (pages == MAP_FAILED)
       goto fail;
    queue->user_io = pages;
+   uint32_t user_io_offset =
+      pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 35)
+         ? csi_index * CS_USER_INPUT_BLOCK_SIZE
+         : 0;
    queue->insert = (volatile uint64_t *)((uint8_t *)pages + CSF_PAGE_SIZE +
+                                          user_io_offset +
                                           CS_USER_IO_INPUT_CS_INSERT);
    queue->extract = (volatile uint64_t *)((uint8_t *)pages + 2 * CSF_PAGE_SIZE +
+                                           user_io_offset +
                                            CS_USER_IO_OUTPUT_CS_EXTRACT);
+   queue->active = (volatile uint32_t *)((uint8_t *)pages + 2 * CSF_PAGE_SIZE +
+                                          user_io_offset +
+                                          CS_USER_IO_OUTPUT_CS_ACTIVE);
    return queue;
 
 fail: {
@@ -901,11 +941,9 @@ kbase_csf_queue_extract(struct kbase_csf_queue *queue)
 uint32_t
 kbase_csf_queue_active(struct kbase_csf_queue *queue)
 {
-   if (!queue || !queue->user_io)
+   if (!queue || !queue->active)
       return 0;
-   return *(volatile uint32_t *)((uint8_t *)queue->user_io +
-                                 2 * CSF_PAGE_SIZE +
-                                 CS_USER_IO_OUTPUT_CS_ACTIVE);
+   return *queue->active;
 }
 
 uint64_t
@@ -984,11 +1022,9 @@ diag_extract(const struct kbase_csf_queue *queue)
 static inline uint32_t
 diag_active(const struct kbase_csf_queue *queue)
 {
-   if (!queue->user_io)
+   if (!queue->active)
       return 0;
-   return *(volatile uint32_t *)((uint8_t *)queue->user_io +
-                                 2 * CSF_PAGE_SIZE +
-                                 CS_USER_IO_OUTPUT_CS_ACTIVE);
+   return *queue->active;
 }
 
 /* `stage` names the step that produced this line; `ret`/`error` report the
@@ -1401,9 +1437,7 @@ publish_locked(struct kbase_csf_context *ctx,
    bool any_doorbell = false;
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
-      volatile uint32_t *active =
-         (volatile uint32_t *)((uint8_t *)q->user_io + 2 * CSF_PAGE_SIZE +
-                               CS_USER_IO_OUTPUT_CS_ACTIVE);
+      volatile uint32_t *active = q->active;
       if (*active) {
          *(volatile uint32_t *)q->user_io = 1;
          rang_doorbell[i] = true;
@@ -1415,9 +1449,7 @@ publish_locked(struct kbase_csf_context *ctx,
    for (uint32_t i = 0; i < count; i++) {
       struct kbase_csf_queue *q = queues[i];
       if (rang_doorbell[i]) {
-         volatile uint32_t *active =
-            (volatile uint32_t *)((uint8_t *)q->user_io + 2 * CSF_PAGE_SIZE +
-                                  CS_USER_IO_OUTPUT_CS_ACTIVE);
+         volatile uint32_t *active = q->active;
          if (*active) {
             diag_publish(q, "doorbell", 0, 0);
             diag_ring_pub(q, flush_ret[i], "doorbell");

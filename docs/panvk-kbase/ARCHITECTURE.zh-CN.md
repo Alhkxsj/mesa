@@ -42,7 +42,7 @@
 ### 2.1 `kbase` 内核对接、CSF 提交与缓存管理
 
 - **UAPI 与队列模型**（`src/panfrost/lib/kmod/kbase_{kmod,csf}.c`、`src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc`）：
-  - 直接通过 `/dev/mali0` 对接 `mali_kbase` CSF（兼容 UAPI `1.18`–`1.30`，覆盖 r44 G720 与 r49p1 G925），向 Vulkan 暴露 Compute + Graphics 双队列族。
+  - 直接通过 `/dev/mali0` 对接 `mali_kbase` CSF（兼容 UAPI `1.12`–`1.38`；`1.18`–`1.30` 已在 G720/G925 实机验证，更新版本的 120 字节 CSG 布局与 `1.12`–`1.17` 按同一套 ABI 规则支持），向 Vulkan 暴露 Compute + Graphics 双队列族。CSG 创建按内核支持情况在 120/112/40/32 字节布局之间回退，`MEM_ALLOC` 也有旧接口回退；v12 之前上报 96 个 CS 寄存器。
   - 修复了 `KBASE_GPUPROP_RAW_THREAD_FEATURES` 位掩码（`& 0x3fffff`，`65,536` 寄存器/核）和上游 `pan_compute_max_threads_per_core()` 截断问题，恢复 Valhall 2048 线程/核调度。
   - 单次 `vkQueueSubmit` 内最多 32 个 Command Buffer 合并为每个活跃子队列单条 ring entry / 单次 doorbell（`PANVK_KBASE_SUBMIT_BATCH=1`）；Secondary Command Buffer 结尾不做全芯片 `L2+LSC` 清理；提交尾清与纯图形 Timeline Semaphore 信号融合进尾批，省去空队列多余 doorbell。
   - 屏障刷新按子队列归属细化（`collect_subqueue_cache_flushes()`）：`HOST_WRITE` 仅刷目标子队列，RO L1 `OTHERS=INVALIDATE` 按目标阶段过滤，避免纯图形 RTT 采样误唤醒空闲 `COMPUTE` 子队列。

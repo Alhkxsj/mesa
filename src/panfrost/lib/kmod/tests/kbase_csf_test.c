@@ -35,7 +35,11 @@ drmVersionPtr __wrap_drmGetVersion(int fd);
 
 _Static_assert(sizeof(union kbase_ioctl_cs_get_glb_iface) == 24, "CSIF ABI");
 _Static_assert(sizeof(union kbase_ioctl_cs_queue_group_create_1_18) == 40, "CSG ABI");
+_Static_assert(sizeof(union kbase_ioctl_cs_queue_group_create_1_35) == 112, "CSG 1.35 ABI");
+_Static_assert(sizeof(union kbase_ioctl_cs_queue_group_create) == 120, "CSG current ABI");
 _Static_assert(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 == 0xc028803aUL, "CSG ioctl");
+_Static_assert(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35 == 0xc070803aUL, "CSG 1.35 ioctl");
+_Static_assert(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE == 0xc078803fUL, "CSG current ioctl");
 _Static_assert(KBASE_IOCTL_CS_QUEUE_REGISTER == 0x40108024UL, "register ioctl");
 _Static_assert(KBASE_IOCTL_CS_QUEUE_BIND == 0xc0108027UL, "bind ioctl");
 _Static_assert(sizeof(struct base_csf_notification) == 64, "notification ABI");
@@ -76,8 +80,12 @@ static uint16_t uapi_minor = 30;
 static uint64_t last_bind_cookie;
 static uint64_t group_request;
 static unsigned group_create_calls;
+static unsigned group_create_120_calls;
 static unsigned group_create_112_calls;
+static unsigned group_create_118_calls;
+static bool reject_group_create_120_enotty;
 static bool reject_group_create_112_enotty;
+static bool reject_group_create_118_enotty;
 static uint32_t last_group_cs_min;
 static uint32_t last_group_csi_handlers;
 static uint64_t last_group_dvs_buf;
@@ -147,8 +155,11 @@ reset_fake(void)
    glb_version = 0x00010019; group_count = 2; stream_count = 4;
    raw_gpu_id = 0xd8300000; raw_variant = 4; raw_shader_present = 0xfff; group_handle = 0;
    uapi_minor = 30; last_bind_cookie = 0; group_request = 0;
-   group_create_calls = 0; group_create_112_calls = 0;
+   group_create_calls = 0; group_create_120_calls = 0;
+   group_create_112_calls = 0; group_create_118_calls = 0;
+   reject_group_create_120_enotty = false;
    reject_group_create_112_enotty = false;
+   reject_group_create_118_enotty = false;
    last_group_cs_min = 0; last_group_csi_handlers = 0;
    last_group_dvs_buf = 0;
    last_group_fragment_mask = last_group_compute_mask = 0;
@@ -198,6 +209,10 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       if (!r->buffer && !r->size) return props_size;
       check(r->size == props_size); memcpy((void *)(uintptr_t)r->buffer, props, props_size);
       return props_size;
+   }
+   if (request == KBASE_IOCTL_MEM_EXEC_INIT) {
+      check(((struct kbase_ioctl_mem_exec_init *)arg)->va_pages != 0);
+      return 0;
    }
    if (request == KBASE_IOCTL_MEM_ALLOC_EX || request == KBASE_IOCTL_MEM_ALLOC) {
       uint64_t pages, flags;
@@ -257,20 +272,42 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       check(!r->padding[0] && !r->padding[1] && !r->padding[2]); register_calls++;
       if (fail_register) { errno = ENOMEM; return -1; } return 0;
    }
-   if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 || request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 || request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
+   if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 ||
+       request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 ||
+       request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35 ||
+       request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
       group_request = request;
       if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
+         group_create_120_calls++;
+         if (reject_group_create_120_enotty) {
+            errno = ENOTTY;
+            return -1;
+         }
+      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35) {
          group_create_112_calls++;
          if (reject_group_create_112_enotty) {
             errno = ENOTTY;
             return -1;
          }
+      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) {
+         group_create_118_calls++;
+         if (reject_group_create_118_enotty) {
+            errno = ENOTTY;
+            return -1;
+         }
       }
       if (fail_group_create) { errno = ENOMEM; return -1; }
-      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6) ((union kbase_ioctl_cs_queue_group_create_1_6 *)arg)->out.group_handle = group_handle;
-      else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->out.group_handle = group_handle;
-      else ((union kbase_ioctl_cs_queue_group_create *)arg)->out.group_handle = group_handle;
+      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6)
+         ((union kbase_ioctl_cs_queue_group_create_1_6 *)arg)->out.group_handle = group_handle;
+      else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18)
+         ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->out.group_handle = group_handle;
+      else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35)
+         ((union kbase_ioctl_cs_queue_group_create_1_35 *)arg)->out.group_handle = group_handle;
+      else
+         ((union kbase_ioctl_cs_queue_group_create *)arg)->out.group_handle = group_handle;
       group_create_calls++;
+      last_group_csi_handlers = 0;
+      last_group_dvs_buf = 0;
       if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6) {
          union kbase_ioctl_cs_queue_group_create_1_6 *r = arg;
          last_group_cs_min = r->in.cs_min;
@@ -285,22 +322,27 @@ __wrap_ioctl(int fd, unsigned long request, ...)
          last_group_compute_mask = r->in.compute_mask;
          last_group_fragment_max = r->in.fragment_max;
          last_group_compute_max = r->in.compute_max;
-      } else {
-         union kbase_ioctl_cs_queue_group_create *r = arg;
+         last_group_csi_handlers = r->in.csi_handlers;
+         last_group_dvs_buf = r->in.dvs_buf;
+      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35) {
+         union kbase_ioctl_cs_queue_group_create_1_35 *r = arg;
          last_group_cs_min = r->in.cs_min;
          last_group_fragment_mask = r->in.fragment_mask;
          last_group_compute_mask = r->in.compute_mask;
          last_group_fragment_max = r->in.fragment_max;
          last_group_compute_max = r->in.compute_max;
-      }
-      last_group_csi_handlers = 0;
-      last_group_dvs_buf = 0;
-      if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18) {
-         last_group_csi_handlers = ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->in.csi_handlers;
-         last_group_dvs_buf = ((union kbase_ioctl_cs_queue_group_create_1_18 *)arg)->in.dvs_buf;
-      } else if (request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE) {
-         last_group_csi_handlers = ((union kbase_ioctl_cs_queue_group_create *)arg)->in.csi_handlers;
-         last_group_dvs_buf = ((union kbase_ioctl_cs_queue_group_create *)arg)->in.dvs_buf;
+         last_group_csi_handlers = r->in.csi_handlers;
+         last_group_dvs_buf = r->in.dvs_buf;
+      } else {
+         union kbase_ioctl_cs_queue_group_create *r = arg;
+         check(!r->in.fragment_endpoint_task_limit && !r->in.reserved);
+         last_group_cs_min = r->in.cs_min;
+         last_group_fragment_mask = r->in.fragment_mask;
+         last_group_compute_mask = r->in.compute_mask;
+         last_group_fragment_max = r->in.fragment_max;
+         last_group_compute_max = r->in.compute_max;
+         last_group_csi_handlers = r->in.csi_handlers;
+         last_group_dvs_buf = r->in.dvs_buf;
       }
       return 0;
    }
@@ -454,11 +496,22 @@ test_context_caps(void)
    check(kbase_csf_context_status(ctx) == 0);
    uint32_t flush = 0xabcddcba; memcpy(user_reg_base, &flush, 4); check(kbase_csf_context_flush_id(ctx) == flush);
    finish_context(ctx, dev);
+   reset_fake(); raw_gpu_id = 0xa8620000; raw_variant = 0; raw_shader_present = 0x3ff; make_props();
+   dev = NULL; ctx = create_context(&dev); check(ctx);
+   check(kbase_csf_context_get_csif(ctx, &csif) == 0 && csif.cs_reg_count == 96);
+   finish_context(ctx, dev);
+   reset_fake(); raw_gpu_id = 0xb8620000; raw_variant = 4; raw_shader_present = 0xfff; make_props();
+   dev = NULL; ctx = create_context(&dev); check(ctx);
+   check(kbase_csf_context_get_csif(ctx, &csif) == 0 && csif.cs_reg_count == 96);
+   finish_context(ctx, dev);
    reset_fake(); raw_variant = 3; make_props(); dev = NULL; ctx = create_context(&dev); check(ctx);
    check(kbase_csf_context_get_csif(ctx, &csif) == -1 && errno == ENOTSUP);
    finish_context(ctx, dev);
-   reset_fake(); uapi_minor = 17; dev = NULL; ctx = create_context(&dev); check(ctx);
+   reset_fake(); uapi_minor = 11; dev = NULL; ctx = create_context(&dev); check(ctx);
    check(kbase_csf_context_get_csif(ctx, &csif) == -1 && errno == ENOTSUP);
+   finish_context(ctx, dev);
+   reset_fake(); uapi_minor = 12; dev = NULL; ctx = create_context(&dev); check(ctx);
+   check(kbase_csf_context_get_csif(ctx, &csif) == 0 && csif.cs_reg_count == 128);
    finish_context(ctx, dev);
    reset_fake(); poll_ready = 1; ((struct base_csf_notification *)notification)->type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR;
    dev = NULL; ctx = create_context(&dev); check(ctx);
@@ -515,7 +568,7 @@ test_queue_failures(void)
 static void
 test_legacy_group_zero_handle(void)
 {
-   reset_fake(); uapi_minor = 17; group_handle = 0;
+   reset_fake(); uapi_minor = 11; group_handle = 0;
    struct pan_kmod_dev *dev = NULL; struct kbase_csf_context *ctx = create_context(&dev); check(ctx);
    struct kbase_csf_queue *q = kbase_csf_queue_create(ctx, PAGE_SIZE, 3); check(q);
    kbase_csf_queue_unref(q); finish_context(ctx, dev);
@@ -579,7 +632,7 @@ test_shared_group(void)
    check(queue_term_calls == 3 && group_term_calls == 1);
    finish_context(ctx, dev);
 
-   /* The OOM exception handler is opt-in, and only on uAPI >= 1.18. */
+   /* The OOM exception handler is opt-in, and only on uAPI >= 1.12. */
    reset_fake();
    ctx = create_context(&dev);
    check(ctx);
@@ -593,14 +646,14 @@ test_shared_group(void)
    finish_context(ctx, dev);
 
    reset_fake();
-   uapi_minor = 17;
+   uapi_minor = 11;
    ctx = create_context(&dev);
    check(ctx);
    check(!kbase_csf_group_create(ctx, 3, 1, true, 0) && errno == ENOTSUP);
    check(group_create_calls == 0);
    finish_context(ctx, dev);
 
-   /* DVS buffer is forwarded to the group create, and rejected on 1.6. */
+   /* DVS buffer is forwarded to the group create, and rejected before 1.19. */
    reset_fake();
    ctx = create_context(&dev);
    check(ctx);
@@ -634,6 +687,47 @@ test_shared_group(void)
    check(last_group_fragment_max == 16 && last_group_compute_max == 16);
    kbase_csf_group_unref(group);
    finish_context(ctx, dev);
+}
+static void
+test_shared_group_user_io_offsets(void)
+{
+   static const uint16_t versions[] = {30, 34, 35, 38};
+   for (unsigned v = 0; v < ARRAY_SIZE(versions); v++) {
+      reset_fake();
+      uapi_minor = versions[v];
+      struct pan_kmod_dev *dev = NULL;
+      struct kbase_csf_context *ctx = create_context(&dev);
+      check(ctx);
+      struct kbase_csf_group *group =
+         kbase_csf_group_create(ctx, 3, 1, false, 0);
+      check(group);
+      struct kbase_csf_queue *q[3];
+      for (unsigned i = 0; i < 3; i++)
+         q[i] = kbase_csf_queue_create_in_group(ctx, group, i, PAGE_SIZE, 1);
+      check(q[0] && q[1] && q[2] && user_io_count == 3);
+
+      uint64_t command = 0;
+      for (unsigned i = 0; i < 3; i++) {
+         check(kbase_csf_queue_prepare(q[i], &command, sizeof(command), 1) == 0);
+         check(kbase_csf_publish((struct kbase_csf_queue *const[]){q[i]}, 1) == 0);
+         size_t offset = uapi_minor >= 35 ? i * CS_USER_INPUT_BLOCK_SIZE : 0;
+         uint8_t *io = user_ios[i];
+         check(*(uint64_t *)(io + PAGE_SIZE + offset) == 64);
+         uint64_t extract = 7 + i;
+         *(uint64_t *)(io + 2 * PAGE_SIZE + offset) = extract;
+         check(kbase_csf_queue_extract(q[i]) == extract);
+         *(uint32_t *)(io + 2 * PAGE_SIZE + offset +
+                       CS_USER_IO_OUTPUT_CS_ACTIVE) = 1;
+         check(kbase_csf_queue_active(q[i]) == 1);
+      }
+
+      for (unsigned i = 0; i < 3; i++) {
+         kbase_csf_queue_stop(q[i]);
+         kbase_csf_queue_unref(q[i]);
+      }
+      kbase_csf_group_unref(group);
+      finish_context(ctx, dev);
+   }
 }
 static void
 test_prepare_publish_wait(void)
@@ -1015,12 +1109,146 @@ test_group_create_112_enotty_cache(void)
    finish_context(ctx, dev);
 }
 
+static void
+test_group_create_current_and_fallback(void)
+{
+   reset_fake();
+   uapi_minor = 38;
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+
+   struct kbase_csf_group *g1 =
+      kbase_csf_group_create(ctx, 2, 1, true, 0x12340000ull);
+   check(g1);
+   check(group_create_120_calls == 1 && group_create_112_calls == 0);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE);
+   check(last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0x12340000ull);
+
+   struct kbase_csf_group *g2 = kbase_csf_group_create(ctx, 1, 1, false, 0);
+   check(g2);
+   check(group_create_120_calls == 2 && group_create_112_calls == 0);
+   kbase_csf_group_unref(g2);
+   kbase_csf_group_unref(g1);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 36;
+   reject_group_create_120_enotty = true;
+   ctx = create_context(&dev);
+   check(ctx);
+
+   g1 = kbase_csf_group_create(ctx, 2, 1, true, 0x12340000ull);
+   check(g1);
+   check(group_create_120_calls == 1 && group_create_112_calls == 1);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35);
+   check(last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0x12340000ull);
+
+   g2 = kbase_csf_group_create(ctx, 1, 1, false, 0);
+   check(g2);
+   check(group_create_120_calls == 1 && group_create_112_calls == 2);
+   kbase_csf_group_unref(g2);
+   kbase_csf_group_unref(g1);
+   finish_context(ctx, dev);
+}
+
+static void
+test_group_create_118_enotty_fallback(void)
+{
+   reset_fake();
+   uapi_minor = 18;
+   reject_group_create_118_enotty = true;
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+
+   check(!kbase_csf_group_create(ctx, 2, 1, true, 0) && errno == ENOTSUP);
+   check(group_create_calls == 0);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+
+   struct kbase_csf_group *g =
+      kbase_csf_group_create(ctx, 2, 1, false, 0);
+   check(g);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6);
+   check(group_create_calls == 1 && last_group_csi_handlers == 0);
+   kbase_csf_group_unref(g);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 18;
+   reject_group_create_118_enotty = true;
+   ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_queue *q = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
+   check(q);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6);
+   kbase_csf_queue_unref(q);
+   finish_context(ctx, dev);
+}
+
+static void
+test_group_create_older_uapi(void)
+{
+   reset_fake();
+   uapi_minor = 21;
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+
+   struct kbase_csf_group *g =
+      kbase_csf_group_create(ctx, 2, 1, true, 0x12340000ull);
+   check(g);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+   check(group_create_112_calls == 0 && group_create_120_calls == 0);
+   check(last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0x12340000ull);
+   kbase_csf_group_unref(g);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 14;
+   ctx = create_context(&dev);
+   check(ctx);
+
+   g = kbase_csf_group_create(ctx, 2, 1, true, 0);
+   check(g);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+   check(last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0);
+   kbase_csf_group_unref(g);
+   check(!kbase_csf_group_create(ctx, 2, 1, false, 0x12340000ull) &&
+         errno == ENOTSUP);
+   finish_context(ctx, dev);
+
+   reset_fake();
+   uapi_minor = 14;
+   raw_gpu_id = 0xa8620000;
+   raw_variant = 0;
+   raw_shader_present = 0x3ff;
+   make_props();
+   ctx = create_context(&dev);
+   check(ctx);
+   struct drm_panthor_csif_info csif = {0};
+   check(kbase_csf_context_get_csif(ctx, &csif) == 0 && csif.cs_reg_count == 96);
+   struct kbase_csf_queue *q = kbase_csf_queue_create(ctx, PAGE_SIZE, 1);
+   check(q);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+   kbase_csf_queue_unref(q);
+   finish_context(ctx, dev);
+}
+
 int main(void)
 {
    test_sync_failure_and_wrap_padding();
    test_context_caps(); test_queue_failures(); test_legacy_group_zero_handle();
    test_shared_group();
+   test_shared_group_user_io_offsets();
    test_group_create_112_enotty_cache();
+   test_group_create_current_and_fallback();
+   test_group_create_118_enotty_fallback();
+   test_group_create_older_uapi();
    test_prepare_publish_wait(); test_publish_failure_cancel_event();
    test_ring_backpressure_wrap_and_batch();
    test_atomic_submit_rollback();

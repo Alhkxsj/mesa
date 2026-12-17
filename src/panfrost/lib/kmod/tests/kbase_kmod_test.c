@@ -51,6 +51,10 @@ _Static_assert(sizeof(union kbase_ioctl_mem_alloc) == 32, "legacy allocation ABI
 _Static_assert(offsetof(union kbase_ioctl_mem_alloc, out.gpu_va) == 8, "legacy allocation result ABI");
 _Static_assert(sizeof(union kbase_ioctl_mem_alloc_ex) == 64, "extended allocation ABI");
 _Static_assert(offsetof(union kbase_ioctl_mem_alloc_ex, in.fixed_address) == 32, "extended allocation address ABI");
+_Static_assert(sizeof(union kbase_ioctl_mem_import) == 24, "import ABI");
+_Static_assert(sizeof(union kbase_ioctl_mem_import_pbha) == 40, "PBHA import ABI");
+_Static_assert(KBASE_IOCTL_MEM_IMPORT == 0xc0188016UL, "import ioctl");
+_Static_assert(KBASE_IOCTL_MEM_IMPORT_PBHA == 0xc0288016UL, "PBHA import ioctl");
 _Static_assert(sizeof(struct kbase_ioctl_mem_free) == 8, "free ABI");
 _Static_assert(sizeof(struct kbase_ioctl_mem_exec_init) == 8, "exec init ABI");
 _Static_assert(sizeof(struct kbase_ioctl_mem_sync) == 32, "sync ABI");
@@ -83,6 +87,7 @@ static unsigned drm_version_calls;
 static unsigned ioctl_calls;
 static unsigned exec_init_calls;
 static unsigned mem_alloc_calls;
+static unsigned mem_alloc_ex_calls;
 static unsigned mem_free_calls;
 static unsigned mem_sync_calls;
 static unsigned jit_init_calls;
@@ -96,6 +101,9 @@ static uint64_t alias_gpu_va = 0xa0000000ull;
 static bool fail_jit_init;
 static bool fail_heap_term;
 static unsigned mem_import_calls;
+static unsigned mem_import_pbha_calls;
+static unsigned import_pbha_attempts;
+static bool import_pbha_only;
 static uint64_t import_cookie = 0xb0000000ull;
 static uint64_t import_output_pages;
 static uint64_t last_heap_len;
@@ -122,6 +130,8 @@ static bool fail_set_flags;
 static bool fail_tracking_mmap;
 static bool fail_bo_mmap;
 static bool fail_mem_alloc;
+static bool reject_mem_alloc_ex;
+static uint64_t last_mem_alloc_in_flags;
 static bool fail_exec_init;
 static bool large_props;
 static bool malformed_props;
@@ -197,7 +207,7 @@ reset_fake(void)
    }
    memset(mappings, 0, sizeof(mappings));
    mapping_count = mmap_calls = munmap_calls = close_calls = drm_version_calls = 0;
-   ioctl_calls = exec_init_calls = mem_alloc_calls = mem_free_calls = 0;
+   ioctl_calls = exec_init_calls = mem_alloc_calls = mem_alloc_ex_calls = mem_free_calls = 0;
    mem_sync_calls = last_sync_type = 0;
    jit_init_calls = heap_init_calls = heap_term_calls = alias_calls = 0;
    heap_context = 0x90000000ull;
@@ -213,12 +223,17 @@ reset_fake(void)
    unexpected_calls = 0;
    reject_csf = reject_jm = fail_set_flags = fail_tracking_mmap = false;
    fail_bo_mmap = fail_exec_init = fail_mem_alloc = large_props = malformed_props = false;
+   reject_mem_alloc_ex = false;
+   last_mem_alloc_in_flags = 0;
    import_reject_flags_mask = 0;
    last_import_in_flags = 0;
    csf = true;
    version_major = 1;
    version_minor = 9;
    mem_import_calls = 0;
+   mem_import_pbha_calls = 0;
+   import_pbha_attempts = 0;
+   import_pbha_only = false;
    import_cookie = 0xb0000000ull;
    import_output_pages = 0;
    last_heap_len = 0;
@@ -230,6 +245,40 @@ reset_fake(void)
    allocator_calls = allocator_fail_at = 0;
    open_calls = 0; fail_open = false; memset(close_fds, 0, sizeof(close_fds));
    make_props(true, 40);
+}
+
+static int
+mock_mem_import(uint64_t flags, uint64_t phandle, uint32_t type,
+                __u64 *out_flags, __u64 *out_gpu_va, __u64 *out_pages,
+                bool pbha)
+{
+   check(type == BASE_MEM_IMPORT_TYPE_UMM);
+   check(flags & (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR));
+   check(!(flags & (BASE_MEM_PROT_GPU_EX | BASE_MEM_GROW_ON_GPF)));
+   check(phandle);
+   check(*(const int *)(uintptr_t)phandle >= 0);
+   mem_import_calls++;
+   if (pbha)
+      mem_import_pbha_calls++;
+   last_import_in_flags = flags;
+   if (fail_mem_import) {
+      errno = ENOMEM;
+      return -1;
+   }
+   if (import_reject_flags_mask && (flags & import_reject_flags_mask)) {
+      errno = EINVAL;
+      return -1;
+   }
+   *out_flags = import_output_flags;
+   *out_gpu_va = import_cookie;
+   if (last_heap_len) {
+      *out_pages = last_heap_len / 4096;
+      last_heap_len = 0;
+   } else {
+      *out_pages = import_zero_pages ? 0 :
+                   import_output_pages ? import_output_pages : 1;
+   }
+   return 0;
 }
 
 int
@@ -346,7 +395,13 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    if (request == KBASE_IOCTL_MEM_ALLOC_EX) {
       union kbase_ioctl_mem_alloc_ex *req = arg;
       mem_alloc_calls++;
+      mem_alloc_ex_calls++;
       check(csf && version_major == 1 && version_minor >= 9);
+      last_mem_alloc_in_flags = req->in.flags;
+      if (reject_mem_alloc_ex) {
+         errno = ENOTTY;
+         return -1;
+      }
       check(req->in.va_pages > 0 && req->in.commit_pages == req->in.va_pages);
       if (fail_mem_alloc) {
          errno = ENOMEM;
@@ -363,7 +418,8 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    if (request == KBASE_IOCTL_MEM_ALLOC) {
       union kbase_ioctl_mem_alloc *req = arg;
       mem_alloc_calls++;
-      check(!csf || version_major != 1 || version_minor < 9);
+      check(!csf || version_major != 1 || version_minor < 9 || reject_mem_alloc_ex);
+      last_mem_alloc_in_flags = req->in.flags;
       check(req->in.va_pages > 0 && req->in.commit_pages == req->in.va_pages);
       if (fail_mem_alloc) {
          errno = ENOMEM;
@@ -393,32 +449,27 @@ __wrap_ioctl(int fd, unsigned long request, ...)
       return 0;
    }
    if (request == KBASE_IOCTL_MEM_IMPORT) {
+      if (import_pbha_only) {
+         errno = ENOTTY;
+         return -1;
+      }
       union kbase_ioctl_mem_import *req = arg;
-      check(req->in.type == BASE_MEM_IMPORT_TYPE_UMM);
-      check(req->in.flags & (BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR));
-      check(!(req->in.flags & (BASE_MEM_PROT_GPU_EX | BASE_MEM_GROW_ON_GPF)));
-      check(req->in.phandle);
-      check(*(const int *)(uintptr_t)req->in.phandle >= 0);
-      mem_import_calls++;
-      last_import_in_flags = req->in.flags;
-      if (fail_mem_import) {
-         errno = ENOMEM;
+      return mock_mem_import(req->in.flags, req->in.phandle, req->in.type,
+                             &req->out.flags, &req->out.gpu_va,
+                             &req->out.va_pages, false);
+   }
+   if (request == KBASE_IOCTL_MEM_IMPORT_PBHA) {
+      import_pbha_attempts++;
+      if (!import_pbha_only) {
+         errno = ENOTTY;
          return -1;
       }
-      if (import_reject_flags_mask && (req->in.flags & import_reject_flags_mask)) {
-         errno = EINVAL;
-         return -1;
-      }
-      req->out.flags = import_output_flags;
-      req->out.gpu_va = import_cookie;
-      if (last_heap_len) {
-         req->out.va_pages = last_heap_len / 4096;
-         last_heap_len = 0;
-      } else {
-         req->out.va_pages = import_zero_pages ? 0 :
-                             import_output_pages ? import_output_pages : 1;
-      }
-      return 0;
+      union kbase_ioctl_mem_import_pbha *req = arg;
+      check(!req->in.vk_allocate_memory_call_id && !req->in.num_of_planes &&
+            !req->in.in_pbha_8bit);
+      return mock_mem_import(req->in.flags, req->in.phandle, req->in.type,
+                             &req->out.flags, &req->out.gpu_va,
+                             &req->out.va_pages, true);
    }
    if (request == KBASE_IOCTL_MEM_SYNC) {
       struct kbase_ioctl_mem_sync *req = arg;
@@ -842,9 +893,14 @@ test_executable_alloc(void)
    reset_fake();
    struct pan_kmod_dev *dev = create_device(0);
    check(dev != NULL);
-   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
-                                               PAN_KMOD_BO_FLAG_EXECUTABLE);
+   struct pan_kmod_bo *bo =
+      pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE,
+                        PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP);
    check(bo != NULL && mem_alloc_calls == 1);
+   check(last_mem_alloc_in_flags & BASE_MEM_PROT_GPU_EX);
+   check(!(last_mem_alloc_in_flags &
+           (BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA | BASE_MEM_CACHED_CPU |
+            BASE_MEM_COHERENT_LOCAL | BASE_MEM_COHERENT_SYSTEM)));
    check(pan_kmod_bo_size(bo) == PAGE_SIZE);
    pan_kmod_bo_put(bo);
    check(mem_free_calls == 1 && munmap_calls == 1);
@@ -882,6 +938,27 @@ test_executable_alloc(void)
    check(pan_kmod_bo_alloc(dev, NULL, UINT64_MAX, 0) == NULL && errno == EINVAL);
    check(pan_kmod_bo_alloc(dev, NULL, 0, 0) == NULL && errno == EINVAL);
    check(pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) == NULL && errno == EINVAL);
+   kbase_kmod_ops.dev_destroy(dev);
+}
+
+static void
+test_mem_alloc_ex_fallback(void)
+{
+   reset_fake();
+   reject_mem_alloc_ex = true;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev);
+
+   struct pan_kmod_vm *vm =
+      pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
+   check(vm);
+   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, vm, PAGE_SIZE, 0);
+   check(bo && mem_alloc_ex_calls == 1 && mem_alloc_calls == 2);
+   pan_kmod_bo_put(bo);
+   bo = pan_kmod_bo_alloc(dev, vm, 2 * PAGE_SIZE, 0);
+   check(bo && mem_alloc_ex_calls == 1 && mem_alloc_calls == 3);
+   pan_kmod_bo_put(bo);
+   pan_kmod_vm_destroy(vm);
    kbase_kmod_ops.dev_destroy(dev);
 }
 
@@ -1183,6 +1260,30 @@ test_import(void)
    check(pan_kmod_bo_import(dev, IMPORT_FD) == NULL && errno == ENOMEM);
    check(mem_import_calls == 1);
    pan_kmod_dev_destroy(dev);
+
+   reset_fake();
+   version_minor = 36;
+   import_pbha_only = true;
+   dev = create_device(0);
+   check(dev);
+   bo = pan_kmod_bo_import(dev, IMPORT_FD);
+   check(bo && mem_import_calls == 1 && mem_import_pbha_calls == 1 &&
+         import_pbha_attempts == 1);
+   pan_kmod_bo_put(bo);
+   pan_kmod_dev_destroy(dev);
+
+   reset_fake();
+   version_minor = 36;
+   import_pbha_only = false;
+   dev = create_device(0);
+   check(dev);
+   bo = pan_kmod_bo_import(dev, IMPORT_FD);
+   check(bo && mem_import_calls == 1 && import_pbha_attempts == 1);
+   pan_kmod_bo_put(bo);
+   bo = pan_kmod_bo_import(dev, IMPORT_FD);
+   check(bo && mem_import_calls == 2 && import_pbha_attempts == 1);
+   pan_kmod_bo_put(bo);
+   pan_kmod_dev_destroy(dev);
 }
 
 static void
@@ -1262,11 +1363,16 @@ test_g925_model(void)
    dev->props.mmu_features = 40;
    check(kbase_kmod_supports_panvk(dev));
    dev->props = props;
-   dev->driver.version.minor = 17;
+   dev->driver.version.minor = 11;
    check(!kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 12;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 17;
+   check(kbase_kmod_supports_panvk(dev));
    dev->driver.version.minor = 21;
    check(kbase_kmod_supports_panvk(dev));
    dev->driver.version.minor = 30;
+   check(kbase_kmod_supports_panvk(dev));
    dev->props = saved;
    check(!kbase_kmod_supports_panvk(dev));
    kbase_kmod_ops.dev_destroy(dev);
@@ -1276,6 +1382,38 @@ test_g925_model(void)
    check(model && strcmp(model->name, "Mali-G725") == 0);
    model = pan_get_model(0xd8300015, props.gpu_variant, 16, props.gpu_features);
    check(model && strcmp(model->name, "Mali-G925-Immortalis") == 0);
+}
+
+static void
+test_g710_model(void)
+{
+   uint8_t blob[128];
+   size_t size = 0;
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_ID, 4, 0xa8620000);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_CORE_FEATURES, 4, 0);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_SHADER_PRESENT, 8, 0x3ff);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_MMU_FEATURES, 4, 48);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_FEATURES, 8, 1ull << 2);
+   struct pan_kmod_dev_props props;
+   check(kbase_kmod_parse_props(blob, size, &props));
+   const struct pan_model *model =
+      pan_get_model(props.gpu_id, props.gpu_variant,
+                    util_bitcount64(props.shader_present), props.gpu_features);
+   check(model && strcmp(model->name, "Mali-G710") == 0);
+
+   reset_fake();
+   version_minor = 14;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev);
+   struct pan_kmod_dev_props saved = dev->props;
+   dev->props = props;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 12;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->driver.version.minor = 11;
+   check(!kbase_kmod_supports_panvk(dev));
+   dev->props = saved;
+   kbase_kmod_ops.dev_destroy(dev);
 }
 
 static void
@@ -1376,6 +1514,7 @@ main(int argc, char **argv)
       test_reopen();
       test_alloc_map_vm();
       test_executable_alloc();
+      test_mem_alloc_ex_fallback();
       test_jit_heap();
       test_alias();
       test_sync_provider();
@@ -1383,6 +1522,7 @@ main(int argc, char **argv)
       test_import();
       test_perf_unsupported();
       test_g925_model();
+      test_g710_model();
       test_bo_cache();
    }
    check(unexpected_calls == 0);

@@ -42,7 +42,7 @@ Technical reference for the PanVK `mali_kbase` CSF backend, its runtime environm
 ### 2.1 `kbase` Kernel Interface, CSF Submission & Caching
 
 - **UAPI & queues** (`src/panfrost/lib/kmod/kbase_{kmod,csf}.c`, `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc`):
-  - Talks directly to `/dev/mali0` (`mali_kbase` CSF, UAPI `1.18`–`1.30`, covering r44 G720 and r49p1 G925), exposing Compute and Graphics queue families.
+  - Talks directly to `/dev/mali0` (`mali_kbase` CSF, UAPI `1.12`–`1.38`; UAPI `1.18`–`1.30` hardware-verified on G720/G925, newer 120-byte CSG creation and UAPI 1.12–1.17 using the same ABI rules), exposing Compute and Graphics queue families. CSG creation falls back through the 120/112/40/32-byte layouts and legacy `MEM_ALLOC` on `ENOTTY`; GPUs before v12 report 96 CS registers.
   - Fixes `KBASE_GPUPROP_RAW_THREAD_FEATURES` masking (`& 0x3fffff`, 65,536 regs/core) and upstream `pan_compute_max_threads_per_core()` truncation, restoring 2048 threads/core occupancy on Valhall.
   - Batches up to 32 command buffers per `vkQueueSubmit` into one ring entry / doorbell per active subqueue (`PANVK_KBASE_SUBMIT_BATCH=1`), skips full-chip `L2+LSC` clean at secondary command buffer boundaries, and fuses pure-graphics timeline semaphore signals into the trailing batch to avoid extra doorbells.
   - Per-subqueue cache flush attribution (`collect_subqueue_cache_flushes()`): `HOST_WRITE` flushes only target subqueues and RO L1 `OTHERS=INVALIDATE` filters by destination stages, avoiding waking idle `COMPUTE` subqueues on graphics RTT barriers.

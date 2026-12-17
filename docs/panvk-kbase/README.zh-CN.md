@@ -10,6 +10,7 @@
 
 主开发与测试硬件是 **Mali-G925-Immortalis MC12**（天玑 9400+ / MT6991，`mali_kbase` r49p1，UAPI `1.30`），同时在运行时兼容 **Mali-G720-Immortalis MC12**（天玑 9300+ / MT6989，`mali_kbase` r44，UAPI `>= 1.18`）：
 
+- **内核兼容层**：支持 UAPI `1.12`–`1.38`；按内核版本探测 120/112/40/32 字节 CSG 创建布局，带 1.18/1.6 与旧版 `MEM_ALLOC` 回退，并适配 MTK PBHA 的 `MEM_IMPORT`/`MEM_ALLOC_EX` 变体。v12 之前按 96 个 CS 寄存器上报，补上了 G710（Pixel 7，UAPI `1.14`）型号。
 - **Vulkan 1.4**：当前 `main` 暴露 **195** 项设备扩展，支持 4 档 API 版本回退（`1.4` → `1.0`）排查兼容问题。
 - **Zink（OpenGL 4.6 / GLES 3.2）**：支持 S3TC / RGTC / BPTC、`GL_KHR_shader_subgroup`、EDS3/GPL fast-linking 和 UMA 无停顿 BO shadowing。
 - **双 Valhall 着色器编译器**：默认 Bifrost C，可通过 `PAN_USE_KRAID=all|cs|vs,fs` 切换到 KRAID Rust 编译器（arm64 GitHub Actions CI 自动构建双档产物）。

@@ -331,6 +331,29 @@ union kbase_ioctl_mem_import {
 #define KBASE_IOCTL_MEM_IMPORT \
    _IOWR(KBASE_IOCTL_TYPE, 22, union kbase_ioctl_mem_import)
 
+/* MTK PBHA builds grow MEM_IMPORT to 40 bytes and change the ioctl size. */
+union kbase_ioctl_mem_import_pbha {
+   struct {
+      __u64 flags;
+      __u64 phandle;
+      __u32 type;
+      __u32 padding;
+      __u32 vk_allocate_memory_call_id;
+      __u8 num_of_planes;
+      __u8 in_pbha_8bit;
+      __u8 alignment[6];
+   } in;
+   struct {
+      __u64 flags;
+      __u64 gpu_va;
+      __u64 va_pages;
+      __u8 out_pbha_8bit;
+      __u8 alignment[7];
+   } out;
+};
+#define KBASE_IOCTL_MEM_IMPORT_PBHA \
+   _IOWR(KBASE_IOCTL_TYPE, 22, union kbase_ioctl_mem_import_pbha)
+
 /* base_mem_import_type */
 #define BASE_MEM_IMPORT_TYPE_INVALID     0
 #define BASE_MEM_IMPORT_TYPE_UMM         2 /* dma-buf */
@@ -400,6 +423,9 @@ struct kbase_ioctl_cs_queue_terminate {
 #define CS_USER_IO_OUTPUT_CS_EXTRACT     0x0000 /* u64, page 2 */
 #define CS_USER_IO_OUTPUT_CS_ACTIVE      0x0008 /* u32, page 2 */
 
+/* UAPI >= 1.35 assigns each stream a 16-byte slot in the CSG-owned pages. */
+#define CS_USER_INPUT_BLOCK_SIZE         0x10
+
 /* The USER register page (BASEP_MEM_CSF_USER_REG_PAGE_HANDLE mmap)
  * exposes LATEST_FLUSH at offset 0. */
 #define CS_USER_REG_LATEST_FLUSH 0x0000 /* u32 */
@@ -425,7 +451,8 @@ union kbase_ioctl_cs_queue_group_create_1_6 {
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6 \
    _IOWR(KBASE_IOCTL_TYPE, 42, union kbase_ioctl_cs_queue_group_create_1_6)
 
-/* Extended versions (uAPI >= 1.18). */
+/* Extended versions (uAPI >= 1.18).  On 1.18 the final word is reserved;
+ * 1.19 reuses it for dvs_buf. */
 #define BASE_CSF_TILER_OOM_EXCEPTION_FLAG (1u << 0)
 #define BASE_CSF_EXCEPTION_HANDLER_FLAGS_MASK \
    BASE_CSF_TILER_OOM_EXCEPTION_FLAG
@@ -453,9 +480,9 @@ union kbase_ioctl_cs_queue_group_create_1_18 {
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_1_18)
 
-/* Current queue-group create layout (uAPI >= 1.25).  The reserved tail keeps
- * the ioctl size stable as new fields are introduced. */
-union kbase_ioctl_cs_queue_group_create {
+/* uAPI 1.19-1.35 queue-group create layout.  UAPI 1.35 moved CS_USER IO
+ * allocation from queue bind to group creation without changing this layout. */
+union kbase_ioctl_cs_queue_group_create_1_35 {
    struct {
       __u64 tiler_mask;
       __u64 fragment_mask;
@@ -480,8 +507,40 @@ union kbase_ioctl_cs_queue_group_create {
       __u32 group_uid;
    } out;
 };
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35 \
+   _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_1_35)
+
+/* Current queue-group create layout (uAPI >= 1.36).  The reserved tail and
+ * fragment_endpoint_task_limit are left zero. */
+union kbase_ioctl_cs_queue_group_create {
+   struct {
+      __u64 tiler_mask;
+      __u64 fragment_mask;
+      __u64 compute_mask;
+      __u8 cs_min;
+      __u8 priority;
+      __u8 tiler_max;
+      __u8 fragment_max;
+      __u8 compute_max;
+      __u8 csi_handlers;
+      __u8 neural_max;
+      __u8 cs_fault_report_enable;
+      __u64 dvs_buf;
+      __u64 neural_mask;
+      __u8 comp_pri_threshold;
+      __u8 comp_pri_ratio;
+      __u8 padding[58];
+      __u32 fragment_endpoint_task_limit;
+      __u64 reserved;
+   } in;
+   struct {
+      __u8 group_handle;
+      __u8 padding[3];
+      __u32 group_uid;
+   } out;
+};
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE \
-   _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create)
+   _IOWR(KBASE_IOCTL_TYPE, 63, union kbase_ioctl_cs_queue_group_create)
 
 struct kbase_ioctl_cs_queue_group_term {
    __u8 group_handle;
