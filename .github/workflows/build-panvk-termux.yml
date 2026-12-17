@@ -324,6 +324,12 @@ jobs:
           export PANVK_KBASE_WSI_NATIVE=${PANVK_KBASE_WSI_NATIVE:-1}
           export PANVK_KBASE_DRI3=${PANVK_KBASE_DRI3:-raw}
 
+          _POWERD=/data/data/com.termux/files/usr/bin/panvk-kbase-powerd
+          if [ -x "$_POWERD" ]; then
+            export PANVK_KBASE_POWERD="${PANVK_KBASE_POWERD-$_POWERD}"
+          fi
+          unset _POWERD
+
           _ICD=/data/data/com.termux/files/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json
           if [ -f "$_ICD" ]; then
             export VK_ICD_FILENAMES="$_ICD"
