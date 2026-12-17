@@ -15,13 +15,13 @@
 
 `panfrost-g925-gl` 分支已合并进 `main` 并删除。
 
-当前发布的安装包分别构建自 `main@3574de8`（Debian）和 `termux@3119e5c`（Termux）。
+当前 Debian 安装包构建自 `main` 上的 `kbase-20261208` 标签；Termux 安装包构建自 `termux` 分支。两个包的实际源码提交见发布页。
 
 ## 标签
 
 | 标签 | 说明 |
 |---|---|
-| `kbase-20261208` | 当前发布的发布标签。远端标签当前指向 `bc25abe`；[发布页](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)上的安装包分别构建自 `main@3574de8`（Debian）和 `termux@3119e5c`（Termux），最后更新于 2026-12-18。 |
+| `kbase-20261208` | 当前发布的发布标签。它指向 Debian 安装包的源码提交；Termux 安装包构建自发布时的 `termux` 分支。[发布页](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)列出了两个包的实际源码提交和校验值。最后更新于 2026-12-18。 |
 | `g925-adpkg-26.3.0-devel` | `6ef838e`（2026-12-04）上的 Termux `adpkg` 历史快照，早于 Termux CI `.deb` 打包。 |
 
 ## 如何选择分支

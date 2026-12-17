@@ -8,12 +8,12 @@
 
 ## 当前发布
 
-当前发布版本为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)，更新于 2026-12-18。发布页提供安装包、SHA-256 校验值和完整 GPU/UAPI 支持表。
+当前发布版本为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)，更新于 2026-12-18。发布页提供安装包、SHA-256 校验值、各包的实际源码提交和完整 GPU/UAPI 支持表。
 
-- Debian 13 arm64：安装包 `20261218-1`，源码 `main@3574de8`。
-- Termux aarch64：安装包 `termux20261217.6`，源码 `termux@3119e5c`。
+- Debian 13 arm64：安装包 `20261218-2`，构建自 `main` 上的 `kbase-20261208` 标签。
+- Termux aarch64：安装包 `termux20261218.7`，由 CI 从 `termux` 分支构建。
 
-`kbase-20261208` 标签当前指向 `bc25abe`；需要复现构建时，请以上面的源码提交为准。
+`kbase-20261208` 标签指向 Debian 安装包的源码提交；两个包的实际源码提交见发布页。
 
 内核 UAPI 支持范围为 1.12–1.38。UAPI 1.18–1.30 已在 Mali-G925 和 Mali-G720 实机验证。UAPI 1.12–1.17（Pixel 7，Mali-G710）与 1.35–1.38（Mali-G1、Pixel 9 Mali-G715）依据厂商内核头文件实现，并通过主机侧模拟测试，尚未实机验证。UAPI 1.6–1.11 不在支持范围内；1.6 的 CSG 创建布局仅作为回退保留。
 
@@ -49,7 +49,7 @@ Valhall 特性包括原生 ASTC 3D、硬件 VRS、DVS、HSR 预通道、4 流 GS
 分支选择、标签和同步规则见 [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md)。
 
 - `main`：Debian/glibc 全栈分支，也是主开发分支。
-- `termux`：Termux 原生（Bionic）分支。它跟踪 `main` 并保留 Bionic 改动；当前发布的 Termux 安装包构建自 `3119e5c`。详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
+- `termux`：Termux 原生（Bionic）分支。它跟踪 `main` 并保留 Bionic 改动；当前发布的 Termux 安装包构建自该分支。详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
 - `panfrost-9300`：Mali-G720 上的原生 Gallium Panfrost OpenGL 4.6 分支。上次合并 `main` 的提交为 `8a8f36e`（2026-12-07），因此不包含 2026-12-09 到 2026-12-18 的改动。
 - `dimensity-9300`：G720 PanVK 适配和 9300 专属实验开关。上次合并 `main` 的提交为 `29e76a4`（2026-12-09）。
 

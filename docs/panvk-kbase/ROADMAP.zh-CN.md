@@ -10,7 +10,7 @@
 |---|---|---|
 | 其他 GPU/UAPI 路径 | G1（1.36/1.38）、G715（1.18/1.38）、G710（1.14/1.18）、G610（1.18）和 G615（1.20–1.21）路径已实现，但只做过源码核对和主机侧模拟测试 | 在真机上验证，并将结果记录到 STATUS |
 | Mali-G720 验证 | 在 `main` 上可运行（UAPI 1.21）；尚未完成完整测试矩阵 | 在 G720 上运行 CTS、光线追踪、`panvk-kbase-powerd`、WSI 和 Zink 测试 |
-| Termux 验证 | 当前安装包由 CI 从 `termux@3119e5c` 构建；前一个安装包在 G925 上通过 vkmark | 对当前安装包和其他 SoC 重新进行硬件验证 |
+| Termux 验证 | 当前安装包为 `termux20261218.7`；profile 已启用 `panvk-kbase-powerd`，驱动源码与 `termux20261217.6` 相同。`termux20261217.5` 在 G925 上通过 vkmark | 对当前安装包和其他 SoC 重新进行硬件验证 |
 | 受控性能测试 | 最近一次 `vkmark` A/B 早于当前安装包；测试主机上的 `vkmark` 目前报 `ErrorExtensionNotPresent` | 在可用的 Vulkan 实例上重跑，并记录构建版本 |
 | 分支同步 | `panfrost-9300` 上次合并 `main` 为 `8a8f36e`；`dimensity-9300` 为 `29e76a4` | 按需将 `main` 合入这两个分支 |
 | `vertexPipelineStoresAndAtomics` | 受 Mali-G925 的 `TILER_OOM` 重试行为影响，保持默认关闭 | 检查 tiler heap 或调度器改动能否使默认开启变得安全 |

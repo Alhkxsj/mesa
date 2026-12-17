@@ -13,12 +13,20 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1, 20261218-2)
 ```
+
+## 2026-12-18 — Debian `20261218-2` / Termux `termux20261218.7`
+
+Repackaged with the rewritten documentation and the Termux profile change.
+
+- Debian `20261218-2` bundles the current documentation; the driver binary is unchanged (`14226899…`). Package checksums are no longer duplicated in the bundled [STATUS.md](STATUS.md); the release page's `SHA256SUMS.txt` is authoritative.
+- Termux `termux20261218.7` exports `PANVK_KBASE_POWERD` in the profile when the bundled arbiter is executable. Its driver source is unchanged from `termux20261217.6`.
+- `kbase-20261208` now points to the Debian package source commit. The release page lists the exact commits for both packages.
 
 ## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
 
-The current release uses [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208); the remote tag target is currently `bc25abe`. The Debian package is built from `main@3574de8`; the Termux package is built from `termux@3119e5c`.
+This entry records the first 2026-12-18 packages. At that time the remote `kbase-20261208` tag resolved to `bc25abe`; the Debian package was built from `main@3574de8` and the Termux package from `termux@3119e5c`.
 
 ### UAPI 1.12–1.38
 

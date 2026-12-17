@@ -2,7 +2,7 @@
 
 # Termux（Bionic）
 
-`termux` 分支在 Android 上为 Termux 构建驱动，不需要 chroot。构建使用 Bionic libc 和 Termux sysroot。发布包为 `panvk-vulkan-termux-aarch64.deb`（当前版本 `termux20261217.6`，源码 `termux@3119e5c`），包含 PanVK Vulkan ICD、KRAID 和 `panvk-kbase-powerd`。
+`termux` 分支在 Android 上为 Termux 构建驱动，不需要 chroot。构建使用 Bionic libc 和 Termux sysroot。发布包为 `panvk-vulkan-termux-aarch64.deb`（当前版本 `termux20261218.7`，由 CI 从 `termux` 分支构建），包含 PanVK Vulkan ICD、KRAID 和 `panvk-kbase-powerd`。
 
 Termux 驱动已在 Mali-G925 MC12 上验证；具体安装包和测试覆盖见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。
 
@@ -19,12 +19,10 @@ pkg install libandroid-shmem libdrm libx11 libxcb libxshmfence xcb-util-keysyms 
 ```sh
 dpkg -i panvk-vulkan-termux-aarch64.deb
 source $PREFIX/etc/profile.d/panvk-kbase.sh
-# 可选：启用包内的功耗仲裁器
-export PANVK_KBASE_POWERD=$PREFIX/bin/panvk-kbase-powerd
 vulkaninfo --summary
 ```
 
-profile 会设置 `PANVK_KBASE_DEVICE`、`PAN_KMOD_RESTRICT_TO_BACKENDS`、`PANVK_KBASE_WSI_NATIVE`、`PANVK_KBASE_DRI3`、`VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES`。它不设置 `PAN_USE_KRAID`（KRAID 是驱动默认值），也不设置 `PANVK_KBASE_POWERD`。安装包将仲裁器放在 `$PREFIX/bin/panvk-kbase-powerd`；按上面的安装步骤导出该路径后，驱动才会拉起仲裁器。不设置时，驱动使用内核默认调频。如果希望新会话也启用仲裁器，请把该 `export` 加入 shell 启动文件。若需使用 Bifrost，请在启动应用前设置 `PAN_USE_KRAID=0`。
+profile 会设置 `PANVK_KBASE_DEVICE`、`PAN_KMOD_RESTRICT_TO_BACKENDS`、`PANVK_KBASE_WSI_NATIVE`、`PANVK_KBASE_DRI3`、`VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES`；当包内仲裁器可执行时，还会导出 `PANVK_KBASE_POWERD=$PREFIX/bin/panvk-kbase-powerd`。它不设置 `PAN_USE_KRAID`（KRAID 是驱动默认值）。安装包将仲裁器放在 `$PREFIX/bin/panvk-kbase-powerd`，驱动按需拉起。若要把 GPU/DDR 调频交回内核，请在加载 profile 后执行 `unset PANVK_KBASE_POWERD`，或在加载前将其设为空值。若需使用 Bifrost，请在启动应用前设置 `PAN_USE_KRAID=0`。如果希望新会话也采用这些设置，请把 `source` 命令加入 shell 启动文件。
 
 ## OpenGL 与 GLES
 
@@ -44,4 +42,4 @@ GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
 
 - 硬件验证在 Mali-G925 MC12 上进行。G720 和其他 SoC 路径尚未在 Termux 上验证。
 - 安装包不包含 Gallium 或 Zink；OpenGL 和 GLES 依赖 Termux 的 `mesa` 包。
-- 如果应用所在的 shell 没有加载 profile，至少设置 `PANVK_KBASE_DEVICE=/dev/mali0`、`PAN_KMOD_RESTRICT_TO_BACKENDS=kbase` 和 `VK_DRIVER_FILES=$PREFIX/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json`。
+- 如果应用所在的 shell 没有加载 profile，至少设置 `PANVK_KBASE_DEVICE=/dev/mali0`、`PAN_KMOD_RESTRICT_TO_BACKENDS=kbase` 和 `VK_DRIVER_FILES=$PREFIX/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json`；如还需使用仲裁器，设置 `PANVK_KBASE_POWERD=$PREFIX/bin/panvk-kbase-powerd`。

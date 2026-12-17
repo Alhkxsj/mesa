@@ -4,7 +4,7 @@
 
 This directory contains the reference documentation for the PanVK and Panfrost `mali_kbase` backend in `Alhkxsj/mesa`. For the current release, packages and the full GPU/UAPI support table, see the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208). For installation and a quick start, see the [project overview](../../README.md) or the [Chinese overview](README.zh-CN.md).
 
-The documents describe `main` at `3574de8` (2026-12-18) unless a page states otherwise.
+The documents describe the current release (`kbase-20261208`, 2026-12-18) unless a page states otherwise.
 
 ## Documents
 

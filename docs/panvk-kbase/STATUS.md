@@ -8,26 +8,20 @@ Last updated: 2026-12-18. The current release is [kbase-20261208](https://github
 
 | Item | Value |
 |---|---|
-| Release | `kbase-20261208` (remote tag target `bc25abe`), assets updated 2026-12-18 |
-| Debian 13 arm64 | package `20261218-1`, source `main@3574de8` |
-| Termux aarch64 | package `termux20261217.6`, source `termux@3119e5c`, built by GitHub Actions |
+| Release | `kbase-20261208` (tag points to the Debian package source), assets updated 2026-12-18 |
+| Debian 13 arm64 | package `20261218-2`, source tag `kbase-20261208` |
+| Termux aarch64 | package `termux20261218.7`, source `termux` branch at the release commit, built by GitHub Actions |
 | Kernel UAPI | 1.12–1.38; hardware validation covers 1.18–1.30 on Mali-G925 and Mali-G720; 1.12–1.17 and 1.35–1.38 are source- and host-mock-tested only |
 | Vulkan / OpenGL | Vulkan 1.4.0, 196 device extensions; Zink OpenGL 4.6 / GLES 3.2; native Panfrost OpenGL 3.3 / GLES 3.1 |
 
-The release page contains the package files and `SHA256SUMS.txt`:
-
-| File | SHA-256 |
-|---|---|
-| `panvk-vulkan-debian13-arm64.deb` | `5a0b5f7df7dce17ae10474780101cf047829243369aef210e853f38277956e05` |
-| `panfrost-zink-gl-debian13-arm64.deb` | `f7ad60c8fa391dd05a142145bfbeb1401c94576604e16fec38f6b2d95a806218` |
-| `panvk-vulkan-termux-aarch64.deb` | `302c8a327dc2c0c55388495d96249d0768a8eeb8cabbf5acb474621fe9cf8c8e` |
+The release page contains the package files and `SHA256SUMS.txt`. Package checksums and the exact source commits are published there and are not repeated in this file: the Debian package embeds this documentation, so a checksum table would no longer match the package that contains it.
 
 ## Validation for the current release
 
 - Host unit tests: `pan-kmod-host` 87/87 and `panfrost` 12/12 pass.
-- Mali-G925 MC12 (UAPI 1.30): with the Debian package and KRAID enabled, `vkcube` and `rt_scene_probe` pass. The driver reports `Mesa 26.3.0-devel (git-3574de86bd)`.
-- `vkmark` was not re-run for this package. On the test host, `vkmark` fails to create a Vulkan instance with `ErrorExtensionNotPresent` even with the previously installed ICD, so no controlled A/B result is recorded.
-- Termux: the CI build from `termux@3119e5c` completed. The previous Bionic package (`termux20261217.5`) passed the 7-scene `vkmark` run and the host tests on Mali-G925; the merged `termux20261217.6` package was not separately re-tested on hardware.
+- Mali-G925 MC12 (UAPI 1.30): with the Debian package and KRAID enabled, `vkcube` and `rt_scene_probe` pass. The driver reports `Mesa 26.3.0-devel (git-3574de86bd)`. The tests ran on `20261218-1`; `20261218-2` carries the same driver binary (`14226899…`) and only updates the bundled documentation.
+- `vkmark` was not re-run for these packages. On the test host, `vkmark` fails to create a Vulkan instance with `ErrorExtensionNotPresent` even with the previously installed ICD, so no controlled A/B result is recorded.
+- Termux: the CI build of `termux20261218.7` completed. Its driver source is unchanged from `termux20261217.6`; the profile now exports `PANVK_KBASE_POWERD`. It was not separately tested on hardware. The previous Bionic package (`termux20261217.5`) passed the 7-scene `vkmark` run and the host tests on Mali-G925.
 - UAPI 1.12–1.17 (Pixel 7, Mali-G710) and 1.35–1.38 (Mali-G1, Pixel 9 Mali-G715) are covered by host-mock tests only. They have not been run on hardware.
 - Mali-G720 is runtime-compatible on `main` (UAPI 1.21). The full CTS, ray-tracing and `panvk-kbase-powerd` matrix has not been run on G720.
 

@@ -13,12 +13,20 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1, 20261218-2)
 ```
+
+## 2026-12-18 — Debian `20261218-2` / Termux `termux20261218.7`
+
+重打安装包，以包含重写后的文档和 Termux profile 改动。
+
+- Debian `20261218-2` 内嵌当前文档；驱动二进制不变（`14226899…`）。包校验值不再重复写入包内的 [STATUS.zh-CN.md](STATUS.zh-CN.md)，以发布页的 `SHA256SUMS.txt` 为准。
+- Termux `termux20261218.7` 在包内仲裁器可执行时由 profile 导出 `PANVK_KBASE_POWERD`。驱动源码与 `termux20261217.6` 相同。
+- `kbase-20261208` 现指向 Debian 安装包的源码提交；两个包的实际源码提交见发布页。
 
 ## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
 
-当前发布使用 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)，远端标签当前指向 `bc25abe`。Debian 安装包构建自 `main@3574de8`；Termux 安装包构建自 `termux@3119e5c`。
+本条目记录 2026-12-18 的首批安装包。当时远端 `kbase-20261208` 标签指向 `bc25abe`；Debian 包构建自 `main@3574de8`，Termux 包构建自 `termux@3119e5c`。
 
 ### UAPI 1.12–1.38
 
