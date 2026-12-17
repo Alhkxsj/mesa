@@ -1,84 +1,45 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | **Termux**
+[English](TERMUX.md) | [简体中文](TERMUX.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
-# Termux
+# Termux (Bionic)
 
-在 Termux（bionic）上构建并运行 kbase 后端，无需 chroot。
+The `termux` branch builds the driver for Termux on Android without a chroot. It uses Bionic libc and the Termux sysroot. The release package is `panvk-vulkan-termux-aarch64.deb` (current version `termux20261217.6`, source `termux@3119e5c`). It contains the PanVK Vulkan ICD, KRAID and `panvk-kbase-powerd`.
 
-已验证：Mali-G925-Immortalis MC12，Vulkan 1.4.0，OpenGL 4.6（经 Zink）。
+Termux builds of the driver have been validated on Mali-G925 MC12. See [STATUS.md](STATUS.md) for the exact packages and test coverage.
 
-## 依赖
+## Install
 
-```sh
-pkg install git meson ninja clang python-mako python-pyyaml \
-  libdrm xorgproto libx11 libxcb libxshmfence xcb-util-keysyms \
-  libdisplay-info libandroid-shmem zlib zstd libc++ libexpat \
-  vulkan-loader vulkan-tools
-```
-
-## 构建
+Install the Vulkan loader, tools and the shared libraries the package expects:
 
 ```sh
-meson setup build . \
-  -Dprefix=$PREFIX -Dlibdir=lib -Dplatforms=x11 \
-  -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase -Dgallium-drivers= \
-  -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled \
-  -Dglx=disabled -Dllvm=disabled -Dpanfrost-disassemble=false \
-  -Dc_args="-U__ANDROID__ -DMESA_DETECT_OS_NO_ANDROID -D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__" \
-  -Dcpp_args="-U__ANDROID__ -DMESA_DETECT_OS_NO_ANDROID -D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__" \
-  -Dc_link_args="-landroid-shmem" -Dcpp_link_args="-landroid-shmem"
-
-ninja -C build -j2 src/panfrost/vulkan/libvulkan_panfrost.so
+pkg install libandroid-shmem libdrm libx11 libxcb libxshmfence xcb-util-keysyms libdisplay-info libexpat zlib zstd libc++ vulkan-loader-generic vulkan-tools
 ```
 
-## 安装
+Download `panvk-vulkan-termux-aarch64.deb` from the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208), then install it and load the profile:
 
 ```sh
-install -m 755 build/src/panfrost/vulkan/libvulkan_panfrost.so $PREFIX/lib/
-mkdir -p $PREFIX/share/vulkan/icd.d
-```
-
-`$PREFIX/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json`：
-
-```json
-{
-  "file_format_version": "1.0.1",
-  "ICD": {
-    "library_path": "/data/data/com.termux/files/usr/lib/libvulkan_panfrost.so",
-    "api_version": "1.4.0"
-  }
-}
-```
-
-## 环境变量
-
-| 变量 | 值 |
-| --- | --- |
-| `PANVK_KBASE_DEVICE` | `/dev/mali0` |
-| `PAN_KMOD_RESTRICT_TO_BACKENDS` | `kbase` |
-| `PANVK_KBASE_WSI_NATIVE` | `1` |
-| `PANVK_KBASE_DRI3` | `raw` |
-| `VK_ICD_FILENAMES` | `$PREFIX/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json` |
-
-系统安装有其他 Vulkan ICD 时，`VK_ICD_FILENAMES` 用于指定本驱动。
-
-## 验证
-
-```sh
+dpkg -i panvk-vulkan-termux-aarch64.deb
+source $PREFIX/etc/profile.d/panvk-kbase.sh
 vulkaninfo --summary
 ```
 
-预期设备名包含 `Mali-G925-Immortalis MC12`（`deviceType` 为 `INTEGRATED_GPU`）。
+The profile sets `PANVK_KBASE_DEVICE`, `PAN_KMOD_RESTRICT_TO_BACKENDS`, `PANVK_KBASE_WSI_NATIVE`, `PANVK_KBASE_DRI3`, `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`. It does not set `PAN_USE_KRAID`: KRAID is the driver default. Set `PAN_USE_KRAID=0` before launching an application to use Bifrost.
 
-## OpenGL / OpenGL ES
+## OpenGL and GLES
 
-使用 Termux `mesa` 包自带的 Zink，无需构建 Gallium：
+The Termux package contains only the Vulkan ICD. For OpenGL 4.6 and GLES 3.2, use the Zink driver from Termux's `mesa` package:
 
 ```sh
 GALLIUM_DRIVER=zink glmark2-es2 -s 640x360
 ```
 
-## 说明
+## Build
 
-- 构建须同时传 `-U__ANDROID__` 与 `-DMESA_DETECT_OS_NO_ANDROID`，仅前者不足。
-- `-j6` 在高内存压力下可能被 OOM 终止，建议 `-j2`。
-- 修改 `c_args` 触发全量重编，仅修改 `c_link_args` 只重链。
+The supported build is `.github/workflows/build-panvk-termux.yml`. It cross-compiles with the Android NDK and a Termux aarch64 sysroot, builds the host precompilers and KRAID, and produces the `.deb`. Pushing to `termux` runs the workflow; the artifact is kept for 14 days, and the release page copy is synced manually.
+
+To reproduce or change the build, use the workflow as the reference for the Meson options and toolchain flags. The hand-written native build instructions in older revisions of this page predate KRAID and the current packaging and are no longer maintained.
+
+## Current limits
+
+- Hardware validation is on Mali-G925 MC12. G720 and the other SoC paths have not been validated in Termux.
+- The package does not include Gallium or Zink; OpenGL and GLES depend on Termux's `mesa` package.
+- If an application is launched from a context that has not sourced the profile, set at least `PANVK_KBASE_DEVICE=/dev/mali0`, `PAN_KMOD_RESTRICT_TO_BACKENDS=kbase`, and `VK_DRIVER_FILES=$PREFIX/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json`.

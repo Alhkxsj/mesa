@@ -1,10 +1,10 @@
-[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
+[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
 # Changelog
 
-Release history and `-O3` `libvulkan_panfrost_kbase.so` SHA-256 replacement chain on Mali-G925 MC12 (Dimensity 9400+, Debian 13 arm64). Current state is in [STATUS.md](STATUS.md).
+This page records releases of the `mali_kbase` backend and the `-O3` `libvulkan_panfrost_kbase.so` SHA-256 chain on Mali-G925 MC12. Current release information and validation are in [STATUS.md](STATUS.md); packages and checksums are on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208).
 
-## SHA-256 Replacement Chain (`-O3`)
+## SHA-256 hash chain (`-O3`)
 
 ```text
 f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
@@ -13,10 +13,36 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1) -> 857c8d7b (20261208-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1)
 ```
 
----
+## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
+
+The current release is tagged [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208). The Debian package is built from `main@3574de8`; the Termux package is built from `termux@3119e5c`.
+
+### UAPI 1.12–1.38
+
+- CSG creation selects the 120-byte (UAPI 1.36+), 112-byte or 40-byte ioctl layout by kernel UAPI, with the 1.6 32-byte layout as a final fallback. `ENOTTY` tries the next layout, and each rejected layout is cached per context. The accepted PanVK UAPI floor is now 1.12.
+- UAPI 1.35 changed CS_USER IO from queue-owned to CSG-owned pages. Each stream now addresses `csi_index * 16` for `CS_INSERT`, `CS_EXTRACT` and `CS_ACTIVE`.
+- MediaTek PBHA kernels use a 72-byte `MEM_ALLOC_EX` instead of 64 bytes. The driver falls back to legacy `MEM_ALLOC` after `ENOTTY` and caches that choice. `MEM_IMPORT` is probed in 24-byte and 40-byte forms.
+- The main branch ported the G710 model, pre-v12 96 CS-register handling, executable BO flags and the 1.6 CSG-create fallback. Pixel 7 G710 (UAPI 1.14) can now use the 1.12+ OOM handler path.
+- The Termux branch merged main, including the G710 and old-kernel fixes. `termux20261217.6` is built by CI and includes KRAID and `panvk-kbase-powerd`.
+
+### Performance and platform series (2026-12-09 – 2026-12-15)
+
+- Main gained multi-SoC probing, support for arbitrary G925/CSF core counts, default native WSI, EGLDevice Zink and native Wayland synchronization.
+- The submission path gained 2-queue pure-graphics submission, post-clean LSC skipping, deferred clear-only render passes, same-FBO render-pass merging, and tighter barrier and cache-flush attribution.
+- KRAID gained Valhall NIR optimizations, the global CFG scoreboard, 32-register remat and spill/FAU improvements. Zink gained lazy descriptors, `general_layout` fixes, self-transfer barrier merging and CPU recording hot-path reductions. PanVK disables its threaded command buffer path by default.
+- Indirect instanced attribute patching, cross-membar deferred clears and RO L1 clean skipping: Minecraft 26.3 at 1280×720 without Sodium, Vulkan 502 → 653 FPS and Zink about 510 → 750 FPS; related CTS 911/911 pass.
+- Two-level mipmap blit coalescing with `MALI_RT_DOWNSCALE_2X`: glmark2 `terrain` 511 → 636 FPS.
+- Lazy descriptors, `rp_tc_info`, `cs_builder` splitting and flat FAU push-UBO: glmark2 `ideas` CPU cycles per frame reduced by 51%.
+- The Termux workflow `.github/workflows/build-panvk-termux.yml` was added; pushes to `termux` build the `.deb`, and the release copy is synced manually.
+
+### Verification
+
+- `pan-kmod-host` 87/87 and `panfrost` 12/12 pass.
+- Mali-G925 MC12 (UAPI 1.30): `vkcube` and `rt_scene_probe` pass with the Debian package and KRAID enabled. `vkmark` was not re-run on this package; see [STATUS.md](STATUS.md).
+- UAPI 1.12–1.17 and 1.35–1.38 have source and host-mock coverage only.
 
 ## `20261208-1` (`857c8d7b…` · Full-stack `main` merge of `panfrost-g925-gl` · `b3f0e42..18bb4a0`)
 
@@ -30,8 +56,6 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
   - `8efdb83`: Bridge `VERTEX_SHADER -> COMPUTE_SHADER` barriers for compute-emulated VS/XFB/GS/Tess/non-solid-poly draws and map TCS/TES/GS subqueue stages (fixes `KHR-GL46.gpu_shader5.*` 22/22 PASS and `KHR-GL46.texture_view.*` 7/7 PASS).
   - `18bb4a0`: Clamp Zink 3D/cube/array texture limits to 16K so `pipe_resource::array_size` (`uint16_t`) and `pipe_box::z/depth` (`int16_t`) cannot overflow (fixes `tb0`/`tb1` writeback page fault in `KHR-GL46.direct_state_access.framebuffers_texture_layer_attachment`).
 - **Verification (system-installed `-O3 + KRAID` full stack, no `LD_LIBRARY_PATH` overrides)**: `pan-kmod-host` + `panfrost` unit tests 99/99 PASS; `dEQP-VK.subgroups.basic.*` 21/21 PASS; `KHR-GL46.geometry_shader.*` 133/133, `blend_equation_advanced.*` 88/88, `gpu_shader5.*` 22/22, `texture_view.*` 7/7 PASS; native Panfrost `dEQP-GLES31.functional.ssbo.atomic.*` 48/48 PASS; 0 GPU faults.
-
----
 
 ## `20261207-1` (`25ff13ae…` · CI Run `47692964589` · `6a49367` + `2b229dd` + `050ab38` + `aab9c64`)
 
@@ -105,7 +129,7 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 
 ## `20261203-1` – `20261203-5` (`4d6dc93f…` → `3821ded1…`)
 
-- `20261203-5` (`ccb8bdf`, `debian-13-26.3.0-devel`): Valhall message latency hiding, `panvk_perf_knobs.h`, command buffer slab cache, early `nir_opt_large_constants(256B)`.
+- `20261203-5` (`ccb8bdf`): Valhall message latency hiding, `panvk_perf_knobs.h`, command buffer slab cache, early `nir_opt_large_constants(256B)`.
 - `20261203-4`: Dual-plane GPU compute BC1–BC7 decode (`textureCompressionBC`, BC CTS 898/898 PASS).
 - `20261203-3`: Backported 58 upstream Mesa commits (`e54b94fd..be9c2e25`: `max_threads_per_core`, CSE before vectorize, `fpow` expansion, `VK_EXT_descriptor_buffer`, wide FP16 cooperative matrix, YUV422, Tiler OOM FBD protection, Zink `GL_KHR_shader_subgroup`).
 - `20261203-2`: Fixed `num_registers_per_core` mask, enabled MTK SLC `group 6` + internal ACE-Lite, cached X11 Zink `kopper` geometry.

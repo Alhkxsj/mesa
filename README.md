@@ -1,73 +1,82 @@
-# Mesa — PanVK & Panfrost `mali_kbase` CSF Fork
+# Mesa PanVK and Panfrost on `mali_kbase`
 
-[中文说明](docs/panvk-kbase/README.zh-CN.md) | [Docs Index](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
+[简体中文](docs/panvk-kbase/README.zh-CN.md) | [Documentation](docs/panvk-kbase/README.md) | [Branches](docs/panvk-kbase/BRANCHES.md) | [Architecture](docs/panvk-kbase/ARCHITECTURE.md) | [Development](docs/panvk-kbase/DEVELOPMENT.md) | [Status](docs/panvk-kbase/STATUS.md) | [Changelog](docs/panvk-kbase/CHANGELOG.md) | [Roadmap](docs/panvk-kbase/ROADMAP.md) | [Termux](docs/panvk-kbase/TERMUX.md) | [Licensing](docs/panvk-kbase/LICENSING.md)
 
-A Mesa `26.3.0-devel` fork that talks directly to Arm's `mali_kbase` CSF kernel driver (`/dev/mali0`) from Linux arm64 userspace (Android chroot / container), without DRM/`panthor`. It runs Vulkan 1.4 via PanVK, OpenGL 4.6 / GLES 3.2 via Zink, and opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`) directly on `main`.
+This is an independent fork of Mesa 26.3.0-devel. It adds a `mali_kbase` CSF backend to PanVK, Zink and the native Gallium Panfrost driver, so they can run on Arm's vendor kernel driver (`/dev/mali0`) without the `panthor` DRM driver. The fork targets Debian 13 arm64 (chroot or container) and Termux (Bionic).
 
-Independent fork — not affiliated with Mesa, Arm, MediaTek, or Khronos. Reports `conformanceVersion = 0.0.0.0` (not Khronos-conformant). Do not file issues from this fork on upstream Mesa GitLab.
+The fork is not affiliated with Mesa, Arm, MediaTek or Khronos. It reports `conformanceVersion = 0.0.0.0` and is not Khronos-conformant. Do not report issues found in this fork to Mesa upstream.
 
-## What Works
+## Current release
 
-Developed and tested on **Mali-G925-Immortalis MC12** (Dimensity 9400+ / MT6991, `mali_kbase` r49p1, UAPI `1.30`), with runtime support for **Mali-G720-Immortalis MC12** (Dimensity 9300+ / MT6989, `mali_kbase` r44, UAPI `>= 1.18`):
+The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208), updated on 2026-12-18. The release page has the packages, SHA-256 checksums and the full GPU/UAPI support table.
 
-- **Kernel compatibility**: UAPI `1.12`–`1.38`; group creation probes the 120/112/40/32-byte CSG layouts with 1.18/1.6 and legacy `MEM_ALLOC` fallbacks, plus MTK PBHA `MEM_IMPORT`/`MEM_ALLOC_EX` variants. Pre-v12 GPUs report 96 CS registers; G710 (Pixel 7, UAPI `1.14`) is modeled.
-- **Vulkan 1.4** (195 device extensions on `main`) with a 4-tier API version fallback (`1.4` → `1.0`) for debugging.
-- **OpenGL 4.6 / GLES 3.2 via Zink** (including `GL_EXT_texture_compression_s3tc`, `rgtc`, `bptc`, `GL_KHR_shader_subgroup`, EDS3/GPL fast-linking, and zero-stall UMA buffer shadowing).
-- **Two Valhall shader compilers**: KRAID Rust (enabled by default in `/etc/profile.d/panvk-kbase.sh` via `PAN_USE_KRAID=all`, ~9% faster on `vkmark` and RT; instant fallback via `PAN_USE_KRAID=none`) and Bifrost C, both built in GitHub Actions arm64 CI (`.github/workflows/build-panvk-kraid.yml`).
-- **Compute-based Ray Tracing**: `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_position_fetch`, and `VK_KHR_deferred_host_operations` (4-wide BVH4 + HPLOC + 64-bit Morton + bottom-up BLAS refit on `main` HEAD; all GPU compute, no CPU fallback).
-- **Valhall hardware & compute features**: native ASTC 3D (30 formats), native HW VRS (`VK_KHR_fragment_shading_rate`, 7 rates), 5th-gen DVS, v13 HSR prepass, 4-stream GS/XFB, multiview GS/TES, patch-list restart, GPU compute BC1–BC7 decoding, `shaderDeviceClock`, `VK_EXT_present_timing`, and `VK_EXT_descriptor_buffer`.
-- **Platform integration**: MediaTek SLC (`group 6`, including tiler heaps), kbase 12-bucket BO cache, WFE / adaptive-ISB wait loop, socket-bound `panvk-kbase-powerd` continuous DVFS/DDR/IPA thermal arbiter, X11 DRI3 (`raw` and `std`), and DRM-less Wayland `kopper`.
+- Debian 13 arm64: package `20261218-1`, built from `main@3574de8`.
+- Termux aarch64: package `termux20261217.6`, built from `termux@3119e5c`.
 
-## Known Limits & Non-Goals
+Kernel UAPI support is 1.12–1.38. UAPI 1.18–1.30 has hardware validation on Mali-G925 and Mali-G720. UAPI 1.12–1.17 (Pixel 7, Mali-G710) and 1.35–1.38 (Mali-G1, Pixel 9 Mali-G715) are implemented from vendor kernel headers and covered by host-mock tests, but have not been verified on hardware. UAPI 1.6–1.11 is outside the supported range; the 1.6 CSG-create layout is kept only as a fallback.
 
-- **No hardware RTU acceleration**: Arm has not published Valhall/5th-gen RTU ISA encodings or HW BVH formats; all ray tracing runs on compute shaders.
-- **No sparse binding / residency**: MediaTek `mali_kbase` 1.30 rejects 0-handle alias holes (`ENOMEM`) and fixed GPU VA allocations (`EINVAL`), so sparse binding and capture/replay address pinning are not exposed.
-- **No `smoothLines`, `stippled*Lines`, `shaderFloat64`, or `protectedMemory`**: missing from Valhall hardware or inaccessible from a non-TEE Linux chroot.
-- **`vertexPipelineStoresAndAtomics` is opt-in**: Mali-G925 exhibits rare 256-vertex-group retries under `TILER_OOM`; kept off by default (`PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics`).
+## Hardware and maintainers
 
-## Hardware & Maintainers
-
-| Target | Maintainer | Branch | GPU / SoC | Kernel | Testing Status |
+| Target | Maintainer | Branches | GPU / SoC | Kernel | Validation |
 |---|---|---|---|---|---|
-| Primary | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12 (Dimensity 9400+, MT6991) | `mali_kbase` r49p1 (UAPI 1.30) | Full on-device CTS, VVL, RT, Zink, DVFS, WSI |
-| Supported | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `dimensity-9300` (core patches in `main`) | Mali-G720 MC12 (Dimensity 9300+, MT6989) | `mali_kbase` r44 (UAPI 1.21) | Runtime-compatible on `main`; Batch 1–3 / RT not yet verified on G720 |
+| Primary | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12 (Dimensity 9400+ / MT6991) | `mali_kbase` r49p1 (UAPI 1.30) | CTS, VVL, ray tracing, Zink, native Panfrost, DVFS and WSI |
+| Supported | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`; G720 fixes are in `main` | Mali-G720 MC12 (Dimensity 9300+ / MT6989) | `mali_kbase` r44 (UAPI 1.21) | Runtime support on `main`; the full G720 test matrix has not been completed |
+
+Additional UAPI and GPU paths for Mali-G1, Mali-G715/G615, Mali-G710/G610 are implemented but have not been validated on hardware in this fork.
+
+## Implemented
+
+PanVK exposes Vulkan 1.4 with 196 device extensions and provides API version fallback from 1.4 to 1.0 for debugging. Zink provides OpenGL 4.6 and GLES 3.2. The native Gallium Panfrost driver provides OpenGL 3.3 / GLES 3.1 and is enabled with `MESA_LOADER_DRIVER_OVERRIDE=panfrost`.
+
+Two Valhall compilers are included: Bifrost C and KRAID Rust. KRAID is the default for CSF Valhall (arch >= 10) when it is built in, as in `--profile full` and `--deb-full`. The Debian package profile also sets `PAN_USE_KRAID=all`; the Termux profile uses the driver default. Set `PAN_USE_KRAID=0` to force Bifrost. Ray tracing uses compute shaders (4-wide BVH4, HPLOC, 64-bit Morton and bottom-up BLAS refit) and does not use the hardware ray-tracing unit.
+
+Valhall-specific support includes native ASTC 3D, hardware VRS, DVS, HSR prepass, 4-stream GS/XFB, multiview GS/TES, patch-list restart and GPU compute BC1–BC7 decoding. Platform support includes MediaTek SLC, the kbase 14-bucket BO cache, `panvk-kbase-powerd` DVFS/thermal arbitration, X11 DRI3 and DRM-less Wayland.
+
+## Known limitations
+
+- Mali-G720 is runtime-compatible on `main`, but it has not been through the full CTS, ray-tracing and `panvk-kbase-powerd` test matrix.
+- Hardware ray tracing is not available: Arm has not published Valhall or 5th-generation RTU ISA encodings or hardware BVH formats. Ray tracing runs on compute shaders.
+- Sparse binding and capture/replay are not exposed: MediaTek `mali_kbase` 1.30 rejects 0-handle alias holes (`ENOMEM`) and fixed GPU VA allocations (`EINVAL`).
+- `smoothLines`, `stippled*Lines`, `shaderFloat64` and `protectedMemory` are unavailable on the hardware or from a non-TEE Linux chroot.
+- `vertexPipelineStoresAndAtomics` is opt-in. Mali-G925 can hit `TILER_OOM` retries at 256-vertex-group boundaries; set `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` to enable it.
 
 ## Branches
 
-See [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) for details:
+[BRANCHES.md](docs/panvk-kbase/BRANCHES.md) describes branch selection, tags and sync rules.
 
-- **`main`** — Primary Debian/glibc arm64 full-stack branch: PanVK Vulkan 1.4 + Zink OpenGL 4.6 (default) + opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`), KRAID Rust compiler, `./build.sh --deb-full`, CI `full-o3` dual-`.deb` packaging, and `panvk-kbase-powerd`. (`panfrost-g925-gl` has been merged into `main` and retired.)
-- **`panfrost-9300`** — Native Gallium Panfrost OpenGL over `mali_kbase` CSF for Dimensity 9300+ (Mali-G720), tracking `main` with native Panfrost GL 4.3–4.6 extensions (SoftFP64, query buffer objects, draw parameters) and `powerd` telemetry.
-- **`dimensity-9300`** — Dimensity 9300+ (G720, r44) PanVK bring-up branch. General platform fixes are merged into `main`.
-- **`termux`** — Native Android Termux (Bionic) branch (`termux-26.3.0-devel`), based on an earlier `main` snapshot (`20261203-5`) with Bionic compatibility patches; does not yet include KRAID or Batch 1–3.
+- `main`: Debian/glibc full-stack branch and primary development branch.
+- `termux`: native Termux (Bionic) branch. It tracks `main` and keeps the Bionic changes. The current release's Termux package is built from `3119e5c`. See [TERMUX.md](docs/panvk-kbase/TERMUX.md).
+- `panfrost-9300`: native Gallium Panfrost OpenGL 4.6 on Mali-G720. Its last merge from `main` is `8a8f36e` (2026-12-07), so it does not include the 2026-12-09 to 2026-12-18 changes.
+- `dimensity-9300`: G720 PanVK bring-up and 9300-specific experiment flags. Its last merge from `main` is `29e76a4` (2026-12-09).
 
-## Quick Start (Debian 13 arm64)
+The former `panfrost-g925-gl` branch was merged into `main` and deleted.
+
+## Build and install
+
+Prebuilt packages are available on the release page. To build locally on Debian 13 arm64:
 
 ```bash
 # Check build dependencies
 ./build.sh --check-deps
 
-# Build release (-O3) driver + panvk-kbase-powerd
+# Build the release PanVK driver and panvk-kbase-powerd
 ./build.sh
 
-# Build debug (-O0, assertions on) and run host unit tests
+# Build the debug driver and run host unit tests
 ./build.sh --profile debug --test
 
-# Build both profiles and package a local .deb
-./build.sh --profile both --deb
-
-# Build full stack (PanVK + Gallium Panfrost/Zink + EGL/GLX/GBM + KRAID) and package both .debs
+# Build the full stack and create both .deb packages
 ./build.sh --deb-full
 ```
 
-For KRAID (`-Dpanfrost-rust=true`), see [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) or [`.github/workflows/build-panvk-kraid.yml`](.github/workflows/build-panvk-kraid.yml).
+`--deb` creates only `mesa-panvk-kbase`; `--deb-full` creates both `mesa-panvk-kbase` and `mesa-panfrost-gl-kbase`. `--profile full` and `--deb-full` build with KRAID; the release and debug profiles do not include KRAID unless `--kraid` is passed. The Termux package is built by `.github/workflows/build-panvk-termux.yml`; see [TERMUX.md](docs/panvk-kbase/TERMUX.md).
 
-Install and pin the `.deb` packages so APT does not replace them with upstream Mesa:
+Install the local packages and pin them against APT updates:
 
 ```bash
 sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb build/packages/mesa-panfrost-gl-kbase_*_arm64.deb
 sudo apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase
-sudo apt-mark hold mesa-panvk-kbase
+source /etc/profile.d/panvk-kbase.sh
 ```
 
 Basic checks:
@@ -75,20 +84,21 @@ Basic checks:
 ```bash
 vulkaninfo --summary
 vkmark --winsys xcb -p mailbox -s 800x600
-PAN_USE_KRAID=all vkmark --winsys xcb -p mailbox -s 800x600
+PAN_USE_KRAID=0 vkmark --winsys xcb -p mailbox -s 800x600
 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 ```
 
 ## Documentation
 
-| File | Language | Contents |
+| Document | Language | Contents |
 |---|---|---|
 | [docs/panvk-kbase/README.zh-CN.md](docs/panvk-kbase/README.zh-CN.md) | 中文 | Chinese overview and quick start |
-| [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) | EN / [中文](docs/panvk-kbase/BRANCHES.zh-CN.md) | Branch/tag layout and selection |
-| [docs/panvk-kbase/ARCHITECTURE.md](docs/panvk-kbase/ARCHITECTURE.md) | EN / [中文](docs/panvk-kbase/ARCHITECTURE.zh-CN.md) | Backend internals, `powerd`, BVH4 RT, env var reference, HW/kernel limits |
-| [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) | EN / [中文](docs/panvk-kbase/DEVELOPMENT.zh-CN.md) | Codebase map, local/KRAID/Zink builds, `powerd` ops, CI, testing |
-| [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | EN / [中文](docs/panvk-kbase/STATUS.zh-CN.md) | Current release, verified numbers, Vulkan capability matrix |
-| [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | EN / [中文](docs/panvk-kbase/CHANGELOG.zh-CN.md) | Release history and SHA-256 replacement chain |
-| [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | EN / [中文](docs/panvk-kbase/ROADMAP.zh-CN.md) | Work items and upstream Mesa diff notes |
-| [docs/panvk-kbase/LICENSING.md](docs/panvk-kbase/LICENSING.md) | EN / 中文 | MIT license policy, SPDX headers, third-party dependencies |
-| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | Standalone on-device acceptance, RT probe, DVFS/DDR, and VVL suite |
+| [docs/panvk-kbase/BRANCHES.md](docs/panvk-kbase/BRANCHES.md) | EN / [中文](docs/panvk-kbase/BRANCHES.zh-CN.md) | Branch layout, tags and sync rules |
+| [docs/panvk-kbase/ARCHITECTURE.md](docs/panvk-kbase/ARCHITECTURE.md) | EN / [中文](docs/panvk-kbase/ARCHITECTURE.zh-CN.md) | Backend design, `powerd`, ray tracing, environment variables and hardware limits |
+| [docs/panvk-kbase/DEVELOPMENT.md](docs/panvk-kbase/DEVELOPMENT.md) | EN / [中文](docs/panvk-kbase/DEVELOPMENT.zh-CN.md) | Codebase map, builds, tests, CI and packaging |
+| [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | EN / [中文](docs/panvk-kbase/STATUS.zh-CN.md) | Current release, validation results, historical benchmarks and open gaps |
+| [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | EN / [中文](docs/panvk-kbase/CHANGELOG.zh-CN.md) | Release history and driver hash chain |
+| [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | EN / [中文](docs/panvk-kbase/ROADMAP.zh-CN.md) | Open work items and differences from upstream Mesa |
+| [docs/panvk-kbase/TERMUX.md](docs/panvk-kbase/TERMUX.md) | EN / [中文](docs/panvk-kbase/TERMUX.zh-CN.md) | Termux installation, OpenGL and build notes |
+| [docs/panvk-kbase/LICENSING.md](docs/panvk-kbase/LICENSING.md) | EN / 中文 | MIT licensing, SPDX headers and third-party dependencies |
+| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | On-device acceptance, ray-tracing, DVFS and VVL tests |

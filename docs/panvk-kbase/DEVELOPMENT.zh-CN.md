@@ -1,10 +1,8 @@
-[English](DEVELOPMENT.md) | [简体中文](DEVELOPMENT.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
+[English](DEVELOPMENT.md) | [简体中文](DEVELOPMENT.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
 
 # 开发、构建、测试与打包指南
 
 本文面向在本地或 CI 中编译、调试、测试与打包本 fork 的开发者。
-
----
 
 ## 1. 代码目录导航
 
@@ -12,7 +10,7 @@
 
 | 路径 | 职责 |
 |---|---|
-| `src/panfrost/lib/kmod/kbase_{kmod,csf}.{c,h}` | `mali_kbase` `/dev/mali0` ioctl 封装、12 桶 BO 缓存、SLC `group 6`、CSF 队列/等待 |
+| `src/panfrost/lib/kmod/kbase_{kmod,csf}.{c,h}` | `mali_kbase` `/dev/mali0` ioctl 封装、14 桶 BO 缓存、SLC `group 6`、CSF 队列/等待 |
 | `src/panfrost/vulkan/panvk_kbase_*.{c,h}` | kbase 物理设备属性、特性门控、timeline 同步、`dvfs` 客户端与 `powerd` 协议 |
 | `src/panfrost/vulkan/panvk_kbase_powerd.c` | 独立单点功耗/温控仲裁器（52 档能量模型、40 Hz 遥测、IPA PID、guardian） |
 | `src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc` | kbase CSF 提交批处理、Tiler Heap、timeline signal 融合 |
@@ -25,9 +23,7 @@
 | `src/gallium/drivers/zink/` & `src/egl/drivers/dri2/` | Zink 板块 A/B 优化、DRM-less `kopper` 零拷贝 |
 | `build.sh` & `.github/workflows/build-panvk-kraid.yml` | 本地构建/打包脚本与 arm64 KRAID CI |
 
----
-
-## 2. 依赖检查与常规本地构建（Bifrost C）
+## 2. 依赖检查与常规本地构建（Debian 13 arm64）
 
 在 Debian 13 arm64 环境下先检查依赖：
 
@@ -46,11 +42,16 @@
 
 # 同时构建 -O3/-O0 并生成本地 .deb
 ./build.sh --profile both --deb
+
+# 构建完整栈（含 KRAID）并生成两个 .deb 包
+./build.sh --deb-full
 ```
 
----
+`--profile full` 和 `--deb-full` 会编入 KRAID。编入 KRAID 后，它成为 CSF Valhall（arch >= 10）的默认编译器；设置 `PAN_USE_KRAID=0` 可使用 Bifrost。release 和 debug 配置默认不编入 KRAID，只使用 Bifrost；可通过 `--kraid` 启用 KRAID。
 
-## 3. 本地启用 KRAID Rust 编译器（含离线构建）
+Termux aarch64 安装包使用 `.github/workflows/build-panvk-termux.yml` 构建；该工作流使用 Android NDK 和 Termux sysroot 交叉编译，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
+
+## 3. 本地 KRAID Rust 构建（可离线）
 
 本地构建 KRAID 需要 `rustc`、`cargo`、`bindgen`、`glslang-tools`、`spirv-tools`（准确包列表见 [`.github/workflows/build-panvk-kraid.yml`](../../.github/workflows/build-panvk-kraid.yml)）。
 
@@ -62,7 +63,7 @@ meson setup build/kraid-release \
   -Dplatforms=x11,wayland \
   -Dgallium-drivers= \
   -Dvulkan-drivers=panfrost \
-  -Dpan-kmod-backends=kbase \
+  -Dpanfrost-kmds=kbase \
   -Dpanfrost-rust=true \
   -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
   -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
@@ -72,13 +73,12 @@ meson setup build/kraid-release \
 ninja -C build/kraid-release \
   src/panfrost/vulkan/libvulkan_panfrost.so \
   src/panfrost/vulkan/panvk-kbase-powerd \
-  src/panfrost/lib/kmod/test-pan-kmod-host \
+  src/panfrost/lib/kmod/kbase_kmod_test \
+  src/panfrost/lib/kmod/kbase_csf_test \
   src/panfrost/compiler/kraid/kraid_test
 ```
 
-云端构建可通过 GitHub Actions 手动触发 `build-panvk-kraid.yml`（同时产出 `-O3` 与 `-O0` 双档带 KRAID 的 `.so`、`.deb` 与 `panvk-kbase-powerd`，并运行全部宿主与编译器单测）。
-
----
+云端构建可通过 GitHub Actions 手动触发 `build-panvk-kraid.yml`。`o3` 产出 `mesa-panvk-kbase_*_arm64.deb`、`libvulkan_panfrost-kraid-o3.so` 和 `panvk-kbase-powerd`；`o0` 产出 Debug 版 `.so` 和 `panvk-kbase-powerd`；`full-o3` 产出两个 `.deb` 包和 GL 栈。Termux 构建使用独立工作流，见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
 
 ## 4. 构建与部署 Zink / EGL / GLX
 
@@ -94,7 +94,7 @@ meson setup build/zink-release \
   -Dglvnd=enabled -Dllvm=disabled
 
 ninja -C build/zink-release \
-  src/gallium/targets/libgallium/libgallium-26.3.0-devel.so \
+  src/gallium/targets/dri/libgallium-26.3.0-devel.so \
   src/gallium/targets/dril/libdril_dri.so \
   src/egl/libEGL_mesa.so.0.0.0 \
   src/glx/libGLX_mesa.so.0.0.0
@@ -102,15 +102,13 @@ ninja -C build/zink-release \
 
 本地无侵入验证时可通过 `LD_LIBRARY_PATH` + `LIBGL_DRIVERS_PATH` 指向 `build/zink-release` 下的对应目录，确认无回归后再部署到系统 `/usr/lib/aarch64-linux-gnu/`。
 
----
-
 ## 5. 单元测试与真机验证
 
 ### 5.1 宿主与编译器单测（无需 GPU）
 
 ```bash
-# pan_kmod kbase 宿主单测 (87 项)
-./build/debug/src/panfrost/lib/kmod/test-pan-kmod-host
+# kbase 宿主单测
+meson test -C build/kraid-release --suite pan-kmod-host
 
 # 编译器与命令流单测
 meson test -C build/kraid-release cs_builder_tests bifrost_tests valhall_tests
@@ -160,8 +158,6 @@ cd panvk-kbase-validation && make
 ./scripts/run-acceptance.sh /tmp/panvk-accept-full
 ```
 
----
-
 ## 6. `panvk-kbase-powerd` 运维与排障
 
 正常情况下驱动会自动在后台拉起 `panvk-kbase-powerd`，不需要手动启动。需要现场观察调频行为或排查权限问题时可以前台运行：
@@ -177,11 +173,9 @@ pkill -x panvk-kbase-powerd || true
 - **验证 `SIGKILL` 恢复**：运行 `panvk-kbase-validation/scripts/dvfs_ddr_probe.sh`，确认客户端强杀与仲裁器强杀后 GPU OPP 与 DDR `set_freq` 均回到基线。
 - **隔离排查性能回归**：固定 `PANVK_KBASE_MTK_PROFILE=max` 做 A/B 对比，排除动态频率波动干扰；再切回默认 `auto` 验证实际体验。
 
----
-
 ## 7. 提交前检查清单
 
 1. **真机实测**：改动涉及 GPU 执行、内存、同步、编译器或 WSI 时，必须在 `/dev/mali0` 上通过 `-O0`（断言全开）与 `-O3` 双档验证，并在相关路径通过 `VK_LAYER_KHRONOS_validation`（0 errors）。
 2. **串行执行 GPU 基准**：避免多个 GPU 进程并发跑分或争抢显示服务导致数据失真。
 3. **测试完清理临时文件**：不要把 `/tmp` 下的临时 ICD、着色器或导出图像留到下次测试中。
-4. **打包与回滚**：本地 `.deb` 安装后保持 `apt-mark hold mesa-panvk-kbase`；维护者侧保留的首代冻结二进制（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`）永不覆盖，以便随时对照回滚。
+4. **打包与回滚**：本地 `.deb` 安装后保持 `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase`；维护者侧保留的首代冻结二进制（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`）永不覆盖，以便随时对照回滚。

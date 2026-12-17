@@ -1,10 +1,10 @@
-[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
+[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
 
 # 版本变更记录（Changelog）
 
-本页记录 `mesa-panvk-kbase` 在 Mali-G925 MC12（天玑 9400+，Debian 13 arm64）上的发布演进与 `libvulkan_panfrost_kbase.so`（`-O3`）SHA-256 替换链。当前装机状态见 [STATUS.md](STATUS.zh-CN.md)。
+本页记录 `mali_kbase` 后端的发布沿革，以及 Mali-G925 MC12 上 `libvulkan_panfrost_kbase.so`（`-O3`）的 SHA-256 链。当前发布信息与验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)；安装包和校验值见[发布页](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)。
 
-## SHA-256 替换链（`-O3`）
+## SHA-256 哈希链（`-O3`）
 
 ```text
 f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
@@ -13,10 +13,38 @@ f111a22a (frozen) -> 43fc363c -> 53fb2930 -> cb34e2ea -> 4f983d2f -> adf672c6 ->
 c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1 ->
 6f8c0f0f -> a3b5426c -> 76878b2b -> 09e70191 -> 2c734df4 -> a5462f88 -> ec73ab46 ->
 11bc88b3 -> 4faa0cb2 -> b580eb1e -> b9f11a64 -> d84341ad -> 8b37cd7a -> 9c48b019 ->
-25ff13ae (20261207-1) -> 857c8d7b (20261208-1)
+25ff13ae (20261207-1) -> 857c8d7b (20261208-1) -> 14226899 (20261218-1)
 ```
 
----
+## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
+
+当前发布标签为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)。Debian 安装包构建自 `main@3574de8`；Termux 安装包构建自 `termux@3119e5c`。
+
+### UAPI 1.12–1.38
+
+- CSG 创建按内核 UAPI 选择 120（1.36+）、112 或 40 字节 ioctl 布局，并以 1.6 的 32 字节布局作为最终回退。遇到 `ENOTTY` 时尝试下一布局，并按上下文缓存被拒绝的布局。PanVK 接受的最低 UAPI 现为 1.12。
+- UAPI 1.35 将 CS_USER IO 从队列所有改为 CSG 所有。每个 stream 的 `CS_INSERT`、`CS_EXTRACT` 和 `CS_ACTIVE` 现在使用 `csi_index * 16` 的偏移。
+- MediaTek PBHA 内核的 `MEM_ALLOC_EX` 为 72 字节，而非 64 字节。驱动在 `ENOTTY` 后回退到旧版 `MEM_ALLOC` 并缓存该选择；`MEM_IMPORT` 按 24 字节和 40 字节布局探测。
+- `main` 分支移植了 G710 型号、v12 之前 96 个 CS 寄存器、可执行 BO 标志和 1.6 CSG 创建回退。Pixel 7 G710（UAPI 1.14）现在可以使用 1.12+ 的 OOM handler 路径。
+- `termux` 分支合并了 `main`，包含 G710 和旧内核修复。`termux20261217.6` 由 CI 构建，包含 KRAID 和 `panvk-kbase-powerd`。
+
+### 性能与平台改动（2026-12-09 – 2026-12-15）
+
+- `main` 增加了多 SoC 探测、任意 G925/CSF 核心数支持、默认原生 WSI、EGLDevice Zink 和原生 Wayland 同步。
+- 提交路径增加了双队列纯图形提交、post-clean LSC 跳过、延迟纯 Clear Render Pass、同 FBO Render Pass 合并，以及更精细的屏障和缓存刷新归属。
+- KRAID 增加了 Valhall NIR 优化、全局 CFG scoreboard、32 寄存器重算和 spill/FAU 改进。Zink 增加了惰性描述符、`general_layout` 修复、自传输屏障合并和 CPU 录制热路径优化。PanVK 默认关闭线程化 Command Buffer 路径。
+- 间接实例化属性修补、跨内存屏障延迟 Clear 和 RO L1 跳过：Minecraft 26.3（1280×720，无 Sodium）Vulkan 502 → 653 FPS，Zink 约 510 → 750 FPS；相关 CTS 911/911 通过。
+- 用 `MALI_RT_DOWNSCALE_2X` 合并两级 mipmap blit：glmark2 `terrain` 511 → 636 FPS。
+- 惰性描述符、`rp_tc_info`、`cs_builder` 拆分和扁平 FAU push-UBO：glmark2 `ideas` 每帧 CPU 周期减少 51%。
+- 新增 Termux 工作流 `.github/workflows/build-panvk-termux.yml`；推送到 `termux` 会构建 `.deb`，发布页副本为手动同步。
+
+完整提交列表见 `git log 18bb4a0..3574de8`。
+
+### 验证
+
+- `pan-kmod-host` 87/87，`panfrost` 12/12，通过。
+- Mali-G925 MC12（UAPI 1.30）：使用 Debian 安装包并启用 KRAID 时，`vkcube` 和 `rt_scene_probe` 通过。当前安装包未重新运行 `vkmark`，详见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。
+- UAPI 1.12–1.17 和 1.35–1.38 只有源码与主机侧模拟测试。
 
 ## `20261208-1`（`857c8d7b…` · `panfrost-g925-gl` 全栈合并回 `main` · `b3f0e42..18bb4a0`）
 
@@ -31,8 +59,6 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
   - `18bb4a0`：Zink 将 3D/Cube/Array 纹理上限钳制到 16K，防止溢出 `pipe_resource::array_size`（`uint16_t`）和 `pipe_box::z/depth`（`int16_t`）（修复 `KHR-GL46.direct_state_access.framebuffers_texture_layer_attachment` 的 `tb0`/`tb1` 写回缺页）。
 - **系统安装态直跑验证（`-O3 + KRAID` 全栈，无 `LD_LIBRARY_PATH` 覆盖）**：`pan-kmod-host` + `panfrost` 单元测试 99/99 PASS；`dEQP-VK.subgroups.basic.*` 21/21 PASS；`KHR-GL46.geometry_shader.*` 133/133、`blend_equation_advanced.*` 88/88、`gpu_shader5.*` 22/22、`texture_view.*` 7/7 PASS；原生 Panfrost `dEQP-GLES31.functional.ssbo.atomic.*` 48/48 PASS；0 硬件故障。
 
----
-
 ## `20261207-1`（`25ff13ae…` · CI Run `47692964589` · `6a49367` + `2b229dd` + `050ab38` + `aab9c64`）
 
 - **`050ab38`（RT v2：BVH4 + HPLOC + 64-bit Morton + BLAS Refit）**：
@@ -45,8 +71,6 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 - **`6a49367`（Draw / Dispatch 热路径与 Compute WLS 复用）**：`CmdPushConstants2KHR` 字节比较早退、重复管线/描述符绑定跳过、Compute WLS 小尺寸复用。
 - **`aab9c64`（CI `.deb` 打包）**：`build.sh` 增加 `--deb-only`，补齐 `.deb` 运行时 `Depends`，CI `build-panvk-kraid.yml` 的 `o3` 任务直接产出 `.deb`。
 - 验收：`run-acceptance.sh --fast` 全绿（Fast CTS 411/411、headless `vkmark` 五次中位 23,252、光追 155.64 FPS / 345.35 MRays/s 且 Bifrost/KRAID 逐像素一致、`dvfs_ddr_probe.sh` PASS、X11 DRI3 生命周期 0 泄漏）。
-
----
 
 ## `20261206-9`（`9c48b019…` · CI Run `47659336879` · `555653f` + `1a368f6` + `a0b2f6d`）
 
@@ -126,7 +150,7 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 
 ## `20261203-1` – `20261203-5`（`4d6dc93f…` → `3821ded1…`）
 
-- **`20261203-5`（`ccb8bdf`，`debian-13-26.3.0-devel` 基线）**：Valhall 压力感知消息延迟隐藏、CSF CPU 绘制热路径旋钮集（`panvk_perf_knobs.h`）、设备级 Command Buffer Slab 缓存、`nir_opt_large_constants(256B)` 提前下沉。
+- **`20261203-5`（`ccb8bdf`）**：Valhall 压力感知消息延迟隐藏、CSF CPU 绘制热路径旋钮集（`panvk_perf_knobs.h`）、设备级 Command Buffer Slab 缓存、`nir_opt_large_constants(256B)` 提前下沉。
 - **`20261203-4`**：纯 GPU Compute 双平面 BC1–BC7 解码，启用 `textureCompressionBC` 与 Zink S3TC/RGTC/BPTC（BC CTS 898/898 PASS）。
 - **`20261203-3`**：回迁 Mesa 上游 2026-10-14 → 2026-12-02 共 58 笔提交（`pan_compute_max_threads_per_core`、CSE 前置向量化、`fpow` 展开、`VK_EXT_descriptor_buffer`、宽 FP16 Cooperative Matrix、硬件 YUV422、Tiler OOM FBD 保护、Zink `GL_KHR_shader_subgroup`）。
 - **`20261203-2`**：修复 `num_registers_per_core` 截断、激活 MTK SLC `group 6` 与内部 ACE-Lite、消除 X11 Zink `kopper` 每帧同步 `xcb_get_geometry` 往返。
