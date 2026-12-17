@@ -1,81 +1,55 @@
-[English](STATUS.md) | [简体中文](STATUS.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
+[Project overview](../../README.md) | [简体中文](STATUS.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
-# Current Status, Verified Numbers & Feature Coverage
+# Current status
 
-Historical release notes and the full SHA-256 replacement chain are in [CHANGELOG.md](CHANGELOG.md). This page tracks the currently installed release, `main` HEAD changes, key benchmark numbers, and Vulkan 1.4 coverage.
+Last updated: 2026-12-18. The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208). Release history, the driver hash chain and older measurements are in [CHANGELOG.md](CHANGELOG.md).
 
----
-
-## 1. Current Release State
-
-### 1.1 Installed System Package (`20261208-1`)
+## Release
 
 | Item | Value |
 |---|---|
-| Debian packages | `mesa-panvk-kbase 26.3.0~devel+kbase20261208-1` + `mesa-panfrost-gl-kbase 26.3.0~devel+kbase20261208-1` (`arm64`, both `hold ok installed`, built via `./build.sh --deb-full-only` from `18bb4a0`) |
-| APT pin | `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase` + `/etc/apt/preferences.d/99-pin-panvk-kbase` |
-| Release driver (`-O3` + KRAID, stripped) | `857c8d7bbb3f47c471f5e75092406403e761647a83b8804fa38c2125ba11f9d7` (27,696,704 B) |
-| Power arbiter (`panvk-kbase-powerd`) | `8862053af80fb20d150f594518b0ee52a6bdc9ce2025cf3db022644adebd3ce1` (89,208 B) |
-| Matching Gallium Panfrost + Zink / EGL / GLX / GBM (`-O3` + KRAID, stripped) | `libgallium-26.3.0-devel.so` (`c8c2a199…`, 33,777,792 B), `dri/libdril_dri.so` (`161f66ba…`, with `panfrost_dri.so` & `zink_dri.so` symlinks), `libEGL_mesa.so.0.0.0` (`6026760c…`), `libGLX_mesa.so.0.0.0` (`a6fcf20c…`), `libgbm.so.1.0.0` (`269c53df…`) |
-| Frozen baseline (never overwritten) | `f111a22abf1886749ddfa12c807df958e72dbf41553c2711d105ab41499a0895` (`$WORKSPACE/mesa-port-backups/release/frozen/`) |
+| Release | `kbase-20261208`, assets updated 2026-12-18 |
+| Debian 13 arm64 | package `20261218-1`, source `main@3574de8` |
+| Termux aarch64 | package `termux20261217.6`, source `termux@3119e5c`, built by GitHub Actions |
+| Kernel UAPI | 1.12–1.38; hardware validation covers 1.18–1.30 on Mali-G925 and Mali-G720; 1.12–1.17 and 1.35–1.38 are source- and host-mock-tested only |
+| Vulkan / OpenGL | Vulkan 1.4.0, 196 device extensions and 17 instance extensions; Zink OpenGL 4.6 / GLES 3.2; native Panfrost OpenGL 3.3 / GLES 3.1 |
 
-### 1.2 Changes Since `20261207-1` (Shipped in `20261208-1`)
+The release page contains the package files and `SHA256SUMS.txt`:
 
-1. **Full-stack `panfrost-g925-gl` merged into `main`**: Brings opt-in native Gallium Panfrost OpenGL/GLES (`MESA_LOADER_DRIVER_OVERRIDE=panfrost`, `PAN_MESA_DEBUG=gl3`), KRAID `force_half_regs`, `./build.sh --profile full`, and CI `full-o3` packaging onto `main` alongside PanVK Vulkan 1.4 and default Zink OpenGL 4.6 / GLES 3.2.
-2. **6 CTS-verified driver & KRAID fixes (`eb1a07b..18bb4a0`)**: `gs_compact` OOB load guard (`geometry_shader.*` 133/133), `fn_set_fbds_provoking_vertex` FRAGMENT dump region (`blend_equation_advanced.*` 88/88), KRAID `legalize_message()` FAU limits (`texture_view.view_sampling`), TES CS execution under `rasterizerDiscardEnable` (`loadStoreTES`), `VT -> COMPUTE` barrier & TCS/TES/GS stage mapping (`gpu_shader5.*` 22/22, `texture_view.*` 7/7), and Zink 16K 3D/cube/array clamp (`direct_state_access.framebuffers_texture_layer_attachment`).
-3. **System-installed verification (no `LD_LIBRARY_PATH` / ICD overrides)**: `pan-kmod-host` + `panfrost` unit tests 99/99 PASS; `vulkaninfo` Mali-G925 Vulkan 1.4 (`f97d263`, 64-bit timeline `device_host` 331/331 PASS); `eglinfo` Zink GL 4.6 / GLES 3.2 & native Panfrost GL 3.3 (205 exts, incl. all GL 4.2/4.4 features; capped at GL 3.3/GLES 3.1 only by missing compute GS/Tess) / GLES 3.1; full 13-scene headless `vkmark` (800×600, `auto`): Bifrost **19,399** / KRAID **21,177** (+9.2%, `cube` 32,003 FPS, `effect2d blur` +19.6%); `rt_scene_probe` (1280×720×30): Bifrost **177.68 FPS / 394.24 MRays/s** vs KRAID **193.72 FPS / 429.84 MRays/s** (+9.0%, 2.17× faster BLAS build, bit-exact parity); full-stack KRAID vs Bifrost differential CTS **657/657 PASS, 0 diffs, 0 GPU faults** — KRAID enabled by default in `/etc/profile.d/panvk-kbase.sh` (`PAN_USE_KRAID=all`, fallback `PAN_USE_KRAID=none`).
+| File | SHA-256 |
+|---|---|
+| `panvk-vulkan-debian13-arm64.deb` | `5a0b5f7df7dce17ae10474780101cf047829243369aef210e853f38277956e05` |
+| `panfrost-zink-gl-debian13-arm64.deb` | `f7ad60c8fa391dd05a142145bfbeb1401c94576604e16fec38f6b2d95a806218` |
+| `panvk-vulkan-termux-aarch64.deb` | `302c8a327dc2c0c55388495d96249d0768a8eeb8cabbf5acb474621fe9cf8c8e` |
 
----
+## Validation for the current release
 
-## 2. Verified On-Device Numbers (Mali-G925 MC12, Dimensity 9400+)
+- Host unit tests: `pan-kmod-host` 87/87 and `panfrost` 12/12 pass.
+- Mali-G925 MC12 (UAPI 1.30): with the Debian package and KRAID enabled, `vkcube` and `rt_scene_probe` pass. The driver reports `Mesa 26.3.0-devel (git-3574de86bd)`.
+- `vkmark` was not re-run for this package. On the test host, `vkmark` fails to create a Vulkan instance with `ErrorExtensionNotPresent` even with the previously installed ICD, so no controlled A/B result is recorded.
+- Termux: the CI build from `termux@3119e5c` completed. The previous Bionic package (`termux20261217.5`) passed the 7-scene `vkmark` run and the host tests on Mali-G925; the merged `termux20261217.6` package was not separately re-tested on hardware.
+- UAPI 1.12–1.17 (Pixel 7, Mali-G710) and 1.35–1.38 (Mali-G1, Pixel 9 Mali-G715) are covered by host-mock tests only. They have not been run on hardware.
+- Mali-G720 is runtime-compatible on `main` (UAPI 1.21). The full CTS, ray-tracing and `panvk-kbase-powerd` matrix has not been run on G720.
 
-Power profile (`auto` / `balanced` / `max`) is noted for each result; do not compare numbers across different profiles directly.
+## Historical measurements
 
-### 2.1 `20261207-1` Installed Acceptance (`run-acceptance.sh --fast`, default `auto`)
+The following results were recorded on earlier builds. They are reference data and have not been re-run for the 2026-12-18 packages.
 
-| Check | Result | Notes |
-|---|---|---|
-| Vulkan capability & rollback | Vulkan 1.4 · 195 device extensions (`1.4 → 1.0` PASS) | `conformanceVersion = 0.0.0.0` |
-| Host & compiler unit tests | `pan-kmod-host` 87/87, `bifrost_tests`, `valhall_tests`, `cs_builder_tests`, `panvk symbols check` 4/4, `kraid_test --skip hw_tests` 36/36 | 0 Fail |
-| Dual-queue timestamps / Cached BO | 64/64 PASS (`failures=0/7`), Cached BO `mismatches=0` | `submit_us_p50 = 10.46 µs` |
-| `dvfs_ddr_probe.sh` (6 phases) | PASS (incl. client & arbiter `SIGKILL` recovery) | Pins `max` profile; one anti-clobber jitter on a cold first run, 3/4 subsequent runs clean |
-| Khronos Fast CTS | **411 / 411 PASS** (`Fail=0`, all `pa > 0`) | BC1–7, Batch 1–3, KRAID |
-| Headless `vkmark` (7-scene, 800×600) | **23,252** median of 5 runs (23,025 / 23,140 / 23,761 / 23,252 / 23,441; `20261206-9`: 23,324) | `auto` profile |
-| GPU ray tracing (`rt_scene_probe`, 1280×720×30) | Bifrost **155.64 FPS / 345.35 MRays/s**, KRAID **152.65 FPS / 338.71 MRays/s**, pixel parity `max_abs_diff=0`, VVL 0 errors | `auto` profile (local `max` numbers in §2.2) |
-| X11 lifecycle & 15s capture | `DEVICE_LEAK fd_delta=0`, `SWAPCHAIN_LEAK fd_delta=0`, `RESIZE 0/20` | 484 frames / 450 captured, 0 drops |
-| Zink `glmark2` (33-scene, 1280×720) | **12,468** (`build:use-vbo=true` 20,113, `shadow` 6,365, `buffer:map` 1,988, `buffer:subdata` 1,629) | `DISPLAY=:1`, `libgallium` `e60d2430…`; not re-run on `20261207-1` (Zink unchanged since `20261206-9`) |
-| Godot 4.7 Forward+ TPS Demo (1080p) | **27.81 FPS** / CPU `3.40 ms` / `1,287.4 MB` VRAM (`20261206-5/6`, vs `20261206-2` `24.52 FPS / 4.50 ms / 1,340.5 MB`) | `balanced` profile (1,170 MHz knee); not re-run on `20261207-1` |
+- `20261207-1`: Fast CTS 411/411; 7-scene headless `vkmark` (800×600, `auto`) 23,252 median of five runs; `rt_scene_probe` (1280×720×30) 155.64 FPS / 345.35 MRays/s at `auto` and 212.71 FPS / 471.98 MRays/s at `max`; Zink `glmark2` (33 scenes, 1280×720) 12,468; Godot 4.7 TPS Demo 27.81 FPS.
+- `20261208-1`: 13-scene headless `vkmark` (800×600, `auto`) 19,399 with Bifrost and 21,177 with KRAID; `rt_scene_probe` (1280×720×30) 177.68 FPS with Bifrost and 193.72 FPS with KRAID; KRAID-vs-Bifrost differential CTS 657/657.
+- The full 43-suite CTS (10,378 pass), 1,600-round pixel regression and 600 s X11 DRI3 run were completed on older baselines. See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 
-### 2.2 `20261207-1` Ray Tracing at `max` Profile (BVH4 + HPLOC + BLAS Refit)
+## Open gaps
 
-| Check | Result | Notes |
-|---|---|---|
-| Khronos RT CTS (`dEQP-VK.ray_query.*`) | **882 / 882 supported PASS (0 Fail)** | KRAID **549/549** + Bifrost C **333/333** |
-| `rt_scene_probe` (1280×720×60, `max`) | **212.71 FPS / 471.98 MRays/s**, VVL 0 errors, compacted BLAS `53,312 B` | Bit-exact vs BVH2 and Bifrost/KRAID |
-| 32,768-tri deforming-mesh BLAS Refit | `updateScratchSize`: `4.38 MiB → 85.4 KiB` (**52.5×**); Refit: `2.50 ms → 0.44–0.48 ms` (**5.2×–5.7×**); Trace: `114.78 → 119.58 MRays/s` (**+4.2%**) | `max` profile, VVL 0 errors, exact hit parity |
+1. Run the full CTS, ray-tracing and `panvk-kbase-powerd` matrix on Mali-G720.
+2. Validate UAPI 1.12–1.17 and 1.35–1.38 on hardware (Pixel 7 Mali-G710, Mali-G1 and Pixel 9 Mali-G715), and validate the Mali-G610/G615 paths at 1.18–1.21.
+3. Validate the merged Termux package on hardware and add a current `vkmark` A/B once the test host's Vulkan instance issue is resolved.
+4. Keep `panfrost-9300` and `dimensity-9300` synced with `main` as needed.
+5. See [ROADMAP.md](ROADMAP.md) for feature work.
 
-### 2.3 Full Soak Reference
+## Known limitations
 
-Full 43-suite CTS (`10,378 Pass / 0 Fail`), 1,600-round A–E pixel regression (`1,600/1,600`), and 600s X11 DRI3 capture (`17,965` GPU readbacks / `18,074` captures, 0 drops) were verified on baseline releases (`adf672c6` / `20261202-13`), with `--fast` regression run on every subsequent release.
-
----
-
-## 3. Vulkan 1.4 & OpenGL Coverage
-
-- **Vulkan**: **1.4.0**, **17** instance extensions, **195** device extensions on `main` (non-conformant `0.0.0.0`).
-- **OpenGL / GLES (Zink)**: **OpenGL 4.6** (Core + Compat, GLSL 4.60) and **OpenGL ES 3.2** (GLSL ES 3.20) with S3TC/RGTC/BPTC, `GL_KHR_shader_subgroup`, `GL_EXT_depth_bounds_test`, full EDS3 + GPL fast-linking, zero base-requirement warnings.
-- **Vulkan 1.1–1.4 promoted extensions**: 85 / 86 (only `VK_EXT_pipeline_protected_access` missing due to TEE).
-- **Default-off core features**:
-  - Hardware missing (5): `shaderFloat64`, `smoothLines`, `stippled*Lines` ×3.
-  - Kernel (`mali_kbase` 1.30) missing (11): Sparse Binding & Residency (10), `bufferDeviceAddressCaptureReplay` (1).
-  - Environment N/A (3): `protectedMemory`, `pipelineProtectedAccess`, `bufferDeviceAddressMultiDevice`.
-  - Hardware retry boundary, opt-in (1): `vertexPipelineStoresAndAtomics`.
-
----
-
-## 4. Open Gaps
-
-1. `vertexPipelineStoresAndAtomics` remains opt-in (`PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics`) due to rare 256-vertex-group retries on Mali-G925.
-2. Mali-G720 (Dimensity 9300+ / r44) has not yet run the full Batch 1–3 / BVH4 RT / `powerd` scorecard on `main`.
-3. `termux` branch (`6ef838e`) has not yet been rebased onto `main` HEAD.
-4. See [ROADMAP.md](ROADMAP.md) for remaining items.
+- Hardware ray tracing is not available; ray tracing is implemented with compute shaders.
+- Sparse binding, residency and fixed GPU VA allocations are not exposed by MediaTek `mali_kbase` 1.30.
+- `smoothLines`, `stippled*Lines`, `shaderFloat64` and `protectedMemory` are unavailable on the hardware or from a non-TEE Linux chroot.
+- `vertexPipelineStoresAndAtomics` remains opt-in because of TILER_OOM retry behavior on Mali-G925.

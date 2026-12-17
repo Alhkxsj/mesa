@@ -1,37 +1,44 @@
-[English](BRANCHES.md) | [简体中文](BRANCHES.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Licensing](LICENSING.md)
+[Project overview](../../README.md) | [简体中文](BRANCHES.zh-CN.md) | [Index](README.md) | [Branches](BRANCHES.md) | [Architecture](ARCHITECTURE.md) | [Development](DEVELOPMENT.md) | [Status](STATUS.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [Termux](TERMUX.md) | [Licensing](LICENSING.md)
 
-# Branches & Tags
+# Branches and tags
 
-This repository (`Alhkxsj/mesa`) maintains four active branches targeting different driver stacks, C libraries, and SoCs. Check this table before checking out source or submitting patches.
+This repository has four active branches. They target different userspace environments and driver stacks; choose the branch before checking out source or applying patches.
 
-## 1. Active Branches
+## Active branches
 
-| Branch | Maintainer | Target Userspace | Target Hardware | Role |
-|---|---|---|---|---|
-| `main` | [@Alhkxsj](https://github.com/Alhkxsj) | Linux arm64 glibc (Debian 13 chroot / containers) | Primary: Mali-G925 MC12 (Dimensity 9400+, r49p1); runtime-compatible with Mali-G720 MC12 (Dimensity 9300+, r44) | Primary full-stack branch (PanVK Vulkan 1.4 + Zink OpenGL 4.6 + opt-in native Gallium Panfrost OpenGL/GLES via `MESA_LOADER_DRIVER_OVERRIDE=panfrost`). Includes 195 device extensions, 64-bit timeline semaphores, KRAID Rust compiler (default via `/etc/profile.d/panvk-kbase.sh`), BVH4/HPLOC/Refit RT, BC1–BC7 decode, Batch 1–2, 12-bucket BO cache, Zink Sector A/B, `./build.sh --deb-full`, CI `full-o3` dual-`.deb`, and `panvk-kbase-powerd`. (`panfrost-g925-gl` was merged here and retired.) |
-| `panfrost-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Linux arm64 glibc (Debian / Anland) | Mali-G720 MC12 (Dimensity 9300+, MT6989, r44) | **Native Gallium Panfrost OpenGL 4.6 over `mali_kbase` CSF**. Continuously merges `main` and unlocks native Panfrost GL 4.3–4.6 (`ARB_base_instance`, `ARB_shader_draw_parameters`, SoftFP64 `ARB_gpu_shader_fp64`/`ARB_vertex_attrib_64bit`, `ARB_query_buffer_object`, 1024-thread CS, multi-core `OCCLUSION_PREDICATE` fix, native Panfrost `powerd` telemetry, and tile-writeback LSC clean skip). |
-| `dimensity-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Linux arm64 glibc (Debian / Anland) | Mali-G720 MC12 (Dimensity 9300+, MT6989, r44 / UAPI 1.21) | Dimensity 9300+ PanVK bring-up branch. General fixes (G720 ID, r44 UAPI & KCPU fence handling, SLC, DVFS, WFE/ISB spin, 64-bit split dedup) are merged into `main`; only a few 9300-specific experimental flags (such as `PANVK_FORCE_BC`) remain here. |
-| `termux` | [@Alhkxsj](https://github.com/Alhkxsj) | Android Termux native (Bionic libc, non-chroot) | Mali-G925 MC12 | Based on `20261203-5` (`ccb8bdf`) plus Bionic compatibility patches (`6ef838e`: no glibc dependency, Termux / `adpkg` packaging). Does not yet include KRAID, Batch 1–3, or `powerd`. |
-
-## 2. Tags
-
-| Tag | Commit | Branch | Notes |
+| Branch | Maintainer | Target | Role |
 |---|---|---|---|
-| `debian-13-26.3.0-devel` | `ccb8bdf` | `main` snapshot | `20261203-5` pure C/Bifrost baseline (BC1–BC7, Valhall scheduling, CSF hot-path knobs; before KRAID and Batch 1–3). |
-| `termux-26.3.0-devel` | `6ef838e` | `termux` | Buildable Termux Bionic snapshot (`ccb8bdf` + `6ef838e`). |
-| `g925-adpkg-26.3.0-devel` | `6ef838e` | `termux` | `adpkg` snapshot for Mali-G925 (same commit as `termux-26.3.0-devel`). |
+| `main` | [@Alhkxsj](https://github.com/Alhkxsj) | Debian 13 arm64 (glibc; chroot or container) | Primary full-stack branch. Contains PanVK Vulkan 1.4, Zink OpenGL 4.6 / GLES 3.2, opt-in native Gallium Panfrost, KRAID, compute ray tracing, `panvk-kbase-powerd` and the Debian packaging. |
+| `termux` | [@Alhkxsj](https://github.com/Alhkxsj) | Termux aarch64 (Bionic, no chroot) | Native Termux branch. It merges `main` and keeps the Bionic compatibility changes; the Termux `.deb` is built from this branch. See [TERMUX.md](TERMUX.md). |
+| `panfrost-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Debian / Anland arm64 | Native Gallium Panfrost OpenGL 4.6 on Mali-G720. It adds the Panfrost extensions and fixes listed in its branch history. Its last merge from `main` is `8a8f36e` (2026-12-07), so it does not include the 2026-12-09 to 2026-12-18 changes. |
+| `dimensity-9300` | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | Debian / Anland arm64 | MediaTek Dimensity 9300+ PanVK bring-up. General G720/r44 and MTK fixes are merged into `main`; this branch keeps the 9300-specific experiment flags. Its last merge from `main` is `29e76a4` (2026-12-09). |
 
-## 3. Which Branch to Use
+The former `panfrost-g925-gl` branch was merged into `main` and deleted.
 
-- **Debian / Ubuntu arm64 (glibc chroot / container, full stack: PanVK Vulkan 1.4 + Zink GL 4.6 + opt-in Native Gallium Panfrost)**: Use `main` (`./build.sh --profile full`) for both Dimensity 9400/9400+ (G925) and Dimensity 9300/9300+ (G720). (`panfrost-g925-gl` is now merged into `main`.)
-- **Dimensity 9300/9300+ native Gallium Panfrost OpenGL 4.6 (without Zink)**: Use `panfrost-9300`.
-- **Legacy 9300-only flags (e.g., `PANVK_FORCE_BC`)**: Check `dimensity-9300`.
-- **Android Termux native (Bionic, non-chroot)**: Use `termux` (or rebase `6ef838e` onto `main` HEAD on a separate branch).
+The current release packages are built from `main@3574de8` (Debian) and `termux@3119e5c` (Termux).
 
-## 4. Sync Policy
+## Tags
 
-1. **Upstream Mesa base**: Forked from upstream Mesa `e54b94fd` (2026-10-14, `26.3.0-devel`), with 58 selected performance/correctness commits through `be9c2e25` (2026-12-02) plus KRAID backported to `main` (see [ROADMAP.md](ROADMAP.md)).
-2. **`dimensity-9300` → `main`**: General Valhall and MTK kbase improvements are merged into `main`. Runtime `prod_id` (`PAN_PROD_ID(12, 8, 0)` / `PAN_PROD_ID(13, 8, 0)`) and kbase UAPI version (`>= 1.18`) handle both generations without maintaining parallel core trees.
-3. **Companion repos**:
-   - On-device validation suite: [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation)
-   - Wayland zero-copy display bridge: [Alhkxsj/anland (`feat/mtk-mali-kbase`)](https://github.com/Alhkxsj/anland)
+| Tag | Notes |
+|---|---|
+| `kbase-20261208` | Rolling release tag used for the current release. The packages on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208) were built from `main@3574de8` and `termux@3119e5c` and updated on 2026-12-18. |
+| `g925-adpkg-26.3.0-devel` | Historical Termux `adpkg` snapshot at `6ef838e` (2026-12-04). It predates the Termux CI `.deb` packaging. |
+
+## Choosing a branch
+
+- **Debian / Ubuntu arm64, full stack:** use `main`. Both the released Debian packages and local builds come from this branch.
+- **Termux aarch64 (Bionic):** use `termux`. The branch tracks `main` with the Bionic changes applied and is built by the Termux workflow.
+- **Native Gallium Panfrost OpenGL 4.6 on Mali-G720:** use `panfrost-9300`.
+- **Dimensity 9300+ PanVK bring-up or legacy 9300 experiment flags:** use `dimensity-9300`.
+
+## Sync rules
+
+1. The fork starts from upstream Mesa `e54b94fd` (2026-10-14, `26.3.0-devel`). Upstream fixes selected through `be9c2e25` (2026-12-02), including KRAID, were backported to `main` (see [ROADMAP.md](ROADMAP.md)).
+2. General Valhall, G720 and MTK kbase changes from `dimensity-9300` are merged into `main`. Runtime `prod_id` and UAPI version checks select the G720/G925 behavior, so `main` does not keep a separate core tree per SoC.
+3. `termux` merges `main` and carries the Bionic compatibility changes. A push to `termux` builds `panvk-vulkan-termux-aarch64.deb` through GitHub Actions; the release page copy is synced manually.
+4. `panfrost-9300` merges `main` when its maintainer updates it. Check its last merge above before assuming that a recent `main` change is present.
+
+## Related repositories
+
+- [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation): on-device acceptance tests, ray-tracing probe, DVFS/DDR probe and VVL/CTS runners.
+- [Alhkxsj/anland (`feat/mtk-mali-kbase`)](https://github.com/Alhkxsj/anland): Wayland zero-copy display bridge for MediaTek `mali_kbase`.

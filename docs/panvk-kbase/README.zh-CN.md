@@ -1,123 +1,103 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [分支拓扑](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
+# Mesa PanVK 与 Panfrost 的 `mali_kbase` 后端
 
-# PanVK & Panfrost `mali_kbase` CSF 后端
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [文档索引](README.md) | [分支](BRANCHES.zh-CN.md) | [架构](ARCHITECTURE.zh-CN.md) | [开发](DEVELOPMENT.zh-CN.md) | [状态](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
 
-基于 Mesa `26.3.0-devel` 的独立 fork，直接从 Linux arm64 用户态（Android chroot / 容器）对接 Arm 厂商内核驱动 `mali_kbase` CSF（`/dev/mali0`），不依赖 DRM/`panthor`。支持 PanVK Vulkan 1.4、Zink OpenGL 4.6 / GLES 3.2，以及 `panfrost-g925-gl` / `panfrost-9300` 分支上的原生 Gallium Panfrost OpenGL/GLES。
+本仓库是 Mesa 26.3.0-devel 的独立 fork，为 PanVK、Zink 和原生 Gallium Panfrost 增加了 `mali_kbase` CSF 后端，使它们可以直接在 Arm 厂商内核驱动（`/dev/mali0`）上运行，不依赖 `panthor` DRM 驱动。目标环境为 Debian 13 arm64（chroot 或容器）和 Termux（Bionic）。
 
-与上游 Mesa、Arm、联发科和 Khronos 无关；驱动上报 `conformanceVersion = 0.0.0.0`，未申请 Khronos 一致性认证。本 fork 的问题请不要提给上游 Mesa GitLab。
+本 fork 与 Mesa、Arm、MediaTek 和 Khronos 无关；驱动上报 `conformanceVersion = 0.0.0.0`，未通过 Khronos 一致性认证。请不要把本 fork 的问题反馈到上游 Mesa。
 
-## 当前支持范围
+## 当前发布
 
-主开发与测试硬件是 **Mali-G925-Immortalis MC12**（天玑 9400+ / MT6991，`mali_kbase` r49p1，UAPI `1.30`），同时在运行时兼容 **Mali-G720-Immortalis MC12**（天玑 9300+ / MT6989，`mali_kbase` r44，UAPI `>= 1.18`）：
+当前发布版本为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)，更新于 2026-12-18。发布页提供安装包、SHA-256 校验值和完整 GPU/UAPI 支持表。
 
-- **内核兼容层**：支持 UAPI `1.12`–`1.38`；按内核版本探测 120/112/40/32 字节 CSG 创建布局，带 1.18/1.6 与旧版 `MEM_ALLOC` 回退，并适配 MTK PBHA 的 `MEM_IMPORT`/`MEM_ALLOC_EX` 变体。v12 之前按 96 个 CS 寄存器上报，补上了 G710（Pixel 7，UAPI `1.14`）型号。
-- **Vulkan 1.4**：当前 `main` 暴露 **195** 项设备扩展，支持 4 档 API 版本回退（`1.4` → `1.0`）排查兼容问题。
-- **Zink（OpenGL 4.6 / GLES 3.2）**：支持 S3TC / RGTC / BPTC、`GL_KHR_shader_subgroup`、EDS3/GPL fast-linking 和 UMA 无停顿 BO shadowing。
-- **双 Valhall 着色器编译器**：默认 Bifrost C，可通过 `PAN_USE_KRAID=all|cs|vs,fs` 切换到 KRAID Rust 编译器（arm64 GitHub Actions CI 自动构建双档产物）。
-- **纯计算着色器光线追踪**：支持 `VK_KHR_acceleration_structure`、`VK_KHR_ray_query`、`VK_KHR_ray_tracing_position_fetch`、`VK_KHR_deferred_host_operations`。`main` HEAD 已升级到 4 叉 BVH4 + HPLOC + 64-bit Morton + 自底向上 BLAS Refit（`panvk-bvh-v2`），不依赖 CPU 回退。
-- **Valhall 特性与显示/平台适配**：原生 ASTC 3D（30 种格式）、原生硬件 VRS（7 档速率）、第 5 代 DVS、v13 HSR prepass、4 流 GS/XFB、多视图 GS/TES、PatchList Restart、GPU Compute BC1–BC7 解码、天玑 SLC（`group 6`，含 Tiler Heap）、12 桶 kbase BO 缓存、独立的 `panvk-kbase-powerd` 连续调频/温控仲裁器，以及 X11 DRI3（`raw`/`std`）和无 DRM Wayland `kopper`。
+- Debian 13 arm64：安装包 `20261218-1`，源码 `main@3574de8`。
+- Termux aarch64：安装包 `termux20261217.6`，源码 `termux@3119e5c`。
 
-## 已知边界（不支持或默认关闭）
+内核 UAPI 支持范围为 1.12–1.38。UAPI 1.18–1.30 已在 Mali-G925 和 Mali-G720 实机验证。UAPI 1.12–1.17（Pixel 7，Mali-G710）与 1.35–1.38（Mali-G1、Pixel 9 Mali-G715）依据厂商内核头文件实现，并通过主机侧模拟测试，尚未实机验证。UAPI 1.6–1.11 不在支持范围内；1.6 的 CSG 创建布局仅作为回退保留。
 
-- **无硬件 RTU 加速**：Arm 未公开 Valhall / 第 5 代硬件 RTU 的 ISA 编码和 BVH 节点格式，光线追踪全部走 GPU 计算着色器。
-- **无 Sparse Binding / 固定 GPU VA**：天玑 `mali_kbase` 1.30 内核拒绝 `MEM_ALIAS` 空洞和 `BASE_MEM_FIXED`，因此不暴露稀疏绑定与 `captureReplay` 固定地址特性。
-- **无 `smoothLines`、`stippled*Lines`、`shaderFloat64`、`protectedMemory`**：硬件缺失或 Linux chroot 无法访问 TEE 受保护提交路径。
-- **`vertexPipelineStoresAndAtomics` 默认关闭**：Mali-G925 在 `TILER_OOM` 时存在极低概率的 256 顶点组重试，保留 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` 手动开启。
+## 硬件与维护者
 
-## 整体结构
-
-```text
-Vulkan 应用 / Zink (OpenGL 4.6 / GLES 3.2) / DXVK / 引擎
-                          │
-            libvulkan_panfrost_kbase.so
-  ┌───────────────────────┴───────────────────────┐
-  │ PanVK Frontend + NIR Lowering                 │
-  │  • BVH4/HPLOC/Refit RT · BC1-7 Decode · VRS   │
-  │  • FAU Push-UBO · FS Lazy Variants · TBDR     │
-  ├───────────────────────┬───────────────────────┤
-  │ Bifrost (C, 默认)     │ KRAID (Rust, 可选)    │
-  └───────────┬───────────┴───────────┬───────────┘
-              ▼                       ▼
-┌───────────────────────────┐   ┌───────────────────────────┐
-│ pan_kmod kbase CSF        │   │ WSI (X11 DRI3 / Wayland)  │
-│  • Ring / Queue / WFE-ISB │   │  • raw/std DRI3           │
-│  • 12-Bucket BO Cache     │   │  • DRM-less kopper        │
-│  • MTK SLC (group 6)      │   │  • KCPU sync_file         │
-└─────────────┬─────────────┘   └───────────────────────────┘
-              │
-     /dev/mali0 (kbase)         @panvk-kbase-powerd (SOCK_SEQPACKET)
-                                  └─ panvk-kbase-powerd + guardian
-                                     52-OPP Energy Model / IPA PID
-                                     GED + DVFSRC DDR
-```
-
-## 维护与硬件支持
-
-| 分级 | 维护者 | 分支 | GPU / SoC | 内核接口 | 验证范围 |
+| 目标 | 维护者 | 分支 | GPU / SoC | 内核 | 验证 |
 |---|---|---|---|---|---|
-| 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `panfrost-g925-gl`, `termux` | Mali-G925 MC12（天玑 9400+，MT6991） | `mali_kbase` r49p1（UAPI 1.30） | 完整实机 CTS、VVL、光追、Zink、原生 Panfrost、DVFS、WSI |
-| 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`（通用改动已并入 `main`） | Mali-G720 MC12（天玑 9300+，MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 运行时兼容 G720 与 r44；`panfrost-9300` 另提供原生 Gallium Panfrost OpenGL 4.6 |
+| 主目标 | [@Alhkxsj](https://github.com/Alhkxsj) | `main`、`termux` | Mali-G925 MC12（天玑 9400+ / MT6991） | `mali_kbase` r49p1（UAPI 1.30） | CTS、VVL、光追、Zink、原生 Panfrost、DVFS 和 WSI |
+| 兼容支持 | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`、`dimensity-9300`；G720 修复已进入 `main` | Mali-G720 MC12（天玑 9300+ / MT6989） | `mali_kbase` r44（UAPI 1.21） | `main` 上可运行；完整 G720 测试矩阵尚未完成 |
 
-分支与标签差异见 [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md)。
+Mali-G1、Mali-G715/G615、Mali-G710/G610 的其他 UAPI/GPU 路径已经实现，但尚未在本 fork 中进行硬件验证。
 
-## 构建与安装（Debian 13 arm64）
+## 已实现
+
+PanVK 提供 Vulkan 1.4，共 196 项设备扩展，并支持从 1.4 到 1.0 的 API 版本回退，便于排查兼容问题。Zink 提供 OpenGL 4.6 和 GLES 3.2。原生 Gallium Panfrost 提供 OpenGL 3.3 / GLES 3.1，通过 `MESA_LOADER_DRIVER_OVERRIDE=panfrost` 启用。
+
+项目包含两个 Valhall 着色器编译器：Bifrost C 与 KRAID Rust。在编入 KRAID 的构建中（如 `--profile full` 和 `--deb-full`），CSF Valhall（arch >= 10）默认使用 KRAID。Debian 安装包的 profile 还会设置 `PAN_USE_KRAID=all`；Termux profile 使用驱动默认值。设置 `PAN_USE_KRAID=0` 可强制使用 Bifrost。光线追踪使用计算着色器实现（4 叉 BVH4、HPLOC、64 位 Morton 和自底向上 BLAS Refit），不使用硬件光线追踪单元。
+
+Valhall 特性包括原生 ASTC 3D、硬件 VRS、DVS、HSR 预通道、4 流 GS/XFB、多视图 GS/TES、PatchList Restart 和 GPU 计算 BC1–BC7 解码。平台适配包括 MediaTek SLC、kbase 14 桶 BO 缓存、`panvk-kbase-powerd` 调频与温控仲裁、X11 DRI3 和无 DRM 的 Wayland。
+
+## 已知限制
+
+- Mali-G720 已在 `main` 上兼容运行，但尚未完成完整 CTS、光线追踪和 `panvk-kbase-powerd` 测试矩阵。
+- 硬件光线追踪不可用：Arm 未公开 Valhall 和第 5 代 RTU 的 ISA 编码或硬件 BVH 格式。所有光线追踪都在计算着色器上执行。
+- 不提供 sparse binding 和 capture/replay：MediaTek `mali_kbase` 1.30 拒绝 0-handle alias 空洞（`ENOMEM`）和固定 GPU VA 分配（`EINVAL`）。
+- `smoothLines`、`stippled*Lines`、`shaderFloat64` 和 `protectedMemory` 在硬件上不受支持，或在非 TEE 的 Linux chroot 中不可用。
+- `vertexPipelineStoresAndAtomics` 默认关闭。Mali-G925 在 256 顶点组边界可能触发 `TILER_OOM` 重试；可通过 `PANVK_KBASE_EXPERIMENT=vertexPipelineStoresAndAtomics` 手动开启。
+
+## 分支
+
+分支选择、标签和同步规则见 [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md)。
+
+- `main`：Debian/glibc 全栈分支，也是主开发分支。
+- `termux`：Termux 原生（Bionic）分支。它跟踪 `main` 并保留 Bionic 改动；当前发布的 Termux 安装包构建自 `3119e5c`。详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
+- `panfrost-9300`：Mali-G720 上的原生 Gallium Panfrost OpenGL 4.6 分支。上次合并 `main` 的提交为 `8a8f36e`（2026-12-07），因此不包含 2026-12-09 到 2026-12-18 的改动。
+- `dimensity-9300`：G720 PanVK 适配和 9300 专属实验开关。上次合并 `main` 的提交为 `29e76a4`（2026-12-09）。
+
+`panfrost-g925-gl` 分支已合并进 `main` 并删除。
+
+## 构建与安装
+
+发布页提供预编译安装包。在 Debian 13 arm64 上本地构建：
 
 ```bash
-# 检查编译依赖
+# 检查构建依赖
 ./build.sh --check-deps
 
-# 构建 Release (-O3) 驱动与 panvk-kbase-powerd
+# 构建 Release 版 PanVK 驱动和 panvk-kbase-powerd
 ./build.sh
 
-# 构建 Debug (-O0，开启断言) 并运行宿主单测
+# 构建 Debug 版驱动并运行宿主单测
 ./build.sh --profile debug --test
 
-# 同时构建 -O3/-O0 并生成本地 .deb
-./build.sh --profile both --deb
+# 构建完整栈并生成两个 .deb 包
+./build.sh --deb-full
 ```
 
-如需本地启用 KRAID（`-Dpanfrost-rust=true`）或单独构建 Zink，见 [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md)。
+`--deb` 只生成 `mesa-panvk-kbase`，`--deb-full` 同时生成 `mesa-panvk-kbase` 和 `mesa-panfrost-gl-kbase`。`--profile full` 和 `--deb-full` 会编入 KRAID；release 和 debug 配置默认不编入 KRAID，可通过 `--kraid` 启用 KRAID。Termux 安装包由 `.github/workflows/build-panvk-termux.yml` 构建，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
 
-安装 `.deb` 并锁定包版本，防止 APT 用 Debian 上游 `mesa-vulkan-drivers` 覆盖：
+安装本地包并锁定版本，避免被 APT 更新覆盖：
 
 ```bash
-sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb
-sudo apt-mark hold mesa-panvk-kbase
+sudo dpkg -i build/packages/mesa-panvk-kbase_*_arm64.deb build/packages/mesa-panfrost-gl-kbase_*_arm64.deb
+sudo apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase
+source /etc/profile.d/panvk-kbase.sh
 ```
 
-安装内容包括：
-- `/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_kbase.so`
-- `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd`
-- `/usr/share/vulkan/icd.d/panfrost_kbase_icd.aarch64.json`
-- `/etc/profile.d/panvk-kbase.sh`
-
-## 基本验证
+基本检查：
 
 ```bash
-# 查看设备与扩展列表
 vulkaninfo --summary
-
-# X11 Vulkan 基准（默认 Bifrost / 切换 KRAID）
 vkmark --winsys xcb -p mailbox -s 800x600
-PAN_USE_KRAID=all vkmark --winsys xcb -p mailbox -s 800x600
-
-# Zink (OpenGL 4.6)
+PAN_USE_KRAID=0 vkmark --winsys xcb -p mailbox -s 800x600
 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
-
-# 独立真机验收套件
-git clone https://github.com/Alhkxsj/panvk-kbase-validation.git
-cd panvk-kbase-validation && make && ./scripts/run-acceptance.sh --fast /tmp/accept-out
 ```
 
-## 文档导航
+## 文档
 
-| 文档 | 内容 |
-|---|---|
-| [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md) | `main`、`panfrost-9300`、`dimensity-9300`、`termux` 分支与标签说明 |
-| [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md) | 各子系统实现细节、`powerd` 调频模型、BVH4 光追、全部环境变量与硬件/内核边界 |
-| [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md) | 代码目录导航、本地/离线 KRAID/Zink 构建、`powerd` 运维、测试与打包 |
-| [STATUS.zh-CN.md](STATUS.zh-CN.md) | 当前装机版本（`20261207-1`）、相对 `20261206-9` 的新增内容、实测数据与特性覆盖表 |
-| [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 历史版本变更记录与 SHA-256 替换链 |
-| [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 待办事项与上游 Mesa 对比记录 |
-| [LICENSING.md](LICENSING.md) | MIT 许可证说明、SPDX 文件头规范与第三方依赖 |
-| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | 配套真机验收、光追基准、DVFS/DDR 与 VVL 测试套件 |
+| 文档 | 语言 | 内容 |
+|---|---|---|
+| [BRANCHES.zh-CN.md](BRANCHES.zh-CN.md) | 中文 / [EN](BRANCHES.md) | 分支布局、标签和同步规则 |
+| [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md) | 中文 / [EN](ARCHITECTURE.md) | 后端设计、`powerd`、光线追踪、环境变量和硬件限制 |
+| [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md) | 中文 / [EN](DEVELOPMENT.md) | 代码目录、构建、测试、CI 和打包 |
+| [STATUS.zh-CN.md](STATUS.zh-CN.md) | 中文 / [EN](STATUS.md) | 当前发布、验证结果、历史基准和未完成项 |
+| [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 中文 / [EN](CHANGELOG.md) | 发布历史与驱动哈希链 |
+| [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 中文 / [EN](ROADMAP.md) | 待办事项和与上游 Mesa 的差异 |
+| [TERMUX.zh-CN.md](TERMUX.zh-CN.md) | 中文 / [EN](TERMUX.md) | Termux 安装、OpenGL 与构建说明 |
+| [LICENSING.md](LICENSING.md) | EN / 中文 | MIT 许可证、SPDX 文件头和第三方依赖 |
+| [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | 真机验收、光线追踪、DVFS 和 VVL 测试套件 |

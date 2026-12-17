@@ -1,10 +1,8 @@
-[English](ARCHITECTURE.md) | [简体中文](ARCHITECTURE.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [许可证](LICENSING.md)
+[English](ARCHITECTURE.md) | [简体中文](ARCHITECTURE.zh-CN.md) | [首页](README.zh-CN.md) | [分支](BRANCHES.zh-CN.md) | [架构与参数](ARCHITECTURE.zh-CN.md) | [开发与CI](DEVELOPMENT.zh-CN.md) | [状态与数据](STATUS.zh-CN.md) | [更新日志](CHANGELOG.zh-CN.md) | [路线图](ROADMAP.zh-CN.md) | [Termux](TERMUX.zh-CN.md) | [许可证](LICENSING.md)
 
-# 架构、子系统实现与运行时参数
+# 架构与运行时参数
 
-本文说明 PanVK `mali_kbase` 后端的内部模块设计、全部运行时环境变量，以及已实测确认的硬件与内核边界。
-
----
+本文说明 PanVK `mali_kbase` 后端的内部模块、运行时环境变量，以及已验证的硬件与内核限制。
 
 ## 1. 整体架构
 
@@ -17,14 +15,14 @@
     │  • BVH4/HPLOC/Refit 光追 · BC1-7 解码 · VRS     │
     │  • FAU Push-UBO · FS 懒编译 · TBDR 优化         │
     ├────────────────────────┬────────────────────────┤
-    │ Bifrost (C, 默认)      │ KRAID (Rust, 可选)     │
+    │ Bifrost C              │ KRAID Rust             │
     └───────────┬────────────┴────────────┬───────────┘
                 ▼                         ▼
 ┌─────────────────────────────┐  ┌─────────────────────────────┐
 │ pan_kmod kbase CSF 后端     │  │ WSI (X11 DRI3 / Wayland)    │
 │  • 双队列 (Compute/Graphics)│  │  • DRI3 raw / std           │
 │  • 多 CmdBuf 批处理提交     │  │  • DRM-less Wayland kopper  │
-│  • 12 桶 LIFO/LRU BO 缓存   │  │  • KCPU sync_file 围栏      │
+│  • 14 桶 LIFO/LRU BO 缓存   │  │  • KCPU sync_file 围栏      │
 │  • WFE / 自适应 ISB 等待    │  └─────────────────────────────┘
 │  • MTK SLC (group 6)        │
 └──────────────┬──────────────┘
@@ -35,21 +33,21 @@
                                         GED GPU + DCS + DVFSRC DDR
 ```
 
----
-
 ## 2. 核心子系统
 
 ### 2.1 `kbase` 内核对接、CSF 提交与缓存管理
 
 - **UAPI 与队列模型**（`src/panfrost/lib/kmod/kbase_{kmod,csf}.c`、`src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc`）：
-  - 直接通过 `/dev/mali0` 对接 `mali_kbase` CSF（兼容 UAPI `1.12`–`1.38`；`1.18`–`1.30` 已在 G720/G925 实机验证，更新版本的 120 字节 CSG 布局与 `1.12`–`1.17` 按同一套 ABI 规则支持），向 Vulkan 暴露 Compute + Graphics 双队列族。CSG 创建按内核支持情况在 120/112/40/32 字节布局之间回退，`MEM_ALLOC` 也有旧接口回退；v12 之前上报 96 个 CS 寄存器。
+  - 直接通过 `/dev/mali0` 对接 `mali_kbase` CSF（UAPI `1.12`–`1.38`），向 Vulkan 暴露 Compute 和 Graphics 队列族。UAPI `1.18`–`1.30` 已在 G720/G925 实机验证；`1.12`–`1.17`（Pixel 7，G710）和 `1.35`–`1.38`（G1、Pixel 9 G715）依据厂商内核头文件实现，并通过主机侧模拟测试。低于 1.12 的 UAPI 不在支持范围内。
+  - CSG 创建依次尝试 120（UAPI 1.36+）、112、40、32 字节 ioctl 布局，遇到 `ENOTTY` 时回退，并按上下文缓存被拒绝的布局；1.6 布局只作为最终回退。UAPI 1.35 起 CSG 拥有 CS_USER 页，每个 stream 使用 16 字节槽位（`csi_index * 16`）访问 `CS_INSERT`、`CS_EXTRACT` 和 `CS_ACTIVE`。v12 之前上报 96 个 CS 寄存器；可执行 BO 会清除 `SAME_VA`、CPU 缓存和 coherent 标志。
+  - MediaTek PBHA 内核的 `MEM_ALLOC_EX` 为 72 字节。后端在 `ENOTTY` 后回退到旧版 `MEM_ALLOC` 并缓存该选择；`MEM_IMPORT` 支持 24 字节和 40 字节布局。
   - 修复了 `KBASE_GPUPROP_RAW_THREAD_FEATURES` 位掩码（`& 0x3fffff`，`65,536` 寄存器/核）和上游 `pan_compute_max_threads_per_core()` 截断问题，恢复 Valhall 2048 线程/核调度。
   - 单次 `vkQueueSubmit` 内最多 32 个 Command Buffer 合并为每个活跃子队列单条 ring entry / 单次 doorbell（`PANVK_KBASE_SUBMIT_BATCH=1`）；Secondary Command Buffer 结尾不做全芯片 `L2+LSC` 清理；提交尾清与纯图形 Timeline Semaphore 信号融合进尾批，省去空队列多余 doorbell。
   - 屏障刷新按子队列归属细化（`collect_subqueue_cache_flushes()`）：`HOST_WRITE` 仅刷目标子队列，RO L1 `OTHERS=INVALIDATE` 按目标阶段过滤，避免纯图形 RTT 采样误唤醒空闲 `COMPUTE` 子队列。
 - **低开销同步等待**：
   - `kbase_csf_wait()` 在 `IO_COHERENT` BO 上默认使用 `CNTVCT_EL0` 计时与自适应 `1× / 4× / 8× ISB` 退避短自旋（`PANVK_KBASE_WAIT_WFE=0`，避免 `WFE` 依赖内核中断唤醒带来的 ~20 µs 短帧延迟；显式设 `=1` 可启用 `sevl/wfe/ldaxr`）。`panvk_kbase_timeline.c` 的 Timeline Semaphore 等待仍默认使用最长 2 ms 的 `ldaxr/wfe`（可用 `PANVK_KBASE_NO_WFE=1` 关闭），规避 `glFinish`/`vkWaitSemaphores` 的 condvar 唤醒悬崖。
-- **用户态 12 桶 BO 缓存与天玑 SLC**：
-  - `kbase_kmod.c` 内置 12 档 2 的幂分桶 BO 缓存（`4 KiB`–`8 MiB`，按 `(vm, size, req_flags)` 精确匹配，桶内 LIFO 保热 TLB/SLC、全局 LRU 默认 64 MiB 上限 / 2 s TTL，`munmap`/`MEM_FREE` 在锁外执行，遇 OOM 自动清空重试）。
+- **用户态 14 桶 BO 缓存与天玑 SLC**：
+  - `kbase_kmod.c` 内置 14 档 2 的幂分桶 BO 缓存（`4 KiB`–`32 MiB`，按 `(vm, size, req_flags)` 精确匹配，桶内 LIFO 保热 TLB/SLC、全局 LRU 默认 128 MiB 上限 / 2 s TTL，`munmap`/`MEM_FREE` 在锁外执行，遇 OOM 自动清空重试）。
   - 通过 `kbase_kmod_dev_gpu_mem_group()` 统一探测 `/sys/devices/platform/mgm` 与 `prod_id`，在天玑 G720/G925 上自动对纯 GPU 显存和 Tiler Heap 绑定 MTK SLC `group 6`（失败退回 `group 0`）；驱动内部控制流/同步 BO（CSF ring、seqno、timeline、priv_bo）默认开启硬件 ACE-Lite `IO_COHERENT`。
 
 ### 2.2 功耗、调频与温控仲裁器（`panvk-kbase-powerd`）
@@ -87,8 +85,8 @@
 ### 2.4 双 Valhall 编译器（Bifrost C & KRAID Rust）
 
 - **共享 NIR 优化**：`arch >= 9` 收紧 `nir_opt_peephole_select(limit=8, expensive_alu_ok=false)`，并增加 `pan_nir_opt_sink_alu_of_phi()` 将合并块里与单位元组合的整数 ALU 下沉到非单位元分支。
-- **Bifrost（默认）**：修复 `bi_find_loop_blocks()` 反向 BFS 为 O(V+E)、压力感知输入消息前移（隐藏纹理/属性/访存延迟）、块内 64-bit split 去重与小常量 `fpow` 展开。
-- **KRAID（Rust，`PAN_USE_KRAID=all|cs|vs,fs`）**：在 `src/panfrost/compiler/kraid/` 中补齐 Valhall NIR 优化、全局 CFG scoreboard（`assign_sb`）、32-reg 重算与 helper discard，并在 `spill.rs` 中为喂给溢出 `PhiDst` 的常量/非 SSA `PhiSrc` 预留 `edge_temp_bytes` 寄存器余量（避免 `live_out` 超出 `248 B` 上限）。
+- **Bifrost C**：修复 `bi_find_loop_blocks()` 反向 BFS 为 O(V+E)、压力感知输入消息前移（隐藏纹理/属性/访存延迟）、块内 64-bit split 去重与小常量 `fpow` 展开。在 `PAN_USE_KRAID=0` 或未编入 KRAID 时使用。
+- **KRAID Rust（`PAN_USE_KRAID=all|cs|vs,fs`）**：在 `src/panfrost/compiler/kraid/` 中补齐 Valhall NIR 优化、全局 CFG scoreboard（`assign_sb`）、32-reg 重算与 helper discard，并在 `spill.rs` 中为喂给溢出 `PhiDst` 的常量/非 SSA `PhiSrc` 预留 `edge_temp_bytes` 寄存器余量（避免 `live_out` 超出 `248 B` 上限）。在编入 KRAID 的构建中，它是 CSF Valhall（arch >= 10）的默认编译器。Debian 安装包的 profile 设置 `PAN_USE_KRAID=all`；Termux profile 使用驱动默认值。设 `PAN_USE_KRAID=0` 可强制使用 Bifrost。
 
 ### 2.5 纯 GPU 光线追踪（`panvk-bvh-v2`）
 
@@ -113,13 +111,11 @@
 - **Zink**：
   - `zink_can_reorder()` 惰性启用 `reordered_cmdbuf`，消除非 renderpass 场景每帧多余的全局屏障；
   - 板块 A（`068d491`）：无等待 `shadow_readonly_busy_buffer()`、`HOST_CACHED` 门控 CPU 拷贝、非一致按区刷盘、按 batch 写脏门控 `TRANSFER_WRITE→HOST_READ` 屏障；
-  - 板块 B（`97e027a`）：解耦 Valhall 不支持的动态 provoking vertex（改为 1-bit 静态键 `pv_last`），合法解锁完整 EDS3、`have_full_ds3`、32-bit `optimal_keys`、GPL Fast-Linking，并合并 FBO 双附件屏障。
-
----
+  - 板块 B（`97e027a`）：解耦 Valhall 不支持的动态 provoking vertex（改为 1-bit 静态键 `pv_last`），启用完整 EDS3、`have_full_ds3`、32-bit `optimal_keys`、GPL Fast-Linking，并合并 FBO 双附件屏障。
 
 ## 3. 运行时环境变量参考
 
-以下默认值均与当前 `main` 源码一致。
+默认值与当前 `main` 源码一致；生成的 `/etc/profile.d/panvk-kbase.sh` 覆盖某项时，表中会注明。
 
 ### 3.1 设备选择与内核后端
 
@@ -129,13 +125,13 @@
 | `PAN_KMOD_RESTRICT_TO_BACKENDS` | `all`（profile 设为 `kbase`） | 限定 `pan_kmod` 后端列表（如 `kbase`） |
 | `PANVK_KBASE_MEM_GROUP` | 自动探测（天玑 G720/G925 为 `6`，其余 `0`） | 覆盖 MTK SLC memory group（`0..15`；设为 `0` 关闭 SLC） |
 | `PANVK_KBASE_IO_COHERENT` | `1` | 驱动内部控制流/同步 BO 启用硬件 ACE-Lite（`0` 关闭） |
-| `PANVK_KBASE_BO_CACHE` | `1` | 启用 kbase 12 桶用户态 BO 缓存（`0` 关闭） |
-| `PANVK_KBASE_BO_CACHE_MB` | `64` | 用户态 BO 缓存容量上限（MiB，最大 `512`） |
+| `PANVK_KBASE_BO_CACHE` | `1` | 启用 kbase 14 桶用户态 BO 缓存（`0` 关闭） |
+| `PANVK_KBASE_BO_CACHE_MB` | `128` | 用户态 BO 缓存容量上限（MiB，最大 `512`） |
 | `PANVK_KBASE_USER_CACHE_SYNC` | `1` | 在 ARM64 用户态执行 `dc civac` 缓存维护（`0` 强制走内核 ioctl） |
-| `PANVK_KBASE_DMA_HEAP` | `/dev/dma_heap/system` | 导出 dma-buf 时使用的 DMA-HEAP 路径 |
+| `PANVK_KBASE_DMA_HEAP` | 自动探测（依次尝试 `/dev/dma_heap/system`、`mtk_mm`、`system-uncached`、`mtk_mm-uncached`） | 导出 dma-buf 时使用的 DMA-HEAP 路径；设为 `0` 可禁用 |
 | `PANVK_KBASE_WAIT_WFE` | `0`（opt-in） | 设 `1` 时 `kbase_csf_wait()` 使用 `sevl/wfe/ldaxr`；默认 `0` 走 `CNTVCT_EL0` + 自适应 ISB 自旋 |
 | `PANVK_KBASE_NO_WFE` | `0` | 设 `1` 关闭 `panvk_kbase_timeline.c` 中的 Timeline `ldaxr/wfe` 等待 |
-| `PANVK_KBASE_WAIT_SPIN_US` | `250` | 进 `ppoll` 睡眠前的用户态短自旋上限（微秒） |
+| `PANVK_KBASE_WAIT_SPIN_US` | `250`；arch 12（G720）为 `600` | 进 `ppoll` 睡眠前的用户态短自旋上限（微秒） |
 | `PANVK_KBASE_ASYNC_SUBMIT` | `1` | 异步提交门铃控制（`0` 退回同步等待每次提交） |
 
 ### 3.2 功耗、调频与 `panvk-kbase-powerd`
@@ -145,7 +141,7 @@
 | `PANVK_KBASE_MTK_PROFILE` | `auto` | MTK 调频策略：`auto` / `balanced` / `max` / `off` |
 | `PANVK_KBASE_MTK_BOOST` | `1` | 兼容总开关；设为 `0` 等同于 `PANVK_KBASE_MTK_PROFILE=off` |
 | `PANVK_KBASE_DDR_BOOST` | `1` | 允许仲裁器调节 `mtk-dvfsrc-devfreq` DDR 频点（`0` 仅调 GPU） |
-| `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `250` | 客户端空闲进入降频衰减前的保持时间（毫秒） |
+| `PANVK_KBASE_IDLE_HYSTERESIS_MS` | `0` | 客户端空闲进入降频衰减前的保持时间（毫秒）；默认 0 以避免 r44 单 CSG 的 power_policy 竞争 |
 | `PANVK_KBASE_POWERD` | 自动查找库同目录或 `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` | 手动指定 `panvk-kbase-powerd` 可执行文件路径 |
 | `PANVK_KBASE_POWERD_SOCKET` | `panvk-kbase-powerd`（抽象命名空间 `@panvk-kbase-powerd`） | 覆盖仲裁器监听/连接的抽象 socket 名 |
 | `PANVK_KBASE_POWERD_VERBOSE` | 未设置 | 设为 `1` 让自动拉起的 `panvk-kbase-powerd` 输出详细调频日志 |
@@ -155,7 +151,7 @@
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `PAN_USE_KRAID` | `0`（默认 Bifrost C） | 运行时切换 KRAID Rust 编译器：`0` / `all` / `cs` / `vs,fs` 等阶段组合 |
+| `PAN_USE_KRAID` | 编入 KRAID 时，CSF Valhall（arch >= 10）默认 `all`；Debian 安装包 profile 设为 `all` | 选择 KRAID Rust 编译器：`0` / `all` / `cs` / `vs,fs`；`0` 强制使用 Bifrost |
 | `PANVK_KBASE_BC_EMULATION` / `PANVK_EMULATE_BC` | `1`（Valhall 无原生 BC 时） | 设为 `0` 关闭 GPU Compute BC1–BC7 解码并隐藏 `textureCompressionBC` |
 | `PANVK_KBASE_EXPERIMENT` | 未设置 | 逗号分隔实验/回退开关：`apiVersion1.3` / `1.2` / `1.1` / `1.0`、`vertexPipelineStoresAndAtomics` |
 | `PANVK_DEBUG` | 未设置 | 调试标志（含上游标志与本 fork 扩展：`no_hsr_prepass`、`startup`、`alias_writeback`、`first_frame`、`alias_geometry`、`kcpu_event`） |
@@ -182,14 +178,36 @@
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `PANVK_KBASE_WSI_NATIVE` | 未设置（profile 设为 `1`） | 启用原生 X11 DRI3 / Wayland WSI 路径 |
-| `PANVK_KBASE_WSI_SW` | 未设置 | 软件回退 WSI（`PANVK_KBASE_WSI_NATIVE` 未设时生效） |
+| `PANVK_KBASE_WSI_NATIVE` | 默认原生（profile 设为 `1`）；设为 `0` 关闭 | 原生 X11 DRI3 / Wayland WSI；非零值优先于 `PANVK_KBASE_WSI_SW` |
+| `PANVK_KBASE_WSI_SW` | 未设置 | 软件回退 WSI；需与 `PANVK_KBASE_WSI_NATIVE=0` 同时设置 |
 | `PANVK_KBASE_DRI3` | 未设置（profile 设为 `raw`） | `raw` / `termux` 走 Termux:X11 兼容 raw-fd 路径；`std` 走标准 DRI3（兼容别名 `WSI_X11_TERMUX=1`） |
 | `PANVK_KBASE_DRI3_IDLE_FENCE` | 自动 | 覆盖 X11 DRI3 Present idle fence 行为（`0` / `1`） |
-| `PANVK_KBASE_WSI_KCPU_FENCES` | UAPI `>= 1.30` 默认 `1`；`1.18..1.29` 默认 `0` | 启用/禁用 KCPU `sync_file` 围栏（r49p1 下设为 `0` 可强制退回 CPU 等待；r44 下设为 `1` 手动开启） |
+| `PANVK_KBASE_WSI_KCPU_FENCES` | UAPI `>= 1.30` 默认 `1`；`1.18..1.29` 默认 `0` | 启用或禁用 KCPU `sync_file` 围栏；设为 `0` 强制 CPU 等待，设为 `1` 可在 1.18–1.29 手动开启 |
 | `PANVK_KBASE_WSI_NO_MODIFIERS` | `0` | 设为 `1` 强制 WSI 禁用 DRM format modifiers（回退线性缓冲） |
 
----
+### 3.5 其他功能与诊断开关
+
+以下功能开关默认开启，设为 `0` 可关闭对应优化。诊断开关只增加输出，或改变保护路径。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `PANVK_FAST_INDIRECT_PATCH` | `1` | 使用快速间接实例化属性修补；`0` 恢复软件循环 |
+| `PANVK_SKIP_CLEAN_ROL1` | `1` | 在跨内存屏障延迟 Clear 后跳过 RO L1 clean；`0` 恢复 |
+| `PANVK_DEFER_CLEAR` | `1` | 将纯 Clear 延迟到后续 Render Pass；`0` 关闭 |
+| `PANVK_DEFER_CLEAR_MEMBAR` | `1` | 在依赖允许时跨内存屏障保留延迟 Clear；`0` 关闭 |
+| `PANVK_MERGE_RP` | `1` | 合并连续同 FBO Render Pass；`0` 关闭 |
+| `PANVK_CSF_INLINE_COPY` | `1` | 在 CSF 命令流中内联小 buffer 拷贝；`0` 关闭 |
+| `PANVK_BLIT_DOWNSCALE_2X` | `1` | 将两级 mipmap 合并为硬件 `RT_DOWNSCALE_2X` pass；`0` 关闭 |
+| `PANVK_KBASE_TILER_INITIAL_CHUNKS` | 未设置 | 覆盖初始 tiler heap chunk 数（`1`..`max_chunks`） |
+| `PANVK_KBASE_LOCK_DIR` | `/run/anland-mobilegl` 可写时使用，否则 `/tmp` | `panvk-kbase-powerd` active lock 文件目录 |
+| `PANVK_KBASE_DIAG_CSF` | 未设置 | 向 stderr 输出每次 prepare/publish 的 CSF 诊断 |
+| `PANVK_KBASE_DIAG_RES` | 未设置 | 输出 Render Pass 资源诊断 |
+| `PANVK_KBASE_HIDE_TIMING` | 未设置 | 启用堆换新计时诊断；只打印，不改变行为 |
+| `PANVK_KBASE_TS_QUERY_REJECT` | 未设置 | 恢复对包含 timestamp query 的命令缓冲的拒绝 |
+| `PANVK_KBASE_TIMELINE_NO_WAKE` | 未设置 | 仅测试：跳过 timeline 唤醒信号，不应随产品启用 |
+| `PANVK_KBASE_ALIAS_ENTRIES` | `2` | `alias_geometry` 调试探针的 alias entry 数（2–4） |
+
+`PANVK_KBASE_PROBE_DEBUG`、`PANVK_KBASE_TEST_*` 等测试变量不属于运行时接口。
 
 ## 4. 已验证的硬件与内核边界
 
