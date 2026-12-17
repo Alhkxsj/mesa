@@ -8,11 +8,11 @@ Last updated: 2026-12-18. The current release is [kbase-20261208](https://github
 
 | Item | Value |
 |---|---|
-| Release | `kbase-20261208`, assets updated 2026-12-18 |
+| Release | `kbase-20261208` (remote tag target `bc25abe`), assets updated 2026-12-18 |
 | Debian 13 arm64 | package `20261218-1`, source `main@3574de8` |
 | Termux aarch64 | package `termux20261217.6`, source `termux@3119e5c`, built by GitHub Actions |
 | Kernel UAPI | 1.12–1.38; hardware validation covers 1.18–1.30 on Mali-G925 and Mali-G720; 1.12–1.17 and 1.35–1.38 are source- and host-mock-tested only |
-| Vulkan / OpenGL | Vulkan 1.4.0, 196 device extensions and 17 instance extensions; Zink OpenGL 4.6 / GLES 3.2; native Panfrost OpenGL 3.3 / GLES 3.1 |
+| Vulkan / OpenGL | Vulkan 1.4.0, 196 device extensions; Zink OpenGL 4.6 / GLES 3.2; native Panfrost OpenGL 3.3 / GLES 3.1 |
 
 The release page contains the package files and `SHA256SUMS.txt`:
 

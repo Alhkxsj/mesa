@@ -13,14 +13,18 @@ The current release is [kbase-20261208](https://github.com/Alhkxsj/mesa/releases
 - Debian 13 arm64: package `20261218-1`, built from `main@3574de8`.
 - Termux aarch64: package `termux20261217.6`, built from `termux@3119e5c`.
 
+The `kbase-20261208` tag currently resolves to `bc25abe`; use the source commits above for reproducible builds.
+
 Kernel UAPI support is 1.12–1.38. UAPI 1.18–1.30 has hardware validation on Mali-G925 and Mali-G720. UAPI 1.12–1.17 (Pixel 7, Mali-G710) and 1.35–1.38 (Mali-G1, Pixel 9 Mali-G715) are implemented from vendor kernel headers and covered by host-mock tests, but have not been verified on hardware. UAPI 1.6–1.11 is outside the supported range; the 1.6 CSG-create layout is kept only as a fallback.
 
 ## Hardware and maintainers
 
-| Target | Maintainer | Branches | GPU / SoC | Kernel | Validation |
+| Target | Maintainer | Branches | GPU / SoC | Kernel | Cumulative validation |
 |---|---|---|---|---|---|
 | Primary | [@Alhkxsj](https://github.com/Alhkxsj) | `main`, `termux` | Mali-G925 MC12 (Dimensity 9400+ / MT6991) | `mali_kbase` r49p1 (UAPI 1.30) | CTS, VVL, ray tracing, Zink, native Panfrost, DVFS and WSI |
 | Supported | [@fengyun-shaohua](https://github.com/fengyun-shaohua) | `panfrost-9300`, `dimensity-9300`; G720 fixes are in `main` | Mali-G720 MC12 (Dimensity 9300+ / MT6989) | `mali_kbase` r44 (UAPI 1.21) | Runtime support on `main`; the full G720 test matrix has not been completed |
+
+Cumulative validation covers all releases; see [STATUS.md](docs/panvk-kbase/STATUS.md) for the current release.
 
 Additional UAPI and GPU paths for Mali-G1, Mali-G715/G615, Mali-G710/G610 are implemented but have not been validated on hardware in this fork.
 
@@ -69,7 +73,7 @@ Prebuilt packages are available on the release page. To build locally on Debian 
 ./build.sh --deb-full
 ```
 
-`--deb` creates only `mesa-panvk-kbase`; `--deb-full` creates both `mesa-panvk-kbase` and `mesa-panfrost-gl-kbase`. `--profile full` and `--deb-full` build with KRAID; the release and debug profiles do not include KRAID unless `--kraid` is passed. The Termux package is built by `.github/workflows/build-panvk-termux.yml`; see [TERMUX.md](docs/panvk-kbase/TERMUX.md).
+`--deb` creates only `mesa-panvk-kbase`; `--deb-full` creates both `mesa-panvk-kbase` and `mesa-panfrost-gl-kbase`. `--profile full` and `--deb-full` build with KRAID; the release and debug profiles do not include KRAID unless `--kraid` is passed. The Termux package is built by the Termux workflow (`.github/workflows/build-panvk-termux.yml` on the `termux` branch); see [TERMUX.md](docs/panvk-kbase/TERMUX.md).
 
 Install the local packages and pin them against APT updates:
 

@@ -20,7 +20,9 @@
 | Sparse Binding 与固定 GPU VA | MediaTek `mali_kbase` 1.30 不支持 | 如果内核提供所需 ioctl，再重新评估 |
 | Anland Wayland 桥接 | 零拷贝路径可用；桌面合成器工作暂停 | 向上游提交 Anland 改动；恢复合成器工作时再测 KWin 缩放和旋转 |
 
-## 已完成
+## 实现里程碑
+
+以下条目记录已实现的改动，不构成当前版本的验证结论；当前验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。
 
 - UAPI 1.12–1.38 支持，包括 1.35 的 CS_USER 偏移、按 UAPI 选择的 CSG 布局回退和 MediaTek PBHA 回退（`3574de8`）。
 - `termux` 分支合并 `main`，并改用 CI 构建的 `.deb`（`3119e5c`、`29c9e79`）。

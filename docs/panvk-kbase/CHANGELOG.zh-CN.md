@@ -18,7 +18,7 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 
 ## 2026-12-18 — Debian `20261218-1` / Termux `termux20261217.6`
 
-当前发布标签为 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)。Debian 安装包构建自 `main@3574de8`；Termux 安装包构建自 `termux@3119e5c`。
+当前发布使用 [kbase-20261208](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)，远端标签当前指向 `bc25abe`。Debian 安装包构建自 `main@3574de8`；Termux 安装包构建自 `termux@3119e5c`。
 
 ### UAPI 1.12–1.38
 
@@ -30,13 +30,15 @@ c495ab3b -> f526c982 -> 4d6dc93f -> 34583484 -> cea4de42 -> f7cbe2c2 -> 3821ded1
 
 ### 性能与平台改动（2026-12-09 – 2026-12-15）
 
+本节的性能数字是 Mali-G925 开发机上的实测结果，运行日志未保存在仓库中；它们不属于 [STATUS.zh-CN.md](STATUS.zh-CN.md) 中的当前版本验证。
+
 - `main` 增加了多 SoC 探测、任意 G925/CSF 核心数支持、默认原生 WSI、EGLDevice Zink 和原生 Wayland 同步。
 - 提交路径增加了双队列纯图形提交、post-clean LSC 跳过、延迟纯 Clear Render Pass、同 FBO Render Pass 合并，以及更精细的屏障和缓存刷新归属。
 - KRAID 增加了 Valhall NIR 优化、全局 CFG scoreboard、32 寄存器重算和 spill/FAU 改进。Zink 增加了惰性描述符、`general_layout` 修复、自传输屏障合并和 CPU 录制热路径优化。PanVK 默认关闭线程化 Command Buffer 路径。
 - 间接实例化属性修补、跨内存屏障延迟 Clear 和 RO L1 跳过：Minecraft 26.3（1280×720，无 Sodium）Vulkan 502 → 653 FPS，Zink 约 510 → 750 FPS；相关 CTS 911/911 通过。
 - 用 `MALI_RT_DOWNSCALE_2X` 合并两级 mipmap blit：glmark2 `terrain` 511 → 636 FPS。
 - 惰性描述符、`rp_tc_info`、`cs_builder` 拆分和扁平 FAU push-UBO：glmark2 `ideas` 每帧 CPU 周期减少 51%。
-- 新增 Termux 工作流 `.github/workflows/build-panvk-termux.yml`；推送到 `termux` 会构建 `.deb`，发布页副本为手动同步。
+- 新增 Termux 工作流（`termux` 分支上的 `.github/workflows/build-panvk-termux.yml`）；推送到 `termux` 会构建 `.deb`，发布页副本为手动同步。
 
 完整提交列表见 `git log 18bb4a0..3574de8`。
 

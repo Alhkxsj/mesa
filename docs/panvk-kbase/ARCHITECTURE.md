@@ -123,7 +123,7 @@ Defaults match `main` source. Where the generated `/etc/profile.d/panvk-kbase.sh
 | `PANVK_KBASE_POWERD` | auto-discovered beside ICD or `/usr/lib/aarch64-linux-gnu/panvk-kbase-powerd` | Override `panvk-kbase-powerd` binary path |
 | `PANVK_KBASE_POWERD_SOCKET` | `panvk-kbase-powerd` (`@panvk-kbase-powerd`) | Override abstract socket name |
 | `PANVK_KBASE_POWERD_VERBOSE` | unset | Set `1` to enable verbose logs on auto-spawned arbiter |
-| `PANVK_KBASE_DVFS` | unset | Generic non-MTK devfreq fallback governor |
+| `PANVK_KBASE_DVFS` | unset | Optional devfreq override: `none` (disabled), `auto` (`quickstep_use_mcu`, falling back to `capacity_use_mcu`), `default` (`quickstep`), `max`, or a numeric frequency |
 
 ### 3.3 Compilers, Features & Performance Knobs
 

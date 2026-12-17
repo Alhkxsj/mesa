@@ -49,7 +49,7 @@
 
 `--profile full` 和 `--deb-full` 会编入 KRAID。编入 KRAID 后，它成为 CSF Valhall（arch >= 10）的默认编译器；设置 `PAN_USE_KRAID=0` 可使用 Bifrost。release 和 debug 配置默认不编入 KRAID，只使用 Bifrost；可通过 `--kraid` 启用 KRAID。
 
-Termux aarch64 安装包使用 `.github/workflows/build-panvk-termux.yml` 构建；该工作流使用 Android NDK 和 Termux sysroot 交叉编译，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
+Termux aarch64 安装包使用 `termux` 分支上的 `.github/workflows/build-panvk-termux.yml` 构建；该工作流使用 Android NDK 和 Termux sysroot 交叉编译，详见 [TERMUX.zh-CN.md](TERMUX.zh-CN.md)。
 
 ## 3. 本地 KRAID Rust 构建（可离线）
 
@@ -178,4 +178,4 @@ pkill -x panvk-kbase-powerd || true
 1. **真机实测**：改动涉及 GPU 执行、内存、同步、编译器或 WSI 时，必须在 `/dev/mali0` 上通过 `-O0`（断言全开）与 `-O3` 双档验证，并在相关路径通过 `VK_LAYER_KHRONOS_validation`（0 errors）。
 2. **串行执行 GPU 基准**：避免多个 GPU 进程并发跑分或争抢显示服务导致数据失真。
 3. **测试完清理临时文件**：不要把 `/tmp` 下的临时 ICD、着色器或导出图像留到下次测试中。
-4. **打包与回滚**：本地 `.deb` 安装后保持 `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase`；维护者侧保留的首代冻结二进制（`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`）永不覆盖，以便随时对照回滚。
+4. **打包与回滚**：本地 `.deb` 安装后保持 `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase`；在 APT 管理目录之外保留一份已知可用的 `libvulkan_panfrost_kbase.so` 和 `panvk-kbase-powerd`，以便出现回归时回滚。

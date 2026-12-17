@@ -44,7 +44,7 @@ Practical guide for building, debugging, testing, and packaging this fork locall
 
 `--profile full` and `--deb-full` build with KRAID. With KRAID compiled in, it is the default compiler for CSF Valhall (arch >= 10); set `PAN_USE_KRAID=0` to use Bifrost. The release and debug profiles build Bifrost only unless `--kraid` is passed.
 
-For the Termux aarch64 package, use `.github/workflows/build-panvk-termux.yml`. It cross-compiles with the Android NDK and a Termux sysroot; see [TERMUX.md](TERMUX.md).
+For the Termux aarch64 package, use the Termux workflow (`.github/workflows/build-panvk-termux.yml` on the `termux` branch). It cross-compiles with the Android NDK and a Termux sysroot; see [TERMUX.md](TERMUX.md).
 
 ## 3. Local KRAID Rust build (offline-capable)
 
@@ -162,4 +162,4 @@ pkill -x panvk-kbase-powerd || true
 1. Verify GPU/memory/sync/compiler/WSI changes on `/dev/mali0` with both `-O0` (assertions on) and `-O3`, plus `VK_LAYER_KHRONOS_validation` (0 errors).
 2. Run GPU benchmarks serially (no concurrent GPU jobs).
 3. Clean temporary files from `/tmp` after testing.
-4. Keep `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase` active and never overwrite the frozen baseline binary (`$WORKSPACE/mesa-port-backups/release/frozen/libvulkan_panfrost.so`).
+4. Keep `apt-mark hold mesa-panvk-kbase mesa-panfrost-gl-kbase` active, and keep a known-good copy of `libvulkan_panfrost_kbase.so` and `panvk-kbase-powerd` outside the APT-managed directories so you can roll back after a regression.

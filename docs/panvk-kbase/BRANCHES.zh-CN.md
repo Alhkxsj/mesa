@@ -21,7 +21,7 @@
 
 | 标签 | 说明 |
 |---|---|
-| `kbase-20261208` | 当前发布使用的滚动发布标签。[发布页](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)上的安装包构建自 `main@3574de8` 和 `termux@3119e5c`，最后更新于 2026-12-18。 |
+| `kbase-20261208` | 当前发布的发布标签。远端标签当前指向 `bc25abe`；[发布页](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208)上的安装包分别构建自 `main@3574de8`（Debian）和 `termux@3119e5c`（Termux），最后更新于 2026-12-18。 |
 | `g925-adpkg-26.3.0-devel` | `6ef838e`（2026-12-04）上的 Termux `adpkg` 历史快照，早于 Termux CI `.deb` 打包。 |
 
 ## 如何选择分支

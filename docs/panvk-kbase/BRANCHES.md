@@ -21,7 +21,7 @@ The current release packages are built from `main@3574de8` (Debian) and `termux@
 
 | Tag | Notes |
 |---|---|
-| `kbase-20261208` | Rolling release tag used for the current release. The packages on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208) were built from `main@3574de8` and `termux@3119e5c` and updated on 2026-12-18. |
+| `kbase-20261208` | Release tag for the current release. The remote tag currently resolves to `bc25abe`; the packages on the [release page](https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208) were built from `main@3574de8` (Debian) and `termux@3119e5c` (Termux), updated on 2026-12-18. |
 | `g925-adpkg-26.3.0-devel` | Historical Termux `adpkg` snapshot at `6ef838e` (2026-12-04). It predates the Termux CI `.deb` packaging. |
 
 ## Choosing a branch

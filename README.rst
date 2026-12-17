@@ -10,8 +10,9 @@ DRM/``panthor``, on Debian 13 arm64 (chroot or container) and Termux
 
 The current release is `kbase-20261208 <https://github.com/Alhkxsj/mesa/releases/tag/kbase-20261208>`_ (updated 2026-12-18). The Debian package is ``20261218-1`` from ``main@3574de8``;
 the Termux package is ``termux20261217.6`` from ``termux@3119e5c``. The
-release page contains the packages, checksums and the full GPU/UAPI support
-table.
+remote ``kbase-20261208`` tag target is currently ``bc25abe``; use the
+source commits above for reproducible builds. The release page contains the
+packages, checksums and the full GPU/UAPI support table.
 
 Primary testing hardware is Mali-G925-Immortalis MC12 (Dimensity 9400+,
 kbase r49p1, UAPI 1.30), with runtime support for Mali-G720-Immortalis MC12
