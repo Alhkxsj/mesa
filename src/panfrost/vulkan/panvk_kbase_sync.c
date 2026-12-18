@@ -292,7 +292,7 @@ kbase_sync_slice(uint64_t deadline)
 
 static VkResult
 kbase_sync_probe(struct vk_sync *sync, enum vk_sync_wait_flags flags,
-                  uint64_t deadline, bool retry_stale)
+                  uint64_t deadline, bool slice_deadline, bool retry_stale)
 {
    struct panvk_kbase_sync *ks = to_kbase_sync(sync);
    mtx_lock(&sync_domain.mutex);
@@ -324,9 +324,21 @@ kbase_sync_probe(struct vk_sync *sync, enum vk_sync_wait_flags flags,
    completion->resolving = true;
    mtx_unlock(&sync_domain.mutex);
 
+   /* First perform a zero-timeout lockless probe so already-retired GPU work
+    * completes with zero clock_gettime() calls; only compute the monotonic
+    * wait slice if the completion is genuinely still in flight. */
    VkResult result = completion->ops.wait(completion->data,
                                           completion->target_count,
-                                          completion->targets, deadline);
+                                          completion->targets, 0);
+   if (result == VK_TIMEOUT && deadline != 0) {
+      uint64_t wait_deadline =
+         slice_deadline ? kbase_sync_slice(deadline) : deadline;
+      if (wait_deadline != 0) {
+         result = completion->ops.wait(completion->data,
+                                       completion->target_count,
+                                       completion->targets, wait_deadline);
+      }
+   }
    if (result != VK_SUCCESS && result != VK_TIMEOUT && result >= 0)
       result = VK_ERROR_UNKNOWN;
 
@@ -346,7 +358,7 @@ kbase_sync_probe(struct vk_sync *sync, enum vk_sync_wait_flags flags,
    mtx_unlock(&sync_domain.mutex);
    kbase_completion_free(dead);
    if (stale && retry_stale)
-      return kbase_sync_probe(sync, flags, 0, false);
+      return kbase_sync_probe(sync, flags, 0, false, false);
    return result;
 }
 
@@ -445,7 +457,7 @@ kbase_sync_wait(struct vk_device *device, struct vk_sync *sync,
          return VK_ERROR_DEVICE_LOST;
       uint64_t sequence = kbase_sync_sequence();
       VkResult result =
-         kbase_sync_probe(sync, flags, kbase_sync_slice(deadline), true);
+         kbase_sync_probe(sync, flags, deadline, true, true);
       if (result != VK_NOT_READY)
          return result;
       if (kbase_sync_expired(deadline))
@@ -480,7 +492,8 @@ kbase_sync_wait_many(struct vk_device *device, uint32_t count,
          return VK_ERROR_DEVICE_LOST;
       uint64_t sequence = kbase_sync_sequence();
       for (uint32_t i = 0; i < count; i++) {
-         VkResult result = kbase_sync_probe(waits[i].sync, flags, 0, true);
+         VkResult result =
+            kbase_sync_probe(waits[i].sync, flags, 0, false, true);
          if (result != VK_NOT_READY)
             return result;
       }
@@ -611,7 +624,8 @@ kbase_sync_export_sync_file(struct vk_device *device, struct vk_sync *sync,
       return VK_ERROR_UNKNOWN;
    *sync_file = -1;
 
-   VkResult result = kbase_sync_probe(sync, VK_SYNC_WAIT_PENDING, 0, false);
+   VkResult result =
+      kbase_sync_probe(sync, VK_SYNC_WAIT_PENDING, 0, false, false);
    if (result == VK_NOT_READY)
       return VK_ERROR_FEATURE_NOT_PRESENT;
    if (result != VK_SUCCESS)

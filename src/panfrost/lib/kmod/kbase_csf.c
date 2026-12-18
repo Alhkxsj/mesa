@@ -44,7 +44,7 @@ struct kbase_csf_context {
    atomic_bool csg_create_current_unsupported;
    atomic_bool csg_create_112_unsupported;
    atomic_bool csg_create_118_unsupported;
-   atomic_uint_least64_t last_status_poll_ns;
+   atomic_uint_least64_t last_status_poll_ticks;
    mtx_t lock;
    mtx_t reader_lock;
    struct pan_kmod_dev *dev;
@@ -156,7 +156,7 @@ kbase_csf_context_create(struct pan_kmod_dev *dev)
    atomic_init(&ctx->csg_create_current_unsupported, false);
    atomic_init(&ctx->csg_create_112_unsupported, false);
    atomic_init(&ctx->csg_create_118_unsupported, false);
-   atomic_init(&ctx->last_status_poll_ns, 0);
+   atomic_init(&ctx->last_status_poll_ticks, 0);
    if (mtx_init(&ctx->lock, mtx_plain) != thrd_success) {
       free(ctx);
       errno = ENOMEM;
@@ -341,6 +341,28 @@ kbase_csf_context_get_csif(struct kbase_csf_context *ctx,
 static int check_notifications(struct kbase_csf_context *ctx);
 static uint64_t monotonic_ns(void);
 
+static inline uint64_t
+csf_fast_ticks(void)
+{
+#if defined(__aarch64__)
+   return kbase_arch_cntvct();
+#else
+   return monotonic_ns();
+#endif
+}
+
+static inline uint64_t
+csf_fast_ticks_from_ns(uint64_t ns)
+{
+#if defined(__aarch64__)
+   uint64_t frq = kbase_arch_cntfrq();
+   uint64_t ticks = (uint64_t)(((__uint128_t)ns * frq) / 1000000000ull);
+   return ticks ? ticks : 1ull;
+#else
+   return ns;
+#endif
+}
+
 int
 kbase_csf_context_status_fast(struct kbase_csf_context *ctx)
 {
@@ -356,12 +378,14 @@ kbase_csf_context_status_fast(struct kbase_csf_context *ctx)
       errno = EIO;
       return -1;
    }
-   uint64_t now = monotonic_ns();
-   uint64_t last = atomic_load_explicit(&ctx->last_status_poll_ns,
+   uint64_t now = csf_fast_ticks();
+   uint64_t last = atomic_load_explicit(&ctx->last_status_poll_ticks,
                                         memory_order_relaxed);
-   if (now && last && now - last < 5000000ull)
+   uint64_t interval = csf_fast_ticks_from_ns(5000000ull);
+   if (now && last && now - last < interval)
       return 0;
-   atomic_store_explicit(&ctx->last_status_poll_ns, now, memory_order_relaxed);
+   atomic_store_explicit(&ctx->last_status_poll_ticks, now,
+                         memory_order_relaxed);
    return kbase_csf_context_status(ctx);
 }
 
@@ -1650,7 +1674,13 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    }
 
    const bool diag = csf_diag();
-   if (abs_timeout_ns == 0 && !diag) {
+   uint64_t last_seen[CSF_MAX_PUBLISH] = {0};
+   uint64_t first_done_ns[CSF_MAX_PUBLISH] = {0};
+
+   /* Lock-free fast-path seqno check BEFORE calling clock_gettime(CLOCK_MONOTONIC)
+    * or computing deadlines. Covers both non-blocking polls (abs_timeout_ns == 0)
+    * and already-completed blocking waits with zero vDSO clock calls. */
+   if (likely(!diag)) {
       if (ctx_is_lost(ctx)) {
          errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
                     ECANCELED : EIO;
@@ -1669,14 +1699,15 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             errno = EINVAL;
             return -1;
          }
-         seqno_invalidate(q);
-         uint64_t seqno = *(volatile uint64_t *)q->seqno_map;
-         uint32_t error = *(volatile uint32_t *)((uint8_t *)q->seqno_map + 8);
+         uint64_t seqno;
+         uint32_t error;
+         read_seqno_pair(q, &seqno, &error);
          if (error) {
             ctx_mark_lost(ctx);
             errno = EIO;
             return -1;
          }
+         last_seen[i] = seqno;
          if (seqno < targets[i])
             complete = false;
       }
@@ -1685,13 +1716,14 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                     ECANCELED : EIO;
          return -1;
       }
-      return complete ? 1 : 0;
+      if (complete)
+         return 1;
+      if (abs_timeout_ns == 0)
+         return 0;
    }
 
    uint64_t start_ns = monotonic_ns();
    uint64_t last_kick = start_ns;
-   uint64_t last_seen[CSF_MAX_PUBLISH] = {0};
-   uint64_t first_done_ns[CSF_MAX_PUBLISH] = {0};
 #define WAIT_RETURN(value)                                                    \
    do {                                                                       \
       int _ret = (value);                                                     \
@@ -1732,45 +1764,47 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    bool first_outer_iter = true;
 
    for (;;) {
-      if (ctx_is_lost(ctx)) {
-         errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
-                    ECANCELED : EIO;
-         WAIT_RETURN(-1);
-      }
-      bool complete = true;
-      for (uint32_t i = 0; i < count; i++) {
-         struct kbase_csf_queue *q = queues[i];
-         if (queue_check_live(q))
-            WAIT_RETURN(-1);
-         if (!targets[i])
-            continue;
-         uint64_t published =
-            atomic_load_explicit(&q->published_target, memory_order_acquire);
-         if (targets[i] > published) {
-            errno = EINVAL;
+      if (!first_outer_iter || unlikely(diag)) {
+         if (ctx_is_lost(ctx)) {
+            errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                       ECANCELED : EIO;
             WAIT_RETURN(-1);
          }
-         uint64_t seqno;
-         uint32_t error;
-         read_seqno_pair(q, &seqno, &error);
-         if (error) {
-            ctx_mark_lost(ctx);
-            errno = EIO;
+         bool complete = true;
+         for (uint32_t i = 0; i < count; i++) {
+            struct kbase_csf_queue *q = queues[i];
+            if (queue_check_live(q))
+               WAIT_RETURN(-1);
+            if (!targets[i])
+               continue;
+            uint64_t published =
+               atomic_load_explicit(&q->published_target, memory_order_acquire);
+            if (targets[i] > published) {
+               errno = EINVAL;
+               WAIT_RETURN(-1);
+            }
+            uint64_t seqno;
+            uint32_t error;
+            read_seqno_pair(q, &seqno, &error);
+            if (error) {
+               ctx_mark_lost(ctx);
+               errno = EIO;
+               WAIT_RETURN(-1);
+            }
+            if (seqno < targets[i])
+               complete = false;
+            last_seen[i] = seqno;
+            if (unlikely(diag) && seqno >= targets[i] && !first_done_ns[i])
+               first_done_ns[i] = monotonic_ns();
+         }
+         if (ctx_is_lost(ctx)) {
+            errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
+                       ECANCELED : EIO;
             WAIT_RETURN(-1);
          }
-         if (seqno < targets[i])
-            complete = false;
-         last_seen[i] = seqno;
-         if (unlikely(diag) && seqno >= targets[i] && !first_done_ns[i])
-            first_done_ns[i] = monotonic_ns();
+         if (complete)
+            WAIT_RETURN(1);
       }
-      if (ctx_is_lost(ctx)) {
-         errno = atomic_load_explicit(&ctx->cancelled, memory_order_acquire) ?
-                    ECANCELED : EIO;
-         WAIT_RETURN(-1);
-      }
-      if (complete)
-         WAIT_RETURN(1);
 
       /* Brief lock-free userspace spin before entering ppoll: Mali frames
        * commonly retire in 20-200 us, whereas ppoll/reader_lock contention adds
@@ -1836,8 +1870,13 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                    * CPU in a busy-spin fallback and sleep in ppoll instead. */
                   break;
                }
-               if (use_wfe && wfe_q &&
-                   (deadline_ticks - cur_ticks) >= wfe_min_ticks) {
+               if (use_wfe && wfe_q) {
+                  if ((deadline_ticks - cur_ticks) < wfe_min_ticks) {
+                     /* Avoid falling back to a ~100us ISB busy-spin tail once
+                      * remaining WFE budget drops below the event-stream period;
+                      * exit straight into ppoll instead of burning CPU. */
+                     break;
+                  }
                   /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
                    * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
                    * the monitor (or the kernel arch-timer event stream wakes us). */

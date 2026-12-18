@@ -46,11 +46,33 @@ struct panvk_kbase_timeline_watch {
    struct panvk_kbase_timeline_sync *sync;
    uint32_t count;
    uint64_t value;
-   uint64_t last_rekick_ns;
+   uint64_t last_rekick_ticks;
    VkResult result;
    struct kbase_csf_queue *queues[3];
    uint64_t targets[3];
 };
+
+static inline uint64_t
+timeline_fast_ticks(void)
+{
+#if defined(__aarch64__)
+   return kbase_arch_cntvct();
+#else
+   return (uint64_t)os_time_get_nano();
+#endif
+}
+
+static inline uint64_t
+timeline_fast_ticks_from_ns(uint64_t ns)
+{
+#if defined(__aarch64__)
+   uint64_t frq = kbase_arch_cntfrq();
+   uint64_t ticks = (uint64_t)(((__uint128_t)ns * frq) / 1000000000ull);
+   return ticks ? ticks : 1ull;
+#else
+   return ns;
+#endif
+}
 
 static struct panvk_kbase_timeline_sync *
 to_timeline_sync(struct vk_sync *sync)
@@ -794,10 +816,9 @@ timeline_watcher_main(void *data)
    list_inithead(&done);
 
    uint64_t seen_gen = 0;
-   uint64_t spin_start_ns = 0;
-   uint64_t sleep_ns = 50000ull;
-   uint64_t now = 0;
-   uint32_t spin_iter = 0;
+   uint64_t sleep_ns = 250000ull;
+   uint64_t now_ticks = 0;
+   const uint64_t rekick_ticks = timeline_fast_ticks_from_ns(500000000ull);
 
    for (;;) {
       if (list_is_empty(&pending) ||
@@ -806,8 +827,7 @@ timeline_watcher_main(void *data)
          while (list_is_empty(&pending) &&
                 list_is_empty(&dev->kbase.timeline_watches) &&
                 !dev->kbase.timeline_watch_stop) {
-            spin_start_ns = 0;
-            sleep_ns = 50000ull;
+            sleep_ns = 250000ull;
             dev->kbase.timeline_watch_idle = true;
             u_cnd_monotonic_wait(&dev->kbase.timeline_watch_cond,
                                  &dev->kbase.timeline_watch_lock);
@@ -822,24 +842,25 @@ timeline_watcher_main(void *data)
          if (!list_is_empty(&dev->kbase.timeline_watches)) {
             list_splicetail(&dev->kbase.timeline_watches, &pending);
             list_inithead(&dev->kbase.timeline_watches);
-            spin_start_ns = 0;
-            sleep_ns = 50000ull;
-            spin_iter = 0;
+            sleep_ns = 250000ull;
          }
          seen_gen = p_atomic_read(&dev->kbase.timeline_watch_gen);
          mtx_unlock(&dev->kbase.timeline_watch_lock);
-         now = os_time_get_nano();
+         now_ticks = timeline_fast_ticks();
+      } else {
+         now_ticks = timeline_fast_ticks();
       }
 
-      bool needs_fast_spin = false;
+      bool needs_fast_wake = false;
       list_for_each_entry_safe(struct panvk_kbase_timeline_watch, watch,
                                &pending, link) {
          uint64_t timeout = 0;
          /* Preserve kbase_csf_wait's 500ms stalled-kick recovery safety net. */
-         if (now && watch->last_rekick_ns &&
-             now - watch->last_rekick_ns >= 500000000ull) {
-            timeout = now + 1000000ull;
-            watch->last_rekick_ns = now;
+         if (!watch->last_rekick_ticks) {
+            watch->last_rekick_ticks = now_ticks;
+         } else if (now_ticks && now_ticks - watch->last_rekick_ticks >= rekick_ticks) {
+            timeout = (uint64_t)os_time_get_nano() + 1000000ull;
+            watch->last_rekick_ticks = now_ticks;
          }
          int ret = kbase_csf_wait(watch->queues, watch->count, watch->targets,
                                   timeout);
@@ -849,7 +870,7 @@ timeline_watcher_main(void *data)
             list_addtail(&watch->link, &done);
          } else if (p_atomic_read(&watch->sync->waiter_count) > 0 ||
                     p_atomic_read(&watch->sync->has_gpu_wait)) {
-            needs_fast_spin = true;
+            needs_fast_wake = true;
          }
       }
 
@@ -861,58 +882,35 @@ timeline_watcher_main(void *data)
       }
 
       if (list_is_empty(&pending)) {
-         spin_start_ns = 0;
-         sleep_ns = 50000ull;
-         spin_iter = 0;
+         sleep_ns = 250000ull;
          continue;
       }
 
-      if (made_progress && needs_fast_spin) {
-         spin_start_ns = 0;
-         sleep_ns = 50000ull;
-         spin_iter = 0;
+      if (made_progress) {
+         sleep_ns = needs_fast_wake ? 250000ull : 2000000ull;
          continue;
       }
 
-      if (needs_fast_spin) {
-         if (!spin_start_ns) {
-            now = os_time_get_nano();
-            spin_start_ns = now;
-            spin_iter = 0;
-         } else if ((++spin_iter & 15u) == 0) {
-            now = os_time_get_nano();
-         }
-
-         if (now && now - spin_start_ns < 200000ull) {
-#if defined(__aarch64__)
-            __asm__ volatile("yield" ::: "memory");
-#else
-            thrd_yield();
-#endif
-            continue;
-         }
-      }
-
-      /* Long-running, host-blocked, or no-waiter stream: sleep on condvar so
-       * we don't burn a big CPU core or thrash seqno_map cachelines while the
-       * app thread submits frames.  Waiters or teardown wake us immediately. */
+      /* Sleep cleanly on condvar with progressive backoff instead of 2000Hz
+       * busy polling or 200us yield spin. Waiters, new urgent commits,
+       * and device teardown wake us immediately via timeline_watch_cond. */
       mtx_lock(&dev->kbase.timeline_watch_lock);
-      if (p_atomic_read(&dev->kbase.timeline_watch_gen) != seen_gen &&
-          needs_fast_spin) {
-         spin_start_ns = 0;
-         sleep_ns = 50000ull;
-         spin_iter = 0;
+      if (p_atomic_read(&dev->kbase.timeline_watch_gen) != seen_gen) {
+         sleep_ns = 250000ull;
       } else if (!dev->kbase.timeline_watch_stop) {
-         uint64_t wait_dur = needs_fast_spin ? sleep_ns : 500000ull;
-         now = os_time_get_nano();
-         uint64_t wakeup_ns = now + wait_dur;
+         uint64_t min_wait = needs_fast_wake ? 250000ull : 2000000ull;
+         uint64_t max_wait = needs_fast_wake ? 2000000ull : 16000000ull;
+         if (sleep_ns < min_wait)
+            sleep_ns = min_wait;
+         else if (sleep_ns > max_wait)
+            sleep_ns = max_wait;
+         uint64_t wakeup_ns = (uint64_t)os_time_get_nano() + sleep_ns;
          struct timespec abs_ts;
          timespec_from_nsec(&abs_ts, wakeup_ns);
          u_cnd_monotonic_timedwait(&dev->kbase.timeline_watch_cond,
                                    &dev->kbase.timeline_watch_lock, &abs_ts);
-         if (needs_fast_spin && sleep_ns < 100000ull)
-            sleep_ns = MIN2(sleep_ns * 2, 100000ull);
-         now = os_time_get_nano();
+         if (sleep_ns < max_wait)
+            sleep_ns = MIN2(sleep_ns * 2, max_wait);
       }
       mtx_unlock(&dev->kbase.timeline_watch_lock);
    }
@@ -984,7 +982,7 @@ panvk_kbase_timeline_commit_signal(struct panvk_kbase_timeline_signal *signal,
    watch->sync = timeline;
    watch->count = count;
    watch->value = signal->value;
-   watch->last_rekick_ns = os_time_get_nano();
+   watch->last_rekick_ticks = 0;
    watch->result = VK_SUCCESS;
    for (uint32_t i = 0; i < count; i++) {
       watch->queues[i] = queues[i];
