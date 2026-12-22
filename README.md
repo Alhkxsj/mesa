@@ -102,6 +102,7 @@ Full documentation (English and 中文) is in [docs/panvk-kbase/README.md](docs/
 - [Status](docs/panvk-kbase/STATUS.md) — current release, validation results and open gaps
 - [Changelog](docs/panvk-kbase/CHANGELOG.md) — release history and driver hash chain
 - [Roadmap](docs/panvk-kbase/ROADMAP.md) — open work and differences from upstream Mesa
+- [Clean-room backlog](docs/panvk-kbase/CLEANROOM-BACKLOG.md) — KRAID/kbase optimization tasks, priorities and A/B protocol
 - [Termux](docs/panvk-kbase/TERMUX.md) — Termux installation, OpenGL and build notes
 - [Licensing](docs/panvk-kbase/LICENSING.md) — MIT licensing, SPDX headers and third-party dependencies
 

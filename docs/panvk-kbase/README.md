@@ -31,6 +31,7 @@ The documents describe the current release (`kbase-20261208`, 2026-12-18) unless
 |---|---|---|
 | [CHANGELOG.md](CHANGELOG.md) | EN / [中文](CHANGELOG.zh-CN.md) | Release history and driver hash chain |
 | [ROADMAP.md](ROADMAP.md) | EN / [中文](ROADMAP.zh-CN.md) | Open work items and differences from upstream Mesa |
+| [CLEANROOM-BACKLOG.md](CLEANROOM-BACKLOG.md) | EN / [中文](CLEANROOM-BACKLOG.zh-CN.md) | Clean-room KRAID/kbase optimization tasks, priorities, acceptance criteria and A/B protocol |
 | [LICENSING.md](LICENSING.md) | EN / 中文 | MIT licensing, SPDX headers and third-party dependencies |
 
 ## Related repositories

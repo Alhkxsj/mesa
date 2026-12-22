@@ -112,6 +112,7 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 |---|---|
 | [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 发布历史与驱动哈希链 |
 | [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 待办事项和与上游 Mesa 的差异 |
+| [CLEANROOM-BACKLOG.zh-CN.md](CLEANROOM-BACKLOG.zh-CN.md) | Clean-room 优化清单：KRAID、kbase、命令录制、优先级、验收标准和 A/B 规范 |
 | [LICENSING.md](LICENSING.md) | MIT 许可证、SPDX 文件头和第三方依赖 |
 
 相关仓库：[Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation)（真机验收、光线追踪、DVFS 和 VVL 测试套件）。
