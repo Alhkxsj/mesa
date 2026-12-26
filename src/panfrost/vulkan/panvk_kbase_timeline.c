@@ -92,8 +92,14 @@ timeline_read_payload(struct panvk_kbase_timeline_sync *timeline,
    if (!timeline->payload_bo || !timeline->payload_bo->addr.host)
       return VK_ERROR_DEVICE_LOST;
 
-   if (!timeline->payload_bo->bo ||
-       !(timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+   const bool is_virtio =
+      kbase_kmod_dev_virtio(timeline->dev->kmod.dev) != NULL;
+   if (is_virtio) {
+      if (kbase_kmod_bo_sync(timeline->payload_bo->bo, 0, 16,
+                             PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE))
+         return VK_ERROR_DEVICE_LOST;
+   } else if (!timeline->payload_bo->bo ||
+              !(timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
 #if defined(__aarch64__)
       if (!(timeline->dev->kmod.dev->flags &
             PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL)) {
@@ -485,11 +491,34 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
          wfe_disabled = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
          p_atomic_set(&wfe_disabled_cached, wfe_disabled);
       }
+      const bool is_virtio_wfe =
+         kbase_kmod_dev_virtio(timeline->dev->kmod.dev) != NULL;
       const bool use_wfe =
-         !wfe_disabled && timeline->payload_bo && timeline->payload_bo->bo &&
+         !is_virtio_wfe && !wfe_disabled && timeline->payload_bo &&
+         timeline->payload_bo->bo &&
          (timeline->payload_bo->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT);
       const void *payload_host = timeline->payload_bo ? timeline->payload_bo->addr.host : NULL;
       mtx_unlock(&timeline->mutex);
+      if (is_virtio_wfe) {
+         /* On virtio-kbase, timeline_read_payload() performs a synchronous
+          * EVENT_IO VM-exit; do one fast check and immediately hand off to
+          * the event-driven Host KCPU sync_file watcher instead of spinning. */
+         read_result = timeline_read_payload(timeline, &payload);
+         if (read_result != VK_SUCCESS)
+            return read_result;
+         if (payload >= value) {
+            mtx_lock(&timeline->mutex);
+            if (payload > timeline->current_value) {
+               timeline->current_value = payload;
+               timeline_wake_waiters_locked(timeline);
+            }
+            VkResult res = timeline->error != VK_SUCCESS ? timeline->error :
+                                                           VK_SUCCESS;
+            mtx_unlock(&timeline->mutex);
+            return res;
+         }
+         goto virtio_after_spin;
+      }
       uint64_t spin_start = os_time_get_nano();
       uint64_t spin_budget_ns = use_wfe ? 2000000ull : 150000ull;
       uint64_t spin_limit = spin_start + spin_budget_ns;
@@ -567,6 +596,7 @@ timeline_wait(struct vk_device *device, struct vk_sync *sync,
             now = os_time_get_nano();
       }
 #endif
+   virtio_after_spin:
       mtx_lock(&timeline->mutex);
       if (timeline->error != VK_SUCCESS) {
          VkResult res = timeline->error;
@@ -793,9 +823,11 @@ timeline_watcher_main(void *data)
    list_inithead(&pending);
    list_inithead(&done);
 
+   const bool is_virtio =
+      kbase_kmod_dev_virtio(dev->kmod.dev) != NULL;
    uint64_t seen_gen = 0;
    uint64_t spin_start_ns = 0;
-   uint64_t sleep_ns = 50000ull;
+   uint64_t sleep_ns = is_virtio ? 250000ull : 50000ull;
    uint64_t now = 0;
    uint32_t spin_iter = 0;
 
@@ -835,11 +867,24 @@ timeline_watcher_main(void *data)
       list_for_each_entry_safe(struct panvk_kbase_timeline_watch, watch,
                                &pending, link) {
          uint64_t timeout = 0;
-         /* Preserve kbase_csf_wait's 500ms stalled-kick recovery safety net. */
-         if (now && watch->last_rekick_ns &&
+         /* Preserve kbase_csf_wait's 500ms stalled-kick recovery safety net on
+          * native kbase; on virtio-kbase, short timeouts must not arm Host KCPU
+          * fences repeatedly. */
+         if (!is_virtio && now && watch->last_rekick_ns &&
              now - watch->last_rekick_ns >= 500000000ull) {
             timeout = now + 1000000ull;
             watch->last_rekick_ns = now;
+         } else if (is_virtio &&
+                    (p_atomic_read(&watch->sync->waiter_count) > 0 ||
+                     p_atomic_read(&watch->sync->has_gpu_wait)) &&
+                    pending.next == &watch->link &&
+                    pending.prev == &watch->link) {
+            /* Single active waited watch on virtio-kbase: use event-driven
+             * Host KCPU sync_file fence (5 ms chunk) instead of 250 us
+             * timer-slack polling. */
+            uint64_t tnow = os_time_get_nano();
+            if (tnow)
+               timeout = tnow + 5000000ull;
          }
          int ret = kbase_csf_wait(watch->queues, watch->count, watch->targets,
                                   timeout);
@@ -874,7 +919,7 @@ timeline_watcher_main(void *data)
          continue;
       }
 
-      if (needs_fast_spin) {
+      if (needs_fast_spin && !is_virtio) {
          if (!spin_start_ns) {
             now = os_time_get_nano();
             spin_start_ns = now;
@@ -903,7 +948,9 @@ timeline_watcher_main(void *data)
          sleep_ns = 50000ull;
          spin_iter = 0;
       } else if (!dev->kbase.timeline_watch_stop) {
-         uint64_t wait_dur = needs_fast_spin ? sleep_ns : 500000ull;
+         uint64_t wait_dur = needs_fast_spin
+            ? (is_virtio ? 250000ull : sleep_ns)
+            : 500000ull;
          now = os_time_get_nano();
          uint64_t wakeup_ns = now + wait_dur;
          struct timespec abs_ts;

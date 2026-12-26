@@ -306,6 +306,14 @@ panvk_kbase_csf_encode(const struct panvk_kbase_csf_encode_info *info,
                        cs_defer(0, info->deferred_slot));
          cs_wait_slot(&b, info->deferred_slot);
       }
+      if (info->post_clean_timeline_l2) {
+         cs_move32_to(&b, val32, 0);
+         cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                         MALI_CS_FLUSH_MODE_NONE,
+                         MALI_CS_OTHER_FLUSH_MODE_NONE, val32,
+                         cs_defer(0, info->flush_slot));
+         cs_wait_slot(&b, info->flush_slot);
+      }
    }
 
    kbase_move64_to(&b, addr64, info->seqno_address);

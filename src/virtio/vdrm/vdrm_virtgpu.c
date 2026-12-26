@@ -78,6 +78,8 @@ virtgpu_flush_locked(struct vdrm_device *vdev, uintptr_t *fencep)
 
    simple_mtx_assert_locked(&vdev->eb_lock);
 
+   if (__atomic_load_n(&vdev->transport_failed, __ATOMIC_ACQUIRE))
+      return -EIO;
    if (!vdev->reqbuf_len)
       return 0;
 
@@ -85,11 +87,15 @@ virtgpu_flush_locked(struct vdrm_device *vdev, uintptr_t *fencep)
       .needs_out_fence_fd = !!fencep,
    };
    ret = virtgpu_execbuf_locked(vdev, &p, vdev->reqbuf, vdev->reqbuf_len);
-   if (ret)
+   if (ret && !vdev->context_status)
       return ret;
 
    vdev->reqbuf_len = 0;
    vdev->reqbuf_cnt = 0;
+   if (ret) {
+      __atomic_store_n(&vdev->transport_failed, true, __ATOMIC_RELEASE);
+      return ret;
+   }
 
    if (fencep)
       *fencep = p.fence_fd;
@@ -102,7 +108,9 @@ virtgpu_wait_fence(struct vdrm_device *vdev, uintptr_t fence)
 {
    int fence_fd = fence;
 
-   sync_wait(fence_fd, -1);
+   int ret = sync_wait(fence_fd, vdev->context_status ? 5000 : -1);
+   if (ret && vdev->context_status)
+      __atomic_store_n(&vdev->transport_failed, true, __ATOMIC_RELEASE);
    close(fence_fd);
 }
 
@@ -256,13 +264,11 @@ virtgpu_bo_close(struct vdrm_device *vdev, uint32_t handle)
    /* Flush any buffered commands first, so the detach_resource doesn't
     * overtake any buffered ccmd which references the resource:
     */
-   if (vdev->reqbuf_len) {
-      simple_mtx_lock(&vdev->eb_lock);
-      virtgpu_flush_locked(vdev, NULL);
-      simple_mtx_unlock(&vdev->eb_lock);
-   }
-
-   gem_close(to_virtgpu_device(vdev), handle);
+   simple_mtx_lock(&vdev->eb_lock);
+   int ret = virtgpu_flush_locked(vdev, NULL);
+   if (!ret || !vdev->context_status)
+      gem_close(to_virtgpu_device(vdev), handle);
+   simple_mtx_unlock(&vdev->eb_lock);
 }
 
 static void
@@ -346,6 +352,13 @@ init_shmem(struct virtgpu_device *vgdev)
    }
 
    uint32_t offset = vdev->shmem->rsp_mem_offset;
+   if (offset < sizeof(*vdev->shmem) || offset > args.size || (offset & 7)) {
+      munmap(vdev->shmem, args.size);
+      gem_close(vgdev, vgdev->shmem_handle);
+      vgdev->shmem_handle = 0;
+      vdev->shmem = NULL;
+      return -EPROTO;
+   }
    vdev->rsp_mem_len = args.size - offset;
    vdev->rsp_mem = &((uint8_t *)vdev->shmem)[offset];
 

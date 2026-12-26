@@ -18,6 +18,9 @@
 #include "panvk_android.h"
 #include "panvk_bc_emu.h"
 #include "panvk_device.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_kmod.h"
+#endif
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -366,6 +369,16 @@ panvk_image_get_mod(struct panvk_image *image,
    if (iusage.legacy_scanout)
       return DRM_FORMAT_MOD_LINEAR;
 
+   /* On virtio-kbase, external dma-buf images created without explicit
+    * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT (e.g. Zink GBM scanout when
+    * virtio-gpu KMS has no IN_FORMATS modifiers) must be LINEAR so Host
+    * scanout reads linear pixels rather than AFBC/U-interleaved tiles. */
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(image->vk.base.device->physical);
+   if (image->vk.external_handle_types &&
+       panvk_physical_device_uses_virtio_kbase(phys_dev))
+      return DRM_FORMAT_MOD_LINEAR;
+
    /* Without external dependencies, pick the best modifier that supports the image. */
    return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
 }
@@ -433,6 +446,10 @@ panvk_should_checksum(struct panvk_image *image,
     * tracking knowing about it. */
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+   if (image->vk.external_handle_types &&
+       panvk_physical_device_uses_virtio_kbase(
+          to_panvk_physical_device(image->vk.base.device->physical)))
+      return false;
    if ((image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
         image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR) &&
        !wsi_info)
@@ -1515,6 +1532,31 @@ panvk_image_bind(struct panvk_device *dev,
    if (!!(image->vk.create_flags &
           VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT))
       bind_ms_images(dev, bind_info);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (image->vk.external_handle_types && mem->bo &&
+       drm_is_afbc(image->vk.drm_format_mod) &&
+       panvk_physical_device_uses_virtio_kbase(
+          to_panvk_physical_device(dev->vk.physical))) {
+      uint32_t fourcc = 0;
+      switch (image->vk.format) {
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB:
+         fourcc = DRM_FORMAT_ARGB8888;
+         break;
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB:
+         fourcc = DRM_FORMAT_ABGR8888;
+         break;
+      default:
+         break;
+      }
+      uint32_t stride = image->vk.extent.width * 4u;
+      (void)kbase_kmod_bind_scanout(mem->bo, image->vk.extent.width,
+                                    image->vk.extent.height, stride, fourcc,
+                                    image->vk.drm_format_mod);
+   }
+#endif
 
    return VK_SUCCESS;
 }

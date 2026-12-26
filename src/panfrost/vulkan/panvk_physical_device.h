@@ -64,14 +64,14 @@ struct panvk_physical_device {
    uint8_t cache_uuid[VK_UUID_SIZE];
 
    struct {
-      VkMemoryHeap heaps[1];
+      VkMemoryHeap heaps[2];
       uint32_t heap_count;
 
       VkMemoryType types[4];
       uint32_t type_count;
 
       uint64_t max_supported_va;
-      alignas(8) uint64_t heap_used;
+      alignas(8) uint64_t heap_used[2];
    } memory;
 
    struct vk_sync_type drm_syncobj_type;
@@ -106,6 +106,18 @@ panvk_physical_device_uses_kbase(const struct panvk_physical_device *device)
 #endif
 }
 
+static inline bool
+panvk_physical_device_uses_virtio_kbase(
+   const struct panvk_physical_device *device)
+{
+#ifdef HAVE_PAN_KMOD_KBASE
+   return panvk_physical_device_uses_kbase(device) &&
+          kbase_kmod_dev_virtio(device->kmod.dev) != NULL;
+#else
+   return false;
+#endif
+}
+
 float panvk_get_gpu_system_timestamp_period(
    const struct panvk_physical_device *device);
 
@@ -117,7 +129,7 @@ VkResult panvk_physical_device_init_kbase(struct panvk_physical_device *device,
                                           struct panvk_instance *instance,
                                           const char *path);
 
-extern alignas(8) uint64_t panvk_process_heap_used;
+extern alignas(8) uint64_t panvk_process_heap_used[2];
 
 void panvk_physical_device_finish(struct panvk_physical_device *device);
 

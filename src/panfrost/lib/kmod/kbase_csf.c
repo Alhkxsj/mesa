@@ -26,6 +26,9 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
+#ifdef HAVE_KBASE_VDRM
+#include "virtio/kbase_virtio.h"
+#endif
 
 #define CSF_PAGE_SIZE 4096u
 #define CSF_MAX_GROUPS 256u
@@ -62,12 +65,19 @@ struct kbase_csf_group {
    atomic_uint refs;
    uint32_t stream_count;
    uint8_t handle;
+#ifdef HAVE_KBASE_VDRM
+   uint32_t virtio_csg_id;
+#endif
 };
 
 struct kbase_csf_queue {
    atomic_uint refs;
    atomic_bool cancelled;
    struct kbase_csf_context *ctx;
+#ifdef HAVE_KBASE_VDRM
+   uint32_t virtio_queue_id;
+   uint32_t virtio_owned_csg_id;
+#endif
    /* Shared group this queue is bound to, or NULL when the queue owns its
     * own group (group_valid/group_handle below). */
    struct kbase_csf_group *group;
@@ -122,6 +132,13 @@ csf_ioctl(struct kbase_csf_context *ctx, unsigned long request, void *arg)
 int
 kbase_csf_event_signal(struct kbase_csf_context *ctx)
 {
+#ifdef HAVE_KBASE_VDRM
+   if (ctx && ctx->dev) {
+      struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+      if (vdev)
+         return kbase_virtio_event_signal(vdev);
+   }
+#endif
    return csf_ioctl(ctx, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL);
 }
 
@@ -173,6 +190,21 @@ kbase_csf_context_create(struct pan_kmod_dev *dev)
    ctx->vm = pan_kmod_vm_create(dev, PAN_KMOD_VM_FLAG_AUTO_VA, 0, 0);
    if (!ctx->vm)
       goto fail;
+
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(dev);
+   if (vdev) {
+      ctx->caps = (struct kbase_csf_caps){
+         .version = vdev->csf_version,
+         .features = vdev->csf_features,
+         .group_count = vdev->csf_group_count,
+         .streams_per_group = vdev->csf_streams_per_group,
+         .stream_features = vdev->csf_stream_features,
+         .instr_features = vdev->csf_instr_features,
+      };
+      return ctx;
+   }
+#endif
 
    union kbase_ioctl_cs_get_glb_iface req = {0};
    if (csf_ioctl(ctx, KBASE_IOCTL_CS_GET_GLB_IFACE, &req))
@@ -296,6 +328,13 @@ kbase_csf_context_caps(struct kbase_csf_context *ctx)
 uint32_t
 kbase_csf_context_flush_id(struct kbase_csf_context *ctx)
 {
+#ifdef HAVE_KBASE_VDRM
+   if (ctx && ctx->dev) {
+      struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+      if (vdev)
+         return 0;
+   }
+#endif
    return ctx && ctx->reg_page ?
       *(volatile uint32_t *)((uint8_t *)ctx->reg_page + CS_USER_REG_LATEST_FLUSH) : 0;
 }
@@ -356,6 +395,10 @@ kbase_csf_context_status_fast(struct kbase_csf_context *ctx)
       errno = EIO;
       return -1;
    }
+#ifdef HAVE_KBASE_VDRM
+   if (kbase_kmod_dev_virtio(ctx->dev))
+      return kbase_csf_context_status(ctx);
+#endif
    uint64_t now = monotonic_ns();
    uint64_t last = atomic_load_explicit(&ctx->last_status_poll_ns,
                                         memory_order_relaxed);
@@ -380,6 +423,17 @@ kbase_csf_context_status(struct kbase_csf_context *ctx)
       errno = EIO;
       return -1;
    }
+
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      if (kbase_virtio_context_status(vdev)) {
+         ctx_mark_lost(ctx);
+         return -1;
+      }
+      return 0;
+   }
+#endif
 
    if (mtx_trylock(&ctx->reader_lock) != thrd_success)
       return 0;
@@ -481,6 +535,37 @@ kbase_csf_queue_stop(struct kbase_csf_queue *queue)
    }
    struct kbase_csf_context *ctx = queue->ctx;
    mtx_lock(&ctx->lock);
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      kbase_csf_queue_cancel(queue);
+      /* Tear down in strict Host order: queue -> owned CSG -> shared group. */
+      if (queue->virtio_queue_id) {
+         if (kbase_virtio_queue_destroy(vdev, queue->virtio_queue_id))
+            goto virtio_stop_failed;
+         queue->virtio_queue_id = 0;
+      }
+      if (queue->virtio_owned_csg_id) {
+         if (kbase_virtio_csg_destroy(vdev, queue->virtio_owned_csg_id))
+            goto virtio_stop_failed;
+         queue->virtio_owned_csg_id = 0;
+      }
+      if (queue->group) {
+         struct kbase_csf_group *group = queue->group;
+         queue->group = NULL;
+         group_unref_locked(group);
+      }
+      mtx_unlock(&ctx->lock);
+      return 0;
+
+virtio_stop_failed:
+      queue->quarantined = 1;
+      ctx_mark_lost(ctx);
+      mtx_unlock(&ctx->lock);
+      errno = EIO;
+      return -1;
+   }
+#endif
    if (!queue->queue_registered && !queue->group_valid && !queue->user_io &&
        !queue->group) {
       mtx_unlock(&ctx->lock);
@@ -722,6 +807,25 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
    group->ctx = ctx;
    group->stream_count = stream_count;
 
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      uint64_t core_mask = ctx->dev->props.shader_present;
+      uint8_t core_max = (uint8_t)util_bitcount64(core_mask);
+      uint8_t csi_handlers = tiler_oom_handler ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG : 0;
+      if (kbase_virtio_csg_create(vdev, 1, core_mask, core_mask,
+                                  (uint8_t)stream_count, priority,
+                                  1, core_max, core_max, csi_handlers, dvs_buf,
+                                  &group->virtio_csg_id, NULL) < 0) {
+         int error = errno;
+         free(group);
+         errno = error;
+         return NULL;
+      }
+      return group;
+   }
+#endif
+
    if (kbase_csg_create(ctx, stream_count, priority, tiler_oom_handler,
                         dvs_buf, false, &group->handle)) {
       int error = errno;
@@ -737,6 +841,15 @@ static void
 group_release_locked(struct kbase_csf_group *group)
 {
    struct kbase_csf_context *ctx = group->ctx;
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      if (group->virtio_csg_id && kbase_virtio_csg_destroy(vdev, group->virtio_csg_id))
+         ctx_mark_lost(ctx);
+      free(group);
+      return;
+   }
+#endif
    struct kbase_ioctl_cs_queue_group_term term = {
       .group_handle = group->handle,
    };
@@ -787,6 +900,31 @@ queue_create_common(struct kbase_csf_context *ctx,
    atomic_init(&queue->published_target, 0);
    queue->ctx = ctx;
    kbase_csf_context_ref(ctx);
+
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      uint32_t csg_id = 0;
+      if (group) {
+         queue->group = group;
+         csg_id = group->virtio_csg_id;
+         atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
+      } else {
+         uint64_t core_mask = ctx->dev->props.shader_present;
+         uint8_t core_max = (uint8_t)util_bitcount64(core_mask);
+         if (kbase_virtio_csg_create(vdev, 1, core_mask, core_mask,
+                                     1, priority, 1, core_max, core_max, 0, 0,
+                                     &queue->virtio_owned_csg_id, NULL) < 0)
+            goto fail;
+         csg_id = queue->virtio_owned_csg_id;
+      }
+      if (kbase_virtio_queue_create(vdev, csg_id, csi_index, ring_size, priority,
+                                    &queue->virtio_queue_id,
+                                    &queue->ring_va, &queue->seqno_va) < 0)
+         goto fail;
+      return queue;
+   }
+#endif
 
    const uint32_t io_coh =
       ctx->dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_IO_COHERENT;
@@ -1327,11 +1465,25 @@ read_seqno_pair(struct kbase_csf_queue *q, uint64_t *seqno_out,
 bool
 kbase_csf_queue_is_busy(struct kbase_csf_queue *queue)
 {
-   if (!queue || !queue->seqno_map || !queue->seqno)
+   if (!queue)
       return false;
    uint64_t target =
       atomic_load_explicit(&queue->published_target, memory_order_acquire);
    if (target == 0)
+      return false;
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(queue->ctx->dev);
+   if (vdev) {
+      mtx_lock(&queue->ctx->lock);
+      bool busy = queue_check_live(queue) || !queue->virtio_queue_id ||
+                  kbase_virtio_context_status(vdev) ||
+                  kbase_virtio_queue_completed(vdev, queue->virtio_queue_id) <
+                     atomic_load_explicit(&queue->published_target, memory_order_acquire);
+      mtx_unlock(&queue->ctx->lock);
+      return busy;
+   }
+#endif
+   if (!queue->seqno_map || !queue->seqno)
       return false;
    uint64_t seqno = 0;
    uint32_t error = 0;
@@ -1530,6 +1682,55 @@ kbase_csf_submit(const struct kbase_csf_submit_entry *entries, uint32_t count)
    if (validate_queues(queues, count, &ctx))
       return -1;
 
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      struct vkbase_csf_submit_entry ventries[CSF_MAX_PUBLISH];
+      const void *commands[CSF_MAX_PUBLISH];
+      uint32_t off = 0;
+      mtx_lock(&ctx->lock);
+      for (uint32_t i = 0; i < count; i++) {
+         if (queue_check_live(queues[i])) {
+            mtx_unlock(&ctx->lock);
+            return -1;
+         }
+         if (!entries[i].commands || !entries[i].size || (entries[i].size & 7) ||
+             entries[i].size > 65536 || !entries[i].target) {
+            mtx_unlock(&ctx->lock);
+            errno = EINVAL;
+            return -1;
+         }
+         if (!queues[i]->virtio_queue_id ||
+             entries[i].target != queues[i]->prepared_target + 1) {
+            mtx_unlock(&ctx->lock);
+            errno = EIO;
+            return -1;
+         }
+         ventries[i] = (struct vkbase_csf_submit_entry){
+            .queue_id = queues[i]->virtio_queue_id,
+            .cmd_offset = off,
+            .cmd_size = entries[i].size,
+            .target_seqno = entries[i].target,
+         };
+         commands[i] = entries[i].commands;
+         off += entries[i].size;
+      }
+      int ret = kbase_virtio_csf_submit(vdev, ventries, count, commands,
+                                        off, false, NULL);
+      if (ret == 0) {
+         for (uint32_t i = 0; i < count; i++) {
+            entries[i].queue->prepared_target = entries[i].target;
+            atomic_store_explicit(&entries[i].queue->published_target,
+                                  entries[i].target, memory_order_release);
+         }
+      }
+      if (ret && errno != EAGAIN)
+         ctx_mark_lost(ctx);
+      mtx_unlock(&ctx->lock);
+      return ret;
+   }
+#endif
+
    mtx_lock(&ctx->lock);
    for (uint32_t i = 0; i < count; i++) {
       old_insert[i] = queues[i]->prepared_insert;
@@ -1636,6 +1837,36 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       errno = EINVAL;
       return -1;
    }
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(ctx->dev);
+   if (vdev) {
+      for (uint32_t i = 0; i < count; i++) {
+         if (!queues[i] || queues[i]->ctx != ctx) {
+            errno = EINVAL;
+            return -1;
+         }
+         mtx_lock(&ctx->lock);
+         int ret = queue_check_live(queues[i]);
+         if (!ret && targets[i] > atomic_load_explicit(&queues[i]->published_target,
+                                                       memory_order_acquire)) {
+            errno = EINVAL;
+            ret = -1;
+         }
+         if (!ret && targets[i]) {
+            uint64_t now = monotonic_ns();
+            ret = kbase_virtio_queue_wait(vdev, queues[i]->virtio_queue_id, targets[i],
+                                          abs_timeout_ns > now ? abs_timeout_ns - now : 0,
+                                          NULL, &ctx->lock);
+            if (!ret)
+               ret = queue_check_live(queues[i]);
+         }
+         mtx_unlock(&ctx->lock);
+         if (ret)
+            return errno == ETIMEDOUT ? 0 : -1;
+      }
+      return 1;
+   }
+#endif
    for (uint32_t i = 0; i < count; i++) {
       if (!queues[i] || queues[i]->ctx != ctx) {
          errno = EINVAL;
@@ -2035,6 +2266,12 @@ kbase_csf_kcpu_create(struct kbase_csf_context *ctx)
       errno = EINVAL;
       return NULL;
    }
+#ifdef HAVE_KBASE_VDRM
+   if (kbase_kmod_dev_virtio(ctx->dev)) {
+      errno = ENOTSUP;
+      return NULL;
+   }
+#endif
 
    struct kbase_csf_kcpu *kcpu = calloc(1, sizeof(*kcpu));
    if (!kcpu)

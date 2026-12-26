@@ -415,8 +415,8 @@ foreach panfrost_kmd : panfrost_kmds
   pre_args += '-DHAVE_PAN_KMOD_@0@'.format(panfrost_kmd.to_upper())
 endforeach
 
-if with_panfrost_vdrm and not (panfrost_kmds.contains('panfrost') or panfrost_kmds.contains('panthor'))
-  error('panfrost-virtio requires panfrost or panthor in panfrost-kmds')
+if with_panfrost_vdrm and not (panfrost_kmds.contains('panfrost') or panfrost_kmds.contains('panthor') or panfrost_kmds.contains('kbase'))
+  error('panfrost-virtio requires panfrost, panthor, or kbase in panfrost-kmds')
 endif
 
 # needed in the loader

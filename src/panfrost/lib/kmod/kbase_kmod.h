@@ -48,4 +48,20 @@ int kbase_kmod_alias_destroy(struct kbase_kmod_alias *alias);
 uint64_t kbase_kmod_alias_gpu_va(struct kbase_kmod_alias *alias);
 bool kbase_kmod_alias_cleanup_uncertain(const struct pan_kmod_dev *dev);
 
+struct kbase_virtio_dev;
+struct kbase_virtio_dev *kbase_kmod_dev_virtio(const struct pan_kmod_dev *dev);
+uint64_t kbase_kmod_dev_virtio_arena_size(const struct pan_kmod_dev *dev);
+uint64_t kbase_kmod_dev_virtio_vram_size(const struct pan_kmod_dev *dev);
+int kbase_kmod_get_timestamp(const struct pan_kmod_dev *dev,
+                             uint64_t *timestamp);
+int kbase_kmod_export_sync_file(const struct pan_kmod_dev *dev,
+                                const uint64_t *seqno_vas,
+                                const uint64_t *targets,
+                                uint32_t count,
+                                int *out_fence_fd);
+int kbase_kmod_bind_scanout(struct pan_kmod_bo *bo,
+                            uint32_t width, uint32_t height,
+                            uint32_t stride, uint32_t fourcc,
+                            uint64_t modifier);
+
 #endif

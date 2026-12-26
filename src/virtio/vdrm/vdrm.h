@@ -56,6 +56,9 @@ struct vdrm_device {
 
    bool supports_cross_device;
    struct vdrm_shmem *shmem;
+   /* Optional terminal error word in the backend-specific shmem header. */
+   const uint32_t *context_status;
+   bool transport_failed;
    uint8_t *rsp_mem;
    uint32_t rsp_mem_len;
    uint32_t next_rsp_off;

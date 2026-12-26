@@ -450,12 +450,8 @@ panvk_device_get_timestamp(struct vk_device *vk_dev, uint64_t *timestamp)
 #ifdef HAVE_PAN_KMOD_KBASE
    struct panvk_device *dev = to_panvk_device(vk_dev);
    if (panvk_device_uses_kbase(dev)) {
-      union kbase_ioctl_get_cpu_gpu_timeinfo ti = {
-         .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
-      };
-      if (ioctl(dev->kmod.dev->fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &ti) != 0)
+      if (kbase_kmod_get_timestamp(dev->kmod.dev, timestamp) != 0)
          return VK_ERROR_DEVICE_LOST;
-      *timestamp = ti.out.timestamp;
       return VK_SUCCESS;
    }
 #endif

@@ -99,6 +99,22 @@ panvk_kbase_sync_export_sync_file_kcpu(
    if (!dev->kbase.ctx || !device->sync || !device->sync->finalize)
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
+   if (kbase_kmod_dev_virtio(dev->kmod.dev) != NULL) {
+      uint64_t addrs[16];
+      uint64_t vals[16];
+      if (wait_count > ARRAY_SIZE(addrs))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      for (uint32_t i = 0; i < wait_count; i++) {
+         addrs[i] = waits[i].address;
+         vals[i] = waits[i].value;
+      }
+      int fd = -1;
+      if (kbase_kmod_export_sync_file(dev->kmod.dev, addrs, vals, wait_count, &fd) < 0)
+         return panvk_kbase_sync_file_kcpu_error();
+      *sync_file = fd;
+      return VK_SUCCESS;
+   }
+
    simple_mtx_lock(&sync_file_devices.lock);
    struct panvk_kbase_sync_file_device *state = sync_file_devices.devices;
    while (state && state->device != device)
@@ -197,6 +213,8 @@ panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device)
     * wait before present. */
    const char *option = getenv("PANVK_KBASE_WSI_KCPU_FENCES");
    const bool force_on = option && !strcmp(option, "1");
+   if (kbase_kmod_dev_virtio(physical_device->kmod.dev))
+      return false;
    return (!option || strcmp(option, "0")) &&
           panvk_physical_device_uses_kbase(physical_device) &&
           panvk_kbase_sync_type.export_sync_file &&
@@ -227,12 +245,20 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 static bool
 panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
 {
+   VK_FROM_HANDLE(panvk_physical_device, phys_dev, pdevice);
    drmDevicePtr device;
    if (drmGetDevice2(fd, 0, &device) != 0)
       return false;
    /* Allow on-device presentation for all devices with bus type PLATFORM.
-    * Other device types such as PCI or USB should use the PRIME blit path. */
+    * When running over virtio-kbase (virtio-gpu-kbase-pci), the Guest DRM
+    * display device is on PCI. */
    bool match = device->bustype == DRM_BUS_PLATFORM;
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (!match && device->bustype == DRM_BUS_PCI &&
+       panvk_physical_device_uses_kbase(phys_dev) &&
+       kbase_kmod_dev_virtio(phys_dev->kmod.dev) != NULL)
+      match = true;
+#endif
 
    drmFreeDevice(&device);
 
@@ -265,8 +291,16 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
       (termux_raw_dri3 ||
        (dri3_option &&
         (!strcmp(dri3_option, "raw") || !strcmp(dri3_option, "termux"))));
+   const bool is_virtio_kbase =
+#ifdef HAVE_PAN_KMOD_KBASE
+      panvk_physical_device_uses_kbase(physical_device) &&
+      kbase_kmod_dev_virtio(physical_device->kmod.dev) != NULL;
+#else
+      false;
+#endif
    const bool kcpu_fences =
-       !sw_device && panvk_wsi_kcpu_fences_enabled(physical_device);
+      !sw_device && !is_virtio_kbase &&
+      panvk_wsi_kcpu_fences_enabled(physical_device);
    const char *idle_fence_option = getenv("PANVK_KBASE_DRI3_IDLE_FENCE");
    const bool no_present_idle_fence =
       !sw_device && !raw_fd_dri3 &&
@@ -312,6 +346,7 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
     * the previous linear-only behaviour on every platform. */
    const char *no_mods = getenv("PANVK_KBASE_WSI_NO_MODIFIERS");
    physical_device->wsi_device.supports_modifiers =
+      !is_virtio_kbase &&
       !(panvk_physical_device_uses_kbase(physical_device) && no_mods &&
         strcmp(no_mods, "0") != 0);
    physical_device->wsi_device.can_present_on_device =

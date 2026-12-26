@@ -26,6 +26,7 @@
 #include "panvk_physical_device.h"
 #include "panvk_wsi.h"
 #ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_kmod.h"
 #include "panvk_kbase_device.h"
 #endif
 
@@ -53,6 +54,13 @@ panvk_per_arch(get_physical_device_extensions)(
          ext->EXT_rgba10x6_formats = false;
       } else if (PAN_ARCH > 13) {
          ext->KHR_fragment_shading_rate = false;
+      }
+      if (panvk_physical_device_uses_virtio_kbase(device)) {
+         /* Heap 0 image BOs are NO_MMAP on virtio-kbase, so host_image_copy
+          * cannot CPU-map them; disable EXT_descriptor_buffer too so Zink
+          * automatically uses the verified lazy descriptor path instead of db. */
+         ext->EXT_host_image_copy = false;
+         ext->EXT_descriptor_buffer = false;
       }
       return;
    }
@@ -346,6 +354,12 @@ panvk_per_arch(get_physical_device_features)(
            instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
           instance->drirc.misc.force_enable_shader_atomics)
          features->vertexPipelineStoresAndAtomics = true;
+      if (panvk_physical_device_uses_virtio_kbase(device)) {
+         features->hostImageCopy = false;
+         features->descriptorBuffer = false;
+         features->descriptorBufferPushDescriptors = false;
+         features->descriptorBufferImageLayoutIgnored = false;
+      }
       return;
    }
 #endif

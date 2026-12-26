@@ -49,6 +49,11 @@ struct panvk_kbase_csf_encode_info {
     * tile-writeback FRAGMENT batches with no shader global stores, atomics,
     * or TLS spills. */
    bool post_clean_skip_lsc;
+   /* When true (non-IO-coherent virtio Arena where timeline payload BOs are
+    * GPU-cached in L2 instead of BASE_MEM_CSF_EVENT uncached/coherent),
+    * clean+invalidate L2 after emitting timeline SYNC_ADD64 signals and before
+    * signalling queue seqno so CPU readback never observes stale DRAM values. */
+   bool post_clean_timeline_l2;
    uint64_t seqno_address;
    /* Waits that gate this stream's work: emitted before the call into the
     * gated stream so the CS blocks on them (the captured vendor ring wait). */

@@ -112,9 +112,16 @@ create_kmod_dev(struct panvk_physical_device *device,
 
 #if defined(HAVE_PAN_KMOD_KBASE)
    if (device->kmod.dev->ops == &kbase_kmod_ops) {
-      pan_kmod_dev_destroy(device->kmod.dev);
-      device->kmod.dev = NULL;
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
+      if (kbase_kmod_dev_virtio(device->kmod.dev)) {
+         struct pan_kmod_dev *kdev = device->kmod.dev;
+         kdev->props.allowed_group_priorities_mask =
+            PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
+            PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
+      } else {
+         pan_kmod_dev_destroy(device->kmod.dev);
+         device->kmod.dev = NULL;
+         return VK_ERROR_INCOMPATIBLE_DRIVER;
+      }
    }
 #endif
 
@@ -249,17 +256,50 @@ get_device_heaps(struct panvk_physical_device *device,
       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
                            &instance->drirc.misc.heap_memory_percent);
 
-   device->memory.heap_count = 1;
-   device->memory.heaps[0] = (VkMemoryHeap){
-      .size = heap_size,
-      .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
-   };
+   const bool is_virtio = panvk_physical_device_uses_virtio_kbase(device);
+   uint64_t arena_size = 0;
+   uint64_t vram_size = 0;
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (is_virtio) {
+      arena_size = kbase_kmod_dev_virtio_arena_size(device->kmod.dev);
+      vram_size = kbase_kmod_dev_virtio_vram_size(device->kmod.dev);
+   }
+#endif
+
+   if (is_virtio && arena_size > 0) {
+      /* On virtio-kbase, split GPU-only Host VRAM (Heap 0, Host Mali
+       * KBASE_IOCTL_MEM_ALLOC in MTK SLC Group 6, optionally capped by Host
+       * vram_size) from the fixed-size Guest/Host shared Arena aperture
+       * (Heap 1, e.g. 256 MiB).  Keeping DEVICE_LOCAL exclusively on Heap 0
+       * makes Zink/Vulkan treat the GPU like discrete VRAM (resizable_bar =
+       * false), routing textures, FBOs, depth buffers, and big buffers off the
+       * shared Arena so desktop + heavy games never hit ENOSPC. */
+      device->memory.heap_count = 2;
+      device->memory.heaps[0] = (VkMemoryHeap){
+         .size = vram_size ? vram_size : MAX2(heap_size, 2ull << 30),
+         .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+      };
+      device->memory.heaps[1] = (VkMemoryHeap){
+         .size = arena_size,
+         .flags = 0,
+      };
+   } else {
+      device->memory.heap_count = 1;
+      device->memory.heaps[0] = (VkMemoryHeap){
+         .size = heap_size,
+         .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+      };
+   }
+
+   const uint32_t hv_heap_idx = (device->memory.heap_count > 1) ? 1u : 0u;
+   const VkMemoryPropertyFlags hv_dev_local =
+      (device->memory.heap_count > 1) ? 0u : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
    device->memory.type_count = 0;
 
-   /* We don't have VRAM, but we expose a device-local only type so we can
-    * prevent imported dma-bufs that come from other drivers/subsystems from
-    * being CPU-mapped.
+   /* We don't have VRAM on native UMA, but we expose a device-local only type
+    * (which maps to Host GPU-only memory on virtio-kbase, and prevents imported
+    * dma-bufs from other subsystems from being CPU-mapped).
     */
    device->memory.types[device->memory.type_count++] = (VkMemoryType) {
       .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -271,21 +311,21 @@ get_device_heaps(struct panvk_physical_device *device,
       /* If the device is coherent, we just have one memory type that's both
        * host-cached and host-coherent. */
       device->memory.types[device->memory.type_count++] = (VkMemoryType) {
-         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         .propertyFlags = hv_dev_local |
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-         .heapIndex = 0,
+         .heapIndex = hv_heap_idx,
       };
    }
 
    assert(device->memory.type_count < ARRAY_SIZE(device->memory.types));
    host_coherent_not_cached_idx = device->memory.type_count;
    device->memory.types[device->memory.type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+      .propertyFlags = hv_dev_local |
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      .heapIndex = 0,
+      .heapIndex = hv_heap_idx,
    };
 
    if (!PANVK_DEBUG(NO_WB_MMAP) &&
@@ -293,10 +333,10 @@ get_device_heaps(struct panvk_physical_device *device,
       assert(device->memory.type_count < ARRAY_SIZE(device->memory.types));
       host_cached_not_coherent_idx = device->memory.type_count;
       device->memory.types[device->memory.type_count++] = (VkMemoryType) {
-         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         .propertyFlags = hv_dev_local |
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-         .heapIndex = 0,
+         .heapIndex = hv_heap_idx,
       };
    }
 
@@ -799,7 +839,7 @@ panvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    return vk_outarray_status(&out);
 }
 
-alignas(8) uint64_t panvk_process_heap_used = 0;
+alignas(8) uint64_t panvk_process_heap_used[2] = {0, 0};
 
 VKAPI_ATTR void VKAPI_CALL
 panvk_GetPhysicalDeviceMemoryProperties2(
@@ -827,31 +867,28 @@ panvk_GetPhysicalDeviceMemoryProperties2(
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
 
-         uint64_t used = p_atomic_read(&panvk_process_heap_used);
-         uint64_t heap_size = physical_device->memory.heaps[0].size;
+         for (unsigned i = 0; i < physical_device->memory.heap_count; i++) {
+            uint64_t used = p_atomic_read(&panvk_process_heap_used[i]);
+            uint64_t heap_size = physical_device->memory.heaps[i].size;
 
-         /* From the Vulkan 1.3.278 spec:
-          *
-          *    "heapUsage is an array of VK_MAX_MEMORY_HEAPS VkDeviceSize
-          *    values in which memory usages are returned, with one element
-          *    for each memory heap. A heap’s usage is an estimate of how
-          *    much memory the process is currently using in that heap."
-          */
-         p->heapUsage[0] = used;
+            p->heapUsage[i] = used;
+            if (i == 0 && !panvk_physical_device_uses_virtio_kbase(physical_device)) {
+               /* Set the budget at 90% of available to avoid thrashing */
+               p->heapBudget[i] = vk_physical_device_heap_budget_from_system(
+                  &physical_device->vk, 0.9f, heap_size, used);
+            } else if (i == 0) {
+               /* Host-backed GPU-only VRAM (Heap 0) is independent of Guest RAM. */
+               uint64_t budget = (heap_size * 90u) / 100u;
+               p->heapBudget[i] = MAX2(budget, 64ull << 20);
+            } else {
+               /* VirtIO-GPU Host-Visible Arena aperture (shared across Guest) */
+               uint64_t budget = (heap_size * 85u) / 100u;
+               p->heapBudget[i] = MAX2(budget, 16ull << 20);
+            }
+         }
 
-         /* Set the budget at 90% of available to avoid thrashing */
-         p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
-            &physical_device->vk, 0.9f, heap_size, used);
-
-         /* From the Vulkan 1.3.278 spec:
-          *
-          *    "The heapBudget and heapUsage values must be zero for array
-          *    elements greater than or equal to
-          *    VkPhysicalDeviceMemoryProperties::memoryHeapCount. The
-          *    heapBudget value must be non-zero for array elements less than
-          *    VkPhysicalDeviceMemoryProperties::memoryHeapCount."
-          */
-         for (unsigned i = 1; i < VK_MAX_MEMORY_HEAPS; i++) {
+         for (unsigned i = physical_device->memory.heap_count;
+              i < VK_MAX_MEMORY_HEAPS; i++) {
             p->heapBudget[i] = 0;
             p->heapUsage[i] = 0;
          }
@@ -1003,6 +1040,7 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
       features |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 
    if (features != 0 &&
+       !panvk_physical_device_uses_virtio_kbase(physical_device) &&
        !(panvk_format_is_bc(format) &&
          panvk_physical_device_emulates_bc(physical_device)))
       features |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
@@ -1202,6 +1240,22 @@ panvk_get_mod_format_caps(const struct panvk_physical_device *pdev,
    return mod_handler->get_format_caps(&pdev->kmod.dev->props, pfmt, mod);
 }
 
+static bool
+panvk_virtio_kbase_mod_supported(uint64_t mod)
+{
+   /* Allow linear + Valhall-standard 16x16 sparse AFBC (with/without YTR),
+    * verified natively supported by both PanVK and Host MT6991 libGLES_mali. */
+   if (mod == DRM_FORMAT_MOD_LINEAR)
+      return true;
+   if (mod == DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                                      AFBC_FORMAT_MOD_SPARSE |
+                                      AFBC_FORMAT_MOD_YTR) ||
+       mod == DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                                      AFBC_FORMAT_MOD_SPARSE))
+      return true;
+   return false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                                          VkFormat format,
@@ -1245,6 +1299,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
 
    PAN_SUPPORTED_MODIFIERS(supported);
+   const bool virtio_kbase =
+      panvk_physical_device_uses_virtio_kbase(physical_device);
    VkDrmFormatModifierPropertiesListEXT *list = vk_find_struct(
       pFormatProperties->pNext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
    if (list) {
@@ -1256,6 +1312,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
           physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
+            if (virtio_kbase && !panvk_virtio_kbase_mod_supported(mod))
+               continue;
             uint32_t caps =
                panvk_get_mod_format_caps(physical_device, pfmt, mod);
 
@@ -1291,6 +1349,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
           physical_device->vk.supported_extensions.EXT_image_drm_format_modifier) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
+            if (virtio_kbase && !panvk_virtio_kbase_mod_supported(mod))
+               continue;
             uint32_t caps =
                panvk_get_mod_format_caps(physical_device, pfmt, mod);
 
@@ -1459,6 +1519,9 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
          vk_find_struct_const(
             info->pNext, PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
       if (!mod_info)
+         goto unsupported;
+      if (panvk_physical_device_uses_virtio_kbase(physical_device) &&
+          !panvk_virtio_kbase_mod_supported(mod_info->drmFormatModifier))
          goto unsupported;
 
       uint32_t caps = panvk_get_mod_format_caps(

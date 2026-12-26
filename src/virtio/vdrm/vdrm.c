@@ -7,6 +7,8 @@
 #include "util/perf/cpu_trace.h"
 
 #include "vdrm.h"
+#include <errno.h>
+#include "util/os_time.h"
 
 struct vdrm_device * vdrm_virtgpu_connect(int fd, uint32_t context_type);
 struct vdrm_device * vdrm_vpipe_connect(uint32_t context_type);
@@ -25,6 +27,8 @@ vdrm_device_connect(int fd, uint32_t context_type)
    if (!vdev)
       return NULL;
 
+   vdev->context_status = NULL;
+   vdev->transport_failed = false;
    simple_mtx_init(&vdev->rsp_lock, mtx_plain);
    simple_mtx_init(&vdev->eb_lock, mtx_plain);
 
@@ -50,7 +54,10 @@ vdrm_bo_create(struct vdrm_device *vdev, size_t size, uint32_t blob_flags,
    /* flush any buffered cmds so they are seen by the host *prior* to
     * the cmds associated with bo creation.
     */
-   vdev->funcs->flush_locked(vdev, NULL);
+   if (vdev->funcs->flush_locked(vdev, NULL)) {
+      simple_mtx_unlock(&vdev->eb_lock);
+      return 0;
+   }
 
    req->seqno = ++vdev->next_seqno;
 
@@ -92,9 +99,13 @@ enqueue_req(struct vdrm_device *vdev, struct vdrm_ccmd_req *req)
 {
    simple_mtx_assert_locked(&vdev->eb_lock);
 
+   if (__atomic_load_n(&vdev->transport_failed, __ATOMIC_ACQUIRE))
+      return -EIO;
+   if (req->len < sizeof(*req) || req->len > sizeof(vdev->reqbuf))
+      return -EMSGSIZE;
    req->seqno = ++vdev->next_seqno;
 
-   if ((vdev->reqbuf_len + req->len) > sizeof(vdev->reqbuf)) {
+   if (vdev->reqbuf_len > sizeof(vdev->reqbuf) - req->len) {
       int ret = vdev->funcs->flush_locked(vdev, NULL);
       if (ret)
          return ret;
@@ -159,6 +170,8 @@ out_unlock:
       MESA_TRACE_SCOPE("vdrm_execbuf sync");
       vdev->funcs->wait_fence(vdev, fence);
       vdrm_host_sync(vdev, req);
+      if (__atomic_load_n(&vdev->transport_failed, __ATOMIC_ACQUIRE))
+         return -EIO;
    }
 
    return 0;
@@ -194,6 +207,22 @@ fence_before(uint32_t a, uint32_t b)
 void
 vdrm_host_sync(struct vdrm_device *vdev, const struct vdrm_ccmd_req *req)
 {
-   while (fence_before(vdev->shmem->seqno, req->seqno))
+   int64_t start = 0;
+   while (fence_before(__atomic_load_n(&vdev->shmem->seqno, __ATOMIC_ACQUIRE),
+                       req->seqno)) {
+      if (vdev->context_status) {
+         if (__atomic_load_n(vdev->context_status, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&vdev->transport_failed, __ATOMIC_ACQUIRE))
+            return;
+         if (!start)
+            start = os_time_get_nano();
+         if (os_time_get_nano() - start > 250000000) {
+            __atomic_store_n(&vdev->transport_failed, true, __ATOMIC_RELEASE);
+            return;
+         }
+         os_time_sleep(50);
+         continue;
+      }
       sched_yield();
+   }
 }

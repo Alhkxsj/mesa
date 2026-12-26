@@ -22,6 +22,10 @@ if with_panfrost_vdrm
   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
   libpankmod_lib_args += '-DHAVE_PANFROST_VDRM'
   libpankmod_lib_link_with += libvdrm
+  if panfrost_kmds.contains('kbase')
+    libpankmod_lib_code += 'virtio/kbase_virtio.c'
+    libpankmod_lib_args += '-DHAVE_KBASE_VDRM'
+  endif
 endif
 
 libpankmod_lib_files = files(libpankmod_lib_code)

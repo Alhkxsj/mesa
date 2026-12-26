@@ -415,19 +415,18 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
    if (!driver_set.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   static struct panvk_opaque_desc oob_attrib_desc;
-   static struct panvk_opaque_desc dummy_sampler_desc;
-   static bool templates_inited = false;
-   if (unlikely(!templates_inited)) {
-      /* Write a specialized AttributeDescriptor and rely on OOB behavior */
-      pan_cast_and_pack(&oob_attrib_desc, ATTRIBUTE, cfg) {
-         cfg.table = 17; /* Invalid table, ensuring OOB access */
-         cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
-      }
-      pan_cast_and_pack(&dummy_sampler_desc, SAMPLER, cfg) {
-         cfg.clamp_integer_array_indices = false;
-      }
-      templates_inited = true;
+   struct mali_attribute_packed oob_attrib_desc;
+   struct mali_sampler_packed dummy_sampler_desc;
+   STATIC_ASSERT(sizeof(oob_attrib_desc) == sizeof(*descs));
+   STATIC_ASSERT(sizeof(dummy_sampler_desc) == sizeof(*descs));
+
+   /* Write a specialized AttributeDescriptor and rely on OOB behavior */
+   pan_pack(&oob_attrib_desc, ATTRIBUTE, cfg) {
+      cfg.table = 17; /* Invalid table, ensuring OOB access */
+      cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
+   }
+   pan_pack(&dummy_sampler_desc, SAMPLER, cfg) {
+      cfg.clamp_integer_array_indices = false;
    }
 
    for (uint32_t r = 0; r < repeat_count; r++) {
@@ -436,12 +435,13 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
             emit_vs_attrib(cmdbuf, i, vb_offset,
                            (struct mali_attribute_packed *)(&descs[i]));
          } else {
-            descs[i] = oob_attrib_desc;
+            memcpy(&descs[i], &oob_attrib_desc, sizeof(oob_attrib_desc));
          }
       }
 
       /* Dummy sampler always comes right after the vertex attribs. */
-      descs[MAX_VS_ATTRIBS] = dummy_sampler_desc;
+      memcpy(&descs[MAX_VS_ATTRIBS], &dummy_sampler_desc,
+             sizeof(dummy_sampler_desc));
 
       panvk_per_arch(cmd_fill_dyn_bufs)(
          desc_state, vs_desc_info,
@@ -4193,16 +4193,17 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       prepare_dcd(cmdbuf, fs, &earlyzs);
 
       result = prepare_ds(cmdbuf, earlyzs);
-      if (result != VK_SUCCESS)
-         return result;
+      if (result == VK_SUCCESS)
+         result = prepare_oq(cmdbuf);
 
-      result = prepare_oq(cmdbuf);
-      if (result != VK_SUCCESS)
-         return result;
-
-      prepare_vp(cmdbuf);
-      prepare_tiler_primitive_size(cmdbuf, draw);
+      if (result == VK_SUCCESS) {
+         prepare_vp(cmdbuf);
+         prepare_tiler_primitive_size(cmdbuf, draw);
+      }
    }
+
+   if (result != VK_SUCCESS)
+      return result;
 
    clear_dirty_after_draw(cmdbuf);
    return VK_SUCCESS;

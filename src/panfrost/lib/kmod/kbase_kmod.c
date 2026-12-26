@@ -22,6 +22,9 @@
 #include "kbase_sync.h"
 #include "pan_kmod_backend.h"
 #include "pan_model.h"
+#ifdef HAVE_KBASE_VDRM
+#include "virtio/kbase_virtio.h"
+#endif
 #include "util/bitscan.h"
 #include "util/cache_ops.h"
 #include "util/list.h"
@@ -65,6 +68,10 @@ struct kbase_kmod_dev {
    bool dma_heap_uncached;
    int dma_heap_fd;
    struct kbase_kmod_bo_cache bo_cache;
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *virtio;
+   struct util_sparse_array prime_to_bo;
+#endif
 };
 
 struct kbase_kmod_heap {
@@ -72,6 +79,9 @@ struct kbase_kmod_heap {
    uint64_t context;
    uint64_t first_chunk;
    struct pan_kmod_bo *buf_desc_bo;
+#ifdef HAVE_KBASE_VDRM
+   uint32_t virtio_heap_id;
+#endif
 };
 
 struct kbase_kmod_alias {
@@ -79,6 +89,10 @@ struct kbase_kmod_alias {
    uint64_t gpu_va;
    size_t size;
    void *mapping;
+#ifdef HAVE_KBASE_VDRM
+   struct pan_kmod_bo *virtio_bo;
+   uint32_t virtio_alias_bo_id;
+#endif
 };
 
 struct kbase_kmod_bo {
@@ -101,6 +115,14 @@ struct kbase_kmod_bo {
    struct list_head bucket_link;
    struct list_head lru_link;
    int64_t last_used_ns;
+#ifdef HAVE_KBASE_VDRM
+   uint32_t virtio_gem_handle;
+   uint32_t virtio_res_id;
+   uint32_t virtio_host_bo_id;
+   bool virtio_shadow_cpu;
+   bool virtio_is_wc;
+   bool virtio_is_dma_heap;
+#endif
 };
 
 static uint64_t
@@ -318,6 +340,75 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       errno = EINVAL;
       return NULL;
    }
+
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_virtio_connect(fd);
+   if (vdev) {
+      struct pan_kmod_dev_props props;
+      if (!kbase_kmod_parse_props(vdev->gpuprops_blob, vdev->gpuprops_size, &props)) {
+         kbase_virtio_disconnect(vdev);
+         return NULL;
+      }
+      /* CRITICAL: Host Arena on MT6991/gzvm is NOT hardware IO-coherent
+       * unless VKBASE_CAP_ARENA_IO_COHERENT is explicitly advertised.
+       * Stripping PAN_KMOD_BO_FLAG_IO_COHERENT ensures PanVK mempools,
+       * command streams, descriptors, and timelines perform dc cvac/civac! */
+      if (!(vdev->caps & VKBASE_CAP_ARENA_IO_COHERENT)) {
+         props.is_io_coherent = false;
+         props.supported_bo_flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
+      }
+      props.timestamp_frequency = kbase_cntfrq();
+      if (props.timestamp_frequency) {
+         props.timestamp_cycles_to_ns_factor = 1e9 / props.timestamp_frequency;
+         props.gpu_can_query_timestamp = true;
+         props.timestamp_device_coherent = true;
+      }
+      struct kbase_kmod_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
+      if (!dev) {
+         kbase_virtio_disconnect(vdev);
+         errno = ENOMEM;
+         return NULL;
+      }
+      dev->dma_heap_fd = -1;
+      dev->virtio = vdev;
+      dev->is_csf = (vdev->caps & VKBASE_CAP_CSF) != 0;
+      dev->gpu_mem_group = (uint8_t)vdev->gpu_mem_group;
+      dev->jit_initialized = true;
+      atomic_init(&dev->mem_alloc_ex_variant, -1);
+      atomic_init(&dev->mem_import_variant, -1);
+      struct util_sync_provider *sync = kbase_sync_provider_create();
+      if (!sync) {
+         kbase_virtio_disconnect(vdev);
+         pan_kmod_free(allocator, dev);
+         return NULL;
+      }
+      simple_mtx_init(&dev->jit_lock, mtx_plain);
+      simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
+      for (unsigned i = 0; i < KBASE_BO_CACHE_BUCKETS; i++)
+         list_inithead(&dev->bo_cache.buckets[i]);
+      list_inithead(&dev->bo_cache.lru);
+      struct pan_kmod_driver driver = {
+         .version = {
+            .major = vdev->uapi_major,
+            .minor = vdev->uapi_minor,
+         },
+      };
+      /* Virtio executable BOs use a Guest shadow buffer that must upload
+       * via kbase_kmod_bo_sync -> VKBASE_CCMD_BO_WRITE on flush. */
+      flags |= PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
+      if (pan_kmod_dev_init(&dev->base, fd, flags, &driver, allocator,
+                            &kbase_kmod_ops, sync)) {
+         sync->finalize(sync);
+         kbase_virtio_disconnect(vdev);
+         pan_kmod_free(allocator, dev);
+         errno = ENOMEM;
+         return NULL;
+      }
+      util_sparse_array_init(&dev->prime_to_bo, sizeof(struct pan_kmod_bo *), 512);
+      dev->base.props = props;
+      return &dev->base;
+   }
+#endif
 
    struct kbase_ioctl_version_check ver = {0};
    bool is_csf = ioctl(fd, KBASE_IOCTL_VERSION_CHECK_CSF, &ver) == 0;
@@ -554,7 +645,15 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
    simple_mtx_destroy(&dev->bo_cache.lock);
    if (dev->dma_heap_fd >= 0)
       close(dev->dma_heap_fd);
-   munmap(dev->tracking_page, KBASE_PAGE_SIZE);
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio) {
+      util_sparse_array_finish(&dev->prime_to_bo);
+      kbase_virtio_disconnect(dev->virtio);
+      dev->virtio = NULL;
+   } else
+#endif
+   if (dev->tracking_page)
+      munmap(dev->tracking_page, KBASE_PAGE_SIZE);
    pan_kmod_dev_cleanup(base);
    simple_mtx_destroy(&dev->jit_lock);
    pan_kmod_free(allocator, dev);
@@ -822,6 +921,107 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    }
    size = ALIGN_POT(size, KBASE_PAGE_SIZE);
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio) {
+      uint32_t prev;
+      do {
+         prev = p_atomic_read(&dev->next_handle);
+         if (prev == UINT32_MAX) {
+            errno = ENOSPC;
+            return NULL;
+         }
+      } while (p_atomic_cmpxchg(&dev->next_handle, prev, prev + 1) != prev);
+
+      struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(base, sizeof(*bo));
+      if (!bo) {
+         errno = ENOMEM;
+         return NULL;
+      }
+      bo->dmabuf_fd = -1;
+      bo->req_flags = flags;
+      bo->actual_flags = flags;
+      bo->same_va = false;
+
+      if (!vm && (flags & PAN_KMOD_BO_FLAG_NO_MMAP) &&
+          !(flags & (PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_CSF_EVENT))) {
+         const uint32_t zc_caps = VKBASE_CAP_DMA_HEAP_SCANOUT |
+                                  VKBASE_CAP_DMA_HEAP_IMPORT;
+         if ((dev->virtio->caps & zc_caps) == zc_caps &&
+             kbase_virtio_alloc_dma_heap_shared(dev->virtio, size,
+                                                &bo->virtio_gem_handle,
+                                                &bo->virtio_res_id,
+                                                &bo->virtio_host_bo_id,
+                                                &bo->gpu_va) == 0) {
+            bo->virtio_is_dma_heap = true;
+            bo->cpu_ptr = NULL;
+         } else {
+            /* Fallback to Host-Visible Arena when dma_heap is unavailable. */
+            flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
+            bo->actual_flags = flags;
+            bool want_wc = !(flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+                           !(dev->virtio->caps & VKBASE_CAP_ARENA_IO_COHERENT);
+            if (kbase_virtio_alloc_host_visible(dev->virtio, size, false,
+                                                want_wc,
+                                                &bo->virtio_gem_handle,
+                                                &bo->virtio_res_id,
+                                                &bo->cpu_ptr,
+                                                &bo->gpu_va) < 0) {
+               pan_kmod_dev_free(base, bo);
+               return NULL;
+            }
+            bo->virtio_is_wc = want_wc;
+         }
+      } else if (flags & (PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_EXECUTABLE |
+                   PAN_KMOD_BO_FLAG_CSF_EVENT)) {
+         uint32_t vflags = 0;
+         if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE)
+            vflags |= VKBASE_BO_FLAG_GPU_EXEC;
+         if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
+            vflags |= VKBASE_BO_FLAG_UNCACHED_GPU;
+         if (flags & PAN_KMOD_BO_FLAG_CSF_EVENT)
+            vflags |= VKBASE_BO_FLAG_CSF_EVENT;
+         if (kbase_virtio_alloc_gpu_only(dev->virtio, size, vflags,
+                                         dev->gpu_mem_group,
+                                         &bo->virtio_host_bo_id,
+                                         &bo->gpu_va) < 0) {
+            pan_kmod_dev_free(base, bo);
+            return NULL;
+         }
+         if (!(flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
+            bo->cpu_ptr = calloc(1, size);
+            if (!bo->cpu_ptr) {
+               kbase_virtio_free_gpu_only(dev->virtio, bo->virtio_host_bo_id,
+                                          bo->gpu_va, size, vflags,
+                                          dev->gpu_mem_group);
+               pan_kmod_dev_free(base, bo);
+               errno = ENOMEM;
+               return NULL;
+            }
+            bo->virtio_shadow_cpu = true;
+            flags = (flags | PAN_KMOD_BO_FLAG_WB_MMAP) & ~PAN_KMOD_BO_FLAG_IO_COHERENT;
+            bo->actual_flags = flags;
+         }
+      } else {
+         bool cacheable = (vm != NULL);
+         bool want_wc = !(flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+                        !(dev->virtio->caps & VKBASE_CAP_ARENA_IO_COHERENT);
+         if (kbase_virtio_alloc_host_visible(dev->virtio, size, cacheable,
+                                             want_wc,
+                                             &bo->virtio_gem_handle,
+                                             &bo->virtio_res_id,
+                                             &bo->cpu_ptr,
+                                             &bo->gpu_va) < 0) {
+            pan_kmod_dev_free(base, bo);
+            return NULL;
+         }
+         bo->virtio_is_wc = want_wc;
+      }
+      pan_kmod_bo_init(&bo->base, base, vm, size, flags, prev + 1);
+      if (bo->virtio_shadow_cpu)
+         bo->base.flags = bo->actual_flags;
+      return &bo->base;
+   }
+#endif
    if (!vm && !(flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
                         PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
                         PAN_KMOD_BO_FLAG_NO_MMAP |
@@ -966,6 +1166,55 @@ kbase_kmod_bo_free(struct pan_kmod_bo *base)
    struct kbase_kmod_dev *dev =
       container_of(base->dev, struct kbase_kmod_dev, base);
    pan_kmod_bo_cleanup(base);
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio) {
+      if (bo->virtio_shadow_cpu)
+         free(bo->cpu_ptr);
+      if (bo->virtio_is_dma_heap) {
+         const bool shared = base->flags & (PAN_KMOD_BO_FLAG_EXPORTED |
+                                            PAN_KMOD_BO_FLAG_IMPORTED);
+         if (shared && bo->virtio_gem_handle) {
+            struct pan_kmod_bo **slot =
+               util_sparse_array_get(&dev->prime_to_bo, bo->virtio_gem_handle);
+            assert(*slot == base);
+            *slot = NULL;
+         }
+         kbase_virtio_free_dma_heap_shared(dev->virtio, bo->virtio_gem_handle,
+                                           bo->virtio_host_bo_id);
+         pan_kmod_dev_free(base->dev, bo);
+         return;
+      }
+      if (bo->virtio_gem_handle) {
+         const bool shared = base->flags & (PAN_KMOD_BO_FLAG_EXPORTED |
+                                            PAN_KMOD_BO_FLAG_IMPORTED);
+         if (shared) {
+            struct pan_kmod_bo **slot =
+               util_sparse_array_get(&dev->prime_to_bo, bo->virtio_gem_handle);
+            assert(*slot == base);
+            *slot = NULL;
+         }
+         bool cacheable = base->exclusive_vm != NULL && !shared;
+         kbase_virtio_free_host_visible(dev->virtio, bo->virtio_gem_handle,
+                                        bo->virtio_res_id, bo->cpu_ptr,
+                                        bo->gpu_va, base->size, cacheable,
+                                        bo->virtio_is_wc);
+      }
+      if (bo->virtio_host_bo_id) {
+         uint32_t vflags = 0;
+         if (bo->req_flags & PAN_KMOD_BO_FLAG_EXECUTABLE)
+            vflags |= VKBASE_BO_FLAG_GPU_EXEC;
+         if (bo->req_flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
+            vflags |= VKBASE_BO_FLAG_UNCACHED_GPU;
+         if (bo->req_flags & PAN_KMOD_BO_FLAG_CSF_EVENT)
+            vflags |= VKBASE_BO_FLAG_CSF_EVENT;
+         kbase_virtio_free_gpu_only(dev->virtio, bo->virtio_host_bo_id,
+                                    bo->gpu_va, base->size, vflags,
+                                    dev->gpu_mem_group);
+      }
+      pan_kmod_dev_free(base->dev, bo);
+      return;
+   }
+#endif
    kbase_kmod_bo_clean_cpu_cache(bo);
    if (kbase_bo_cache_put(dev, bo))
       return;
@@ -1007,6 +1256,77 @@ kbase_mem_import_ioctl(int fd, bool pbha, uint64_t flags, int *handle_fd,
    return 0;
 }
 
+#ifdef HAVE_KBASE_VDRM
+static struct pan_kmod_bo *
+kbase_kmod_import_prime(struct kbase_kmod_dev *dev, int fd)
+{
+   struct pan_kmod_dev *base = &dev->base;
+   struct vdrm_device *vdrm = dev->virtio->vdrm;
+   uint32_t gem = vdrm_dmabuf_to_handle(vdrm, fd);
+   if (!gem) {
+      if (!errno)
+         errno = EINVAL;
+      return NULL;
+   }
+
+   struct pan_kmod_bo **prime = util_sparse_array_get(&dev->prime_to_bo, gem);
+   if (!prime) {
+      errno = ENOMEM;
+      goto err_close;
+   }
+   if (*prime) {
+      p_atomic_inc(&(*prime)->refcnt);
+      return *prime;
+   }
+
+   uint32_t previous;
+   do {
+      previous = p_atomic_read(&dev->next_handle);
+      if (previous == UINT32_MAX) {
+         errno = ENOSPC;
+         goto err_close;
+      }
+   } while (p_atomic_cmpxchg(&dev->next_handle, previous, previous + 1) != previous);
+
+   struct pan_kmod_bo **slot =
+      util_sparse_array_get(&base->handle_to_bo.array, previous + 1);
+   if (!slot) {
+      errno = ENOMEM;
+      goto err_close;
+   }
+   assert(!*slot);
+
+   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(base, sizeof(*bo));
+   if (!bo) {
+      errno = ENOMEM;
+      goto err_close;
+   }
+   uint64_t size;
+   if (kbase_virtio_map_dmabuf(dev->virtio, fd, gem, &bo->virtio_res_id,
+                                &bo->cpu_ptr, &bo->gpu_va, &size) < 0) {
+      pan_kmod_dev_free(base, bo);
+      goto err_close;
+   }
+   bo->dmabuf_fd = -1;
+   bo->virtio_gem_handle = gem;
+   bo->virtio_is_dma_heap = (bo->cpu_ptr == NULL);
+   bo->req_flags = PAN_KMOD_BO_FLAG_IMPORTED |
+                   (bo->virtio_is_dma_heap ? PAN_KMOD_BO_FLAG_NO_MMAP
+                                           : PAN_KMOD_BO_FLAG_WB_MMAP);
+   bo->actual_flags = bo->req_flags;
+   pan_kmod_bo_init(&bo->base, base, NULL, size, bo->req_flags, previous + 1);
+   *prime = *slot = &bo->base;
+   return &bo->base;
+
+err_close: {
+   int error = errno;
+   vdrm_bo_close(vdrm, gem);
+   errno = error;
+   return NULL;
+   }
+}
+#endif
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
 {
@@ -1016,6 +1336,10 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    }
 
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio)
+      return kbase_kmod_import_prime(dev, fd);
+#endif
    uint32_t previous;
    do {
       previous = p_atomic_read(&dev->next_handle);
@@ -1187,6 +1511,31 @@ static int
 kbase_kmod_bo_export(struct pan_kmod_bo *base)
 {
    struct kbase_kmod_bo *bo = container_of(base, struct kbase_kmod_bo, base);
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_kmod_dev *dev =
+      container_of(base->dev, struct kbase_kmod_dev, base);
+   if (dev->virtio) {
+      if (!bo->virtio_gem_handle) {
+         errno = ENOTSUP;
+         return -1;
+      }
+      simple_mtx_lock(&base->dev->handle_to_bo.lock);
+      struct pan_kmod_bo **slot =
+         util_sparse_array_get(&dev->prime_to_bo, bo->virtio_gem_handle);
+      if (!slot || (*slot && *slot != base)) {
+         simple_mtx_unlock(&base->dev->handle_to_bo.lock);
+         errno = slot ? EIO : ENOMEM;
+         return -1;
+      }
+      int fd = kbase_virtio_export_dmabuf(dev->virtio, bo->virtio_gem_handle);
+      if (fd >= 0) {
+         *slot = base;
+         base->flags |= PAN_KMOD_BO_FLAG_EXPORTED;
+      }
+      simple_mtx_unlock(&base->dev->handle_to_bo.lock);
+      return fd;
+   }
+#endif
 
    if (bo->dmabuf_fd < 0) {
       errno = ENOTSUP;
@@ -1433,6 +1782,23 @@ kbase_kmod_bo_sync(struct pan_kmod_bo *bo, uint64_t offset, uint64_t size,
       errno = EINVAL;
       return -1;
    }
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_kmod_dev *dev =
+      container_of(bo->dev, struct kbase_kmod_dev, base);
+   if (dev->virtio) {
+      if (kbo->virtio_shadow_cpu) {
+         if (bo->flags & PAN_KMOD_BO_FLAG_CSF_EVENT)
+            return kbase_virtio_event_io(dev->virtio, kbo->virtio_host_bo_id,
+                                         offset, (uint8_t *)cpu_ptr + offset, size,
+                                         type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+         return kbase_virtio_bo_write(dev->virtio, kbo->virtio_host_bo_id,
+                                      offset, (uint8_t *)cpu_ptr + offset, size);
+      }
+      kbase_virtio_sync_cpu_range(dev->virtio, cpu_ptr, offset, size,
+                                  type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+      return 0;
+   }
+#endif
    struct kbase_ioctl_mem_sync req = {
       .handle = kbo->gpu_va,
       .user_addr = (uintptr_t)cpu_ptr + offset,
@@ -1446,6 +1812,31 @@ kbase_kmod_bo_sync(struct pan_kmod_bo *bo, uint64_t offset, uint64_t size,
 static int
 kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
 {
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_kmod_dev *kdev = container_of(dev, struct kbase_kmod_dev, base);
+   if (kdev->virtio) {
+      util_dynarray_foreach(&dev->pending_bo_syncs.array,
+                            struct pan_kmod_deferred_bo_sync, sync) {
+         struct kbase_kmod_bo *bo =
+            container_of(sync->bo, struct kbase_kmod_bo, base);
+         if (sync->start > sync->bo->size || sync->size > sync->bo->size - sync->start) {
+            errno = EINVAL;
+            return -1;
+         }
+         void *cpu_ptr = bo->dmabuf_cpu ? bo->dmabuf_cpu : bo->cpu_ptr;
+         if (!cpu_ptr)
+            continue;
+         if (bo->virtio_shadow_cpu) {
+            if (kbase_kmod_bo_sync(sync->bo, sync->start, sync->size, sync->type) < 0)
+               return -1;
+         } else {
+            kbase_virtio_sync_cpu_range(kdev->virtio, cpu_ptr, sync->start, sync->size,
+                                        sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+         }
+      }
+      return 0;
+   }
+#endif
    util_dynarray_foreach(&dev->pending_bo_syncs.array,
                          struct pan_kmod_deferred_bo_sync, sync) {
       struct kbase_kmod_bo *bo =
@@ -1485,6 +1876,17 @@ kbase_kmod_jit_init(struct pan_kmod_dev *base, uint64_t va_pages,
 
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
    simple_mtx_lock(&dev->jit_lock);
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio) {
+      /* Host vkbase_ctx_create already ran KBASE_IOCTL_MEM_JIT_INIT. */
+      dev->jit_va_pages = va_pages;
+      dev->jit_phys_pages = phys_pages;
+      dev->jit_max_allocations = max_allocations;
+      dev->jit_initialized = true;
+      simple_mtx_unlock(&dev->jit_lock);
+      return 0;
+   }
+#endif
    if (dev->jit_initialized) {
       bool identical = dev->jit_va_pages == va_pages &&
                        dev->jit_phys_pages == phys_pages &&
@@ -1538,6 +1940,32 @@ kbase_kmod_heap_create(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
       errno = ENOMEM;
       return NULL;
    }
+#ifdef HAVE_KBASE_VDRM
+   if (dev->virtio) {
+      uint64_t buf_desc_va = 0;
+      if (with_buf_desc) {
+         heap->buf_desc_bo = kbase_kmod_bo_alloc(base, vm, 64 * 1024,
+                                                 PAN_KMOD_BO_FLAG_WB_MMAP);
+         if (!heap->buf_desc_bo) {
+            pan_kmod_dev_free(base, heap);
+            return NULL;
+         }
+         buf_desc_va = kbase_kmod_bo_gpu_va(heap->buf_desc_bo);
+      }
+      if (kbase_virtio_heap_create(dev->virtio, chunk_size, initial_chunks,
+                                   max_chunks, target_in_flight, memory_group,
+                                   with_buf_desc, buf_desc_va,
+                                   &heap->virtio_heap_id,
+                                   &heap->context, &heap->first_chunk) < 0) {
+         if (heap->buf_desc_bo)
+            pan_kmod_bo_put(heap->buf_desc_bo);
+         pan_kmod_dev_free(base, heap);
+         return NULL;
+      }
+      heap->dev = dev;
+      return heap;
+   }
+#endif
    if (with_buf_desc) {
       /* 分块堆的缓冲描述符区域：固件往里写囤积分块、内核回收时读它
        * （kbasep_is_buffer_descriptor_region_suitable 要求：CPU_RD、非收缩、
@@ -1631,6 +2059,16 @@ kbase_kmod_heap_destroy(struct kbase_kmod_heap *heap)
       errno = EINVAL;
       return -1;
    }
+#ifdef HAVE_KBASE_VDRM
+   if (heap->dev->virtio) {
+      if (kbase_virtio_heap_destroy(heap->dev->virtio, heap->virtio_heap_id))
+         return -1;
+      if (heap->buf_desc_bo)
+         pan_kmod_bo_put(heap->buf_desc_bo);
+      pan_kmod_dev_free(&heap->dev->base, heap);
+      return 0;
+   }
+#endif
    struct kbase_ioctl_cs_tiler_heap_term req = {.gpu_heap_va = heap->context};
    if (ioctl(heap->dev->base.fd, KBASE_IOCTL_CS_TILER_HEAP_TERM, &req))
       return -1;
@@ -1663,6 +2101,41 @@ kbase_kmod_alias_create(struct pan_kmod_bo *base, uint64_t size, uint32_t count)
       errno = EINVAL;
       return NULL;
    }
+#ifdef HAVE_KBASE_VDRM
+   {
+      struct kbase_kmod_dev *kdev =
+         container_of(base->dev, struct kbase_kmod_dev, base);
+      if (kdev->virtio) {
+         struct kbase_kmod_alias *alias =
+            pan_kmod_dev_alloc(base->dev, sizeof(*alias));
+         if (!alias) {
+            errno = ENOMEM;
+            return NULL;
+         }
+         /* Prefer real Host KBASE_IOCTL_MEM_ALIAS so render_desc_ringbuf
+          * wraparound aliases identical physical pages inside one 4 GiB window. */
+         if (kdev->virtio->caps & VKBASE_CAP_MEM_ALIAS) {
+            uint32_t alias_bo_id = 0;
+            uint64_t alias_va = 0;
+            if (kbase_virtio_bo_alias_create(kdev->virtio, size, count,
+                                             kdev->gpu_mem_group,
+                                             &alias_bo_id, &alias_va) == 0) {
+               alias->bo = pan_kmod_bo_get(base);
+               alias->virtio_bo = NULL;
+               alias->virtio_alias_bo_id = alias_bo_id;
+               alias->gpu_va = alias_va;
+               alias->size = size * count;
+               alias->mapping = NULL;
+               return alias;
+            }
+         }
+         int error = (kdev->virtio->caps & VKBASE_CAP_MEM_ALIAS) ? errno : ENOTSUP;
+         pan_kmod_dev_free(base->dev, alias);
+         errno = error;
+         return NULL;
+      }
+   }
+#endif
    struct kbase_kmod_bo *bo = container_of(base, struct kbase_kmod_bo, base);
    if (!(bo->memory_flags & BASE_MEM_SAME_VA)) {
       errno = EINVAL;
@@ -1747,11 +2220,84 @@ kbase_kmod_alias_destroy(struct kbase_kmod_alias *alias)
       errno = EINVAL;
       return -1;
    }
+#ifdef HAVE_KBASE_VDRM
+   if (alias->virtio_alias_bo_id || alias->virtio_bo) {
+      struct pan_kmod_dev *dev = alias->bo->dev;
+      struct kbase_kmod_dev *kdev =
+         container_of(dev, struct kbase_kmod_dev, base);
+      if (alias->virtio_alias_bo_id && kdev->virtio)
+         kbase_virtio_bo_free_id(kdev->virtio, alias->virtio_alias_bo_id);
+      if (alias->virtio_bo)
+         pan_kmod_bo_put(alias->virtio_bo);
+      pan_kmod_bo_put(alias->bo);
+      pan_kmod_dev_free(dev, alias);
+      return 0;
+   }
+#endif
    if (munmap(alias->mapping, alias->size))
       return -1;
    struct pan_kmod_dev *dev = alias->bo->dev;
    pan_kmod_bo_put(alias->bo);
    pan_kmod_dev_free(dev, alias);
+   return 0;
+}
+
+int
+kbase_kmod_get_timestamp(const struct pan_kmod_dev *dev, uint64_t *timestamp)
+{
+   if (!dev || dev->ops != &kbase_kmod_ops || !timestamp) {
+      errno = EINVAL;
+      return -1;
+   }
+#ifdef HAVE_KBASE_VDRM
+   const struct kbase_kmod_dev *kdev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   if (kdev->virtio) {
+      int ret = kbase_virtio_get_timeinfo(kdev->virtio,
+                                          BASE_TIMEINFO_TIMESTAMP_FLAG,
+                                          NULL, NULL, timestamp, NULL);
+      if (ret < 0) {
+         errno = -ret;
+         return -1;
+      }
+      return 0;
+   }
+#endif
+   union kbase_ioctl_get_cpu_gpu_timeinfo ti = {
+      .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
+   };
+   if (ioctl(dev->fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &ti) != 0)
+      return -1;
+   *timestamp = ti.out.timestamp;
+   return 0;
+}
+
+int
+kbase_kmod_bind_scanout(struct pan_kmod_bo *bo,
+                        uint32_t width, uint32_t height,
+                        uint32_t stride, uint32_t fourcc,
+                        uint64_t modifier)
+{
+   if (!bo || !bo->dev || bo->dev->ops != &kbase_kmod_ops)
+      return 0;
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_kmod_dev *kdev =
+      container_of(bo->dev, struct kbase_kmod_dev, base);
+   struct kbase_kmod_bo *kbo =
+      container_of(bo, struct kbase_kmod_bo, base);
+   if (kdev->virtio && kbo->virtio_is_dma_heap &&
+       kbo->virtio_host_bo_id && kbo->virtio_res_id) {
+      return kbase_virtio_scanout_bind(kdev->virtio, kbo->virtio_host_bo_id,
+                                       kbo->virtio_res_id, width, height,
+                                       stride, fourcc, modifier);
+   }
+#else
+   (void)width;
+   (void)height;
+   (void)stride;
+   (void)fourcc;
+   (void)modifier;
+#endif
    return 0;
 }
 
@@ -1873,6 +2419,69 @@ kbase_kmod_perf_create(UNUSED struct pan_kmod_dev *dev)
 {
    errno = ENOTSUP;
    return NULL;
+}
+
+struct kbase_virtio_dev *
+kbase_kmod_dev_virtio(const struct pan_kmod_dev *base)
+{
+#ifdef HAVE_KBASE_VDRM
+   if (!base || base->ops != &kbase_kmod_ops)
+      return NULL;
+   const struct kbase_kmod_dev *dev =
+      container_of(base, const struct kbase_kmod_dev, base);
+   return dev->virtio;
+#else
+   (void)base;
+   return NULL;
+#endif
+}
+
+uint64_t
+kbase_kmod_dev_virtio_arena_size(const struct pan_kmod_dev *base)
+{
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(base);
+   if (vdev)
+      return vdev->arena_size;
+#else
+   (void)base;
+#endif
+   return 0;
+}
+
+uint64_t
+kbase_kmod_dev_virtio_vram_size(const struct pan_kmod_dev *base)
+{
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(base);
+   if (vdev)
+      return vdev->vram_size;
+#else
+   (void)base;
+#endif
+   return 0;
+}
+
+int
+kbase_kmod_export_sync_file(const struct pan_kmod_dev *base,
+                            const uint64_t *seqno_vas,
+                            const uint64_t *targets,
+                            uint32_t count,
+                            int *out_fence_fd)
+{
+#ifdef HAVE_KBASE_VDRM
+   struct kbase_virtio_dev *vdev = kbase_kmod_dev_virtio(base);
+   if (vdev)
+      return kbase_virtio_export_sync_file(vdev, seqno_vas, targets, count,
+                                           out_fence_fd);
+#endif
+   (void)base;
+   (void)seqno_vas;
+   (void)targets;
+   (void)count;
+   (void)out_fence_fd;
+   errno = ENOTSUP;
+   return -1;
 }
 
 const struct pan_kmod_ops kbase_kmod_ops = {

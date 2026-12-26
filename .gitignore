@@ -5,6 +5,7 @@
 *.pyo
 *.out
 /build
+/build-virtio/
 .venv/
 *.mda.tar
 

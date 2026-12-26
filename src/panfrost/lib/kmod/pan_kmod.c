@@ -11,6 +11,9 @@
 #include "util/macros.h"
 #include "pan_kmod.h"
 #include "pan_kmod_backend.h"
+#ifdef HAVE_KBASE_VDRM
+#include "kbase_kmod.h"
+#endif
 
 #ifdef HAVE_PAN_KMOD_PANFROST
 extern const struct pan_kmod_ops panfrost_kmod_ops;
@@ -65,8 +68,13 @@ DEBUG_GET_ONCE_OPTION(enabled_backends, "PAN_KMOD_RESTRICT_TO_BACKENDS", "all");
 static inline bool
 pan_kmod_backend_is_enabled(const char *enabled_backends, const char *backend)
 {
-   if (!strcmp(enabled_backends, "all"))
+   if (!strcmp(enabled_backends, "all")) {
+#ifdef HAVE_KBASE_VDRM
+      return true;
+#else
       return strcmp(backend, "kbase") != 0;
+#endif
+   }
 
    return comma_separated_list_contains(enabled_backends, backend);
 }
@@ -241,6 +249,13 @@ pan_kmod_queue_bo_map_sync(struct pan_kmod_bo *bo, uint64_t bo_offset,
                            enum pan_kmod_bo_sync_type type)
 {
    struct pan_kmod_dev *dev = bo->dev;
+
+#ifdef HAVE_KBASE_VDRM
+   if ((bo->flags & PAN_KMOD_BO_FLAG_CSF_EVENT) && kbase_kmod_dev_virtio(dev)) {
+      kbase_kmod_bo_sync(bo, bo_offset, range, type);
+      return;
+   }
+#endif
 
    /* Nothing to do if the buffer is IO coherent or if the BO is not mapped
     * cacheable.

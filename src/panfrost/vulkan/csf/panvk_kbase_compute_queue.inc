@@ -152,6 +152,11 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct drm_panthor_csif_info *csif = panvk_get_csif_props(dev);
+   const bool non_coherent_timeline =
+      (kbase_kmod_dev_virtio(dev->kmod.dev) != NULL) ||
+      !(dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_IO_COHERENT);
+   if (non_coherent_timeline && (timeline_wait_count || timeline_signal_count))
+      skip_pre_flush = false;
    struct panvk_kbase_csf_encode_info info = {
       .register_count = csif->cs_reg_count,
       .unpreserved_count = csif->unpreserved_cs_reg_count,
@@ -179,6 +184,7 @@ kbase_compute_encode_streams(struct panvk_gpu_queue *queue, uint32_t subqueue,
       .skip_pre_flush = skip_pre_flush,
       .post_clean = post_clean,
       .post_clean_skip_lsc = post_clean_skip_lsc,
+      .post_clean_timeline_l2 = non_coherent_timeline,
       .seqno_address = kbase_csf_queue_seqno_va(queue->kbase.queues[subqueue]),
       .timeline_waits = timeline_waits,
       .timeline_wait_count = timeline_wait_count,
@@ -737,9 +743,11 @@ kbase_graphics_resources(struct panvk_gpu_queue *queue)
     * munmap it themselves.  kbase_compute_cleanup() therefore clears this
     * field instead of unmapping through it, which would double-munmap.
     */
-   ring->addr.host = kbase_kmod_bo_gpu_va(ring->bo) ?
-                        (void *)(uintptr_t)kbase_kmod_bo_gpu_va(ring->bo) :
-                        NULL;
+   ring->addr.host =
+      kbase_kmod_dev_virtio(dev->kmod.dev) ? NULL :
+      (kbase_kmod_bo_gpu_va(ring->bo) ?
+          (void *)(uintptr_t)kbase_kmod_bo_gpu_va(ring->bo) :
+          NULL);
    alloc = (struct panvk_pool_alloc_info){.size = sizeof(struct panvk_cs_sync32),
                                           .alignment = 64};
    ring->syncobj = panvk_pool_alloc_mem(&dev->mempools.rw, alloc);
@@ -1413,7 +1421,7 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
     * fused completion waits + timeline signals on the final batch. */
    enum {
       KBASE_RING_ENTRY_WORDS = 512,
-      KBASE_RING_FIXED_WORDS = 72,
+      KBASE_RING_FIXED_WORDS = 80,
       KBASE_RING_WORDS_PER_WAIT = 8,
       KBASE_RING_WORDS_PER_SIGNAL = 8,
       KBASE_RING_WORDS_PER_CALL = 5,
@@ -1694,12 +1702,12 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
       queue->kbase.retired_heap = old;
       queue->kbase.heap = replacement;
       replacement = NULL;
-      kbase_graphics_heap_desc(queue, queue->kbase.heap);
-      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
       const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
       result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
       if (result != VK_SUCCESS)
          goto out;
+      kbase_graphics_heap_desc(queue, queue->kbase.heap);
+      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
       if (!queue->kbase.hide_retire_enabled ||
           !kbase_retire_heap_async(queue, old)) {
          const uint64_t destroy_t0 =

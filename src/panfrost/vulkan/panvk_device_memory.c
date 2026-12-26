@@ -108,6 +108,14 @@ panvk_AllocateMemory(VkDevice _device,
    } else {
       uint32_t bo_flags = 0;
 
+      /* On virtio-kbase, route DEVICE_LOCAL-only allocations (not HOST_VISIBLE):
+       *  - non-exportable -> Host GPU-only Mali SLC Group 6 memory (Heap 0)
+       *  - exportable     -> Host dma_heap zero-copy scanout/Wayland shared BO
+       * Both use 0 bytes of the 256 MiB Host-Visible Arena. */
+      if (panvk_physical_device_uses_virtio_kbase(physical_device) &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
+
       /* We don't do cached on exported buffers to keep the pre-WB_MMAP
        * behavior.
        */
@@ -236,9 +244,10 @@ panvk_AllocateMemory(VkDevice _device,
 
    panvk_memory_emit_report(device, mem, pAllocateInfo, VK_SUCCESS);
 
-   p_atomic_add(&physical_device->memory.heap_used,
+   const uint32_t heap_idx = type->heapIndex;
+   p_atomic_add(&physical_device->memory.heap_used[heap_idx],
                 (uint64_t)pan_kmod_bo_size(mem->bo));
-   p_atomic_add(&panvk_process_heap_used,
+   p_atomic_add(&panvk_process_heap_used[heap_idx],
                 (uint64_t)pan_kmod_bo_size(mem->bo));
 
    *pMem = panvk_device_memory_to_handle(mem);
@@ -273,9 +282,11 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    struct panvk_physical_device *physical_device =
       to_panvk_physical_device(device->vk.physical);
 
-   p_atomic_add(&physical_device->memory.heap_used,
+   const uint32_t heap_idx =
+      physical_device->memory.types[mem->vk.memory_type_index].heapIndex;
+   p_atomic_add(&physical_device->memory.heap_used[heap_idx],
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
-   p_atomic_add(&panvk_process_heap_used,
+   p_atomic_add(&panvk_process_heap_used[heap_idx],
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
 
    if (device->debug.decode_ctx) {
