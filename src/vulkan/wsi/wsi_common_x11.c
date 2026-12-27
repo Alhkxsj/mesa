@@ -1627,6 +1627,13 @@ x11_wait_for_explicit_sync_release_submission(struct x11_swapchain *chain,
    return result;
 }
 
+static uint32_t
+x11_present_idle_fence(const struct x11_swapchain *chain,
+                       const struct x11_image *image)
+{
+   return chain->no_present_idle_fence ? XCB_NONE : image->sync_fence;
+}
+
 /* XXX this belongs in presentproto */
 #ifndef PresentWindowDestroyed
 #define PresentWindowDestroyed (1 << 0)
@@ -1673,7 +1680,7 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
           * correctly
           */
          if (chain->images[i].pixmap == idle->pixmap &&
-             chain->images[i].sync_fence == idle->idle_fence) {
+             x11_present_idle_fence(chain, &chain->images[i]) == idle->idle_fence) {
             chain->sent_image_count--;
             assert(chain->sent_image_count >= 0);
             wsi_queue_push(&chain->acquire_queue, i);
@@ -1888,8 +1895,7 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
                                   0,                  /* y_off */
                                   XCB_NONE,           /* target_crtc */
                                   XCB_NONE,
-                                  chain->no_present_idle_fence ?
-                                     XCB_NONE : image->sync_fence,
+                                  x11_present_idle_fence(chain, image),
                                   options,
                                   target_msc,
                                   divisor,

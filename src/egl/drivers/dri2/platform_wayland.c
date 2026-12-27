@@ -840,10 +840,10 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
    if (!dri2_dpy->swrast_not_kms)
       dri2_surf->wl_win->resize_callback = resize_callback;
 
+   dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
+
    if (!dri2_create_drawable(dri2_dpy, config, dri2_surf, dri2_surf))
       goto cleanup_dmabuf_feedback;
-
-   dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
 
    return &dri2_surf->base;
 
@@ -2444,6 +2444,7 @@ kopperSetSurfaceCreateInfo(void *_draw, struct kopper_loader_info *out)
     * queues and proxy wrappers.
     */
    wlsci->surface = dri2_surf->wayland_surface.surface;
+   out->initial_swap_interval = dri2_surf->base.SwapInterval;
    out->present_opaque = dri2_surf->base.PresentOpaque;
    /* convert to vulkan constants */
    switch (dri2_surf->base.CompressionRate) {

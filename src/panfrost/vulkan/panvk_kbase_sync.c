@@ -26,7 +26,8 @@
 #include "util/timespec.h"
 #include "vk_device.h"
 
-#define KBASE_SYNC_WAIT_SLICE_NS 1000000ull
+#define KBASE_SYNC_WAIT_SLICE_NS  20000000ull
+#define KBASE_SYNC_PAUSE_SLICE_NS 1000000ull
 #define KBASE_SYNC_MAX_TARGETS 64
 
 struct panvk_kbase_completion {
@@ -408,13 +409,24 @@ kbase_sync_sequence(void)
    return sequence;
 }
 
+static uint64_t
+kbase_sync_pause_slice(uint64_t deadline)
+{
+   if (deadline == 0)
+      return 0;
+   uint64_t now = os_time_get_nano();
+   uint64_t slice = now > UINT64_MAX - KBASE_SYNC_PAUSE_SLICE_NS ? UINT64_MAX :
+                       now + KBASE_SYNC_PAUSE_SLICE_NS;
+   return MIN2(deadline, slice);
+}
+
 static VkResult
 kbase_sync_pause(uint64_t sequence, uint64_t deadline)
 {
    mtx_lock(&sync_domain.mutex);
    if (sync_domain.sequence == sequence) {
       struct timespec timeout;
-      timespec_from_nsec(&timeout, kbase_sync_slice(deadline));
+      timespec_from_nsec(&timeout, kbase_sync_pause_slice(deadline));
       int ret = u_cnd_monotonic_timedwait(&sync_domain.cond,
                                           &sync_domain.mutex, &timeout);
       if (ret != thrd_success && ret != thrd_timedout) {

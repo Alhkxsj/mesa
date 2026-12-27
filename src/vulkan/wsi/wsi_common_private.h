@@ -240,6 +240,7 @@ struct wsi_swapchain {
    bool present_wait_enabled;
    bool is_headless;
    bool async_present_fence_wait;
+   bool use_dma_buf_fences;
 
    int signal_dma_buf_from_semaphore;
    /**
