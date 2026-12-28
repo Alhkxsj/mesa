@@ -100,7 +100,12 @@ panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
 
    const bool release_resources =
       (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
-   if (release_resources) {
+   static int trim_tls = -1;
+   if (trim_tls < 0) {
+      const char *env = getenv("PANVK_KBASE_TRIM_TLS");
+      trim_tls = (env && !strcmp(env, "1")) ? 1 : 0;
+   }
+   if (release_resources || trim_tls) {
       panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
    }
 

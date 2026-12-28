@@ -29,12 +29,16 @@
 #define KBASE_SYNC_WAIT_SLICE_NS  20000000ull
 #define KBASE_SYNC_PAUSE_SLICE_NS 1000000ull
 #define KBASE_SYNC_MAX_TARGETS 64
+#define KBASE_COMPLETION_POOL_INLINE_TARGETS 4u
+#define KBASE_COMPLETION_POOL_MAX_ENTRIES 64u
 
 struct panvk_kbase_completion {
    struct panvk_kbase_completion_ops ops;
    void *data;
+   struct panvk_kbase_completion *next_free;
    uint32_t refcount;
    uint32_t target_count;
+   uint32_t capacity;
    bool resolving;
    VkResult result;
    uint64_t targets[];
@@ -51,8 +55,12 @@ static struct {
    once_flag once;
    mtx_t mutex;
    struct u_cnd_monotonic cond;
+   struct panvk_kbase_completion *free_pool;
+   uint32_t free_pool_count;
    uint64_t sequence;
    int status;
+   bool log_syncs;
+   bool pool_enabled;
 } sync_domain = {
    .once = ONCE_FLAG_INIT,
    .status = thrd_error,
@@ -69,6 +77,10 @@ kbase_sync_domain_init(void)
       mtx_destroy(&sync_domain.mutex);
       return;
    }
+   const char *log_env = getenv("PANVK_KBASE_LOG_SYNCS");
+   sync_domain.log_syncs = log_env && !strcmp(log_env, "1");
+   const char *pool_env = getenv("PANVK_KBASE_COMPLETION_POOL");
+   sync_domain.pool_enabled = !(pool_env && !strcmp(pool_env, "0"));
    sync_domain.status = thrd_success;
 }
 
@@ -101,6 +113,18 @@ kbase_completion_free(struct panvk_kbase_completion *completion)
    if (!completion)
       return;
    completion->ops.release(completion->data);
+   if (sync_domain.pool_enabled &&
+       completion->capacity == KBASE_COMPLETION_POOL_INLINE_TARGETS) {
+      mtx_lock(&sync_domain.mutex);
+      if (sync_domain.free_pool_count < KBASE_COMPLETION_POOL_MAX_ENTRIES) {
+         completion->next_free = sync_domain.free_pool;
+         sync_domain.free_pool = completion;
+         sync_domain.free_pool_count++;
+         mtx_unlock(&sync_domain.mutex);
+         return;
+      }
+      mtx_unlock(&sync_domain.mutex);
+   }
    free(completion);
 }
 
@@ -177,14 +201,34 @@ panvk_kbase_completion_prepare(const struct panvk_kbase_completion_ops *ops,
    call_once(&sync_domain.once, kbase_sync_domain_init);
    if (sync_domain.status != thrd_success)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   struct panvk_kbase_completion *completion =
-      calloc(1, sizeof(*completion) + target_count * sizeof(*targets));
-   if (!completion)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct panvk_kbase_completion *completion = NULL;
+   uint32_t alloc_cap = target_count <= KBASE_COMPLETION_POOL_INLINE_TARGETS
+                           ? KBASE_COMPLETION_POOL_INLINE_TARGETS
+                           : target_count;
+   if (sync_domain.pool_enabled &&
+       alloc_cap == KBASE_COMPLETION_POOL_INLINE_TARGETS) {
+      mtx_lock(&sync_domain.mutex);
+      if (sync_domain.free_pool) {
+         completion = sync_domain.free_pool;
+         sync_domain.free_pool = completion->next_free;
+         sync_domain.free_pool_count--;
+      }
+      mtx_unlock(&sync_domain.mutex);
+   }
+   if (!completion) {
+      completion =
+         calloc(1, sizeof(*completion) + alloc_cap * sizeof(*targets));
+      if (!completion)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   } else {
+      completion->next_free = NULL;
+      completion->resolving = false;
+   }
    completion->ops = *ops;
    completion->data = data;
    completion->refcount = 1;
    completion->target_count = target_count;
+   completion->capacity = alloc_cap;
    completion->result = VK_NOT_READY;
    memcpy(completion->targets, targets, target_count * sizeof(*targets));
    completion->ops.retain(data);

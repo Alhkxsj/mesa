@@ -1,6 +1,7 @@
 // Copyright © 2026 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
+use crate::census;
 use crate::data_type::NumericType;
 use crate::debug::*;
 use crate::ir::*;
@@ -12,6 +13,7 @@ use kraid_bindings::*;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
     nir_shader_compiler_options {
@@ -282,12 +284,24 @@ pub extern "C" fn kraid_compile_nir(
     let model =
         model_for_arch(inputs.arch.try_into().unwrap(), inputs.model).unwrap();
 
+    let want_census = DEBUG.contains(DebugFlags::CENSUS);
+    let compile_start = if want_census {
+        Some(Instant::now())
+    } else {
+        None
+    };
+
     if DEBUG.contains(DebugFlags::PRINT) {
         eprint!("{}", nir.to_string().unwrap());
     }
 
     let mut s = Shader::from_nir(model.as_ref(), nir, inputs);
     s.run_pass("after translation from NIR", |_| {});
+    let initial_hash = if want_census {
+        census::shader_hash(&s)
+    } else {
+        0
+    };
 
     pass!(s.remat_constants());
     pass!(s.widen_alu_ops());
@@ -313,8 +327,14 @@ pub extern "C" fn kraid_compile_nir(
     if inputs.fau.promote_immediates {
         pass!(s.opt_promote_consts(&mut info.fau));
     }
+    pass!(s.opt_reuse_nearby_literals());
     pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
+    let peak_reg_bytes = if want_census {
+        census::compute_peak_reg_bytes(&s)
+    } else {
+        0
+    };
     pass!(s.legalize_late());
     // Shader::assign_registers() uses pass!() internally
     s.assign_registers();
@@ -369,8 +389,43 @@ pub extern "C" fn kraid_compile_nir(
         info.stats = stats;
     }
 
+    let census_out = if want_census && census::should_log_shader() {
+        let code_bytes = unsafe {
+            if stats.isa == PAN_STAT_VALHALL {
+                stats.__bindgen_anon_1.valhall.code_size as usize
+            } else {
+                0
+            }
+        };
+        Some(census::compute_census(
+            &s,
+            initial_hash,
+            code_bytes,
+            peak_reg_bytes,
+        ))
+    } else {
+        None
+    };
+
     write_back_info(model.as_ref(), &s.info, nir, info, idvs);
+    drop(s);
     unsafe { pan_shader_update_info(info, nir, model.arch().into()) };
+
+    if let Some(c) = census_out {
+        let stage_ptr =
+            unsafe { kraid_shader_stage_name(nir.info.stage(), inputs.is_blend) };
+        let stage = if stage_ptr.is_null() {
+            "UNK"
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(stage_ptr) }
+                .to_str()
+                .unwrap_or("UNK")
+        };
+        let us = compile_start
+            .map(|t| t.elapsed().as_micros() as u64)
+            .unwrap_or(0);
+        eprintln!("{}", census::format_census_line(stage, &c, us));
+    }
 
     if DEBUG.contains(DebugFlags::STATS) {
         let mut stream = MemStream::new().expect("Failed to open memstream");

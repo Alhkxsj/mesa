@@ -39,6 +39,8 @@
 #define KBASE_BO_CACHE_MAX_BO_SIZE (1ull << KBASE_BO_CACHE_MAX_BUCKET)
 #define KBASE_BO_CACHE_DEFAULT_MAX_BYTES (128ull << 20)
 #define KBASE_BO_CACHE_TTL_NS (2ull * 1000000000ull)
+#define KBASE_DELAY_FREE_DEFAULT_MAX_BYTES (32ull << 20)
+#define KBASE_DELAY_FREE_DEFAULT_MAX_COUNT 64u
 
 struct kbase_kmod_bo_cache {
    simple_mtx_t lock;
@@ -46,6 +48,16 @@ struct kbase_kmod_bo_cache {
    struct list_head lru;
    uint64_t bytes;
    uint64_t max_bytes;
+};
+
+struct kbase_kmod_delay_free {
+   simple_mtx_t lock;
+   struct list_head list;
+   uint64_t bytes;
+   uint64_t max_bytes;
+   uint32_t count;
+   uint32_t max_count;
+   bool enabled;
 };
 
 struct kbase_kmod_dev {
@@ -62,9 +74,12 @@ struct kbase_kmod_dev {
    atomic_int mem_alloc_ex_variant;
    atomic_int mem_import_variant;
    uint8_t gpu_mem_group;
+   uint32_t bo_pad_pages;
+   bool gpu_uncached_system;
    bool dma_heap_uncached;
    int dma_heap_fd;
    struct kbase_kmod_bo_cache bo_cache;
+   struct kbase_kmod_delay_free delay_free;
 };
 
 struct kbase_kmod_heap {
@@ -426,6 +441,35 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
             dev->bo_cache.max_bytes = (uint64_t)MIN2(mb, 512l) << 20;
       }
    }
+   simple_mtx_init(&dev->delay_free.lock, mtx_plain);
+   list_inithead(&dev->delay_free.list);
+   dev->delay_free.bytes = 0;
+   dev->delay_free.count = 0;
+   dev->delay_free.max_bytes = KBASE_DELAY_FREE_DEFAULT_MAX_BYTES;
+   dev->delay_free.max_count = KBASE_DELAY_FREE_DEFAULT_MAX_COUNT;
+   const char *delay_free_env = getenv("PANVK_KBASE_DELAY_FREE");
+   dev->delay_free.enabled = delay_free_env && !strcmp(delay_free_env, "1");
+   if (dev->delay_free.enabled) {
+      const char *max_b = getenv("PANVK_KBASE_DELAY_FREE_MAX_BYTES");
+      if (max_b && *max_b) {
+         unsigned long long b = strtoull(max_b, NULL, 0);
+         if (b > 0)
+            dev->delay_free.max_bytes = MIN2(b, 256ull << 20);
+      }
+      const char *max_c = getenv("PANVK_KBASE_DELAY_FREE_MAX_COUNT");
+      if (max_c && *max_c) {
+         unsigned long c = strtoul(max_c, NULL, 0);
+         if (c > 0)
+            dev->delay_free.max_count = (uint32_t)MIN2(c, 4096ul);
+      }
+   }
+   const char *pad_env = getenv("PANVK_KBASE_BO_PAD_PAGES");
+   if (pad_env && *pad_env) {
+      unsigned long p = strtoul(pad_env, NULL, 0);
+      dev->bo_pad_pages = (uint32_t)MIN2(p, 16ul);
+   }
+   const char *uncached_sys = getenv("PANVK_KBASE_GPU_UNCACHED_SYSTEM");
+   dev->gpu_uncached_system = uncached_sys && !strcmp(uncached_sys, "1");
    dev->is_csf = is_csf;
    /* MediaTek MT6991 (Dimensity 9400) / MT6989 (Dimensity 9300) map GPU memory
     * group 6 (GPU_ONLY_PBHA) to the SoC System Level Cache (SLC) via MediaTek
@@ -544,6 +588,9 @@ kbase_kmod_open_dma_heap(struct kbase_kmod_dev *dev)
 
 static bool kbase_bo_cache_purge(struct kbase_kmod_dev *dev,
                                  const struct pan_kmod_vm *vm);
+static bool kbase_delay_free_drain(struct kbase_kmod_dev *dev,
+                                   const struct pan_kmod_vm *vm,
+                                   bool all);
 
 static void
 kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
@@ -551,6 +598,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
    const struct pan_kmod_allocator *allocator = base->allocator;
    kbase_bo_cache_purge(dev, NULL);
+   kbase_delay_free_drain(dev, NULL, true);
+   simple_mtx_destroy(&dev->delay_free.lock);
    simple_mtx_destroy(&dev->bo_cache.lock);
    if (dev->dma_heap_fd >= 0)
       close(dev->dma_heap_fd);
@@ -600,6 +649,10 @@ to_kbase_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
          value |= BASE_MEM_CACHED_CPU;
    }
    if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
+      value |= BASE_MEM_UNCACHED_GPU;
+   else if (kdev->gpu_uncached_system &&
+            !(flags & (PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_CSF_EVENT |
+                       PAN_KMOD_BO_FLAG_IO_COHERENT)))
       value |= BASE_MEM_UNCACHED_GPU;
    if (flags & PAN_KMOD_BO_FLAG_CSF_EVENT) {
       value |= BASE_MEM_CSF_EVENT;
@@ -717,6 +770,64 @@ kbase_bo_cache_destroy_list(struct list_head *evict)
 }
 
 static bool
+kbase_delay_free_drain(struct kbase_kmod_dev *dev, const struct pan_kmod_vm *vm,
+                       bool all)
+{
+   struct list_head evict;
+   list_inithead(&evict);
+
+   simple_mtx_lock(&dev->delay_free.lock);
+   list_for_each_entry_safe(struct kbase_kmod_bo, entry, &dev->delay_free.list,
+                            lru_link) {
+      if (vm && entry->base.exclusive_vm != vm)
+         continue;
+      if (!all && dev->delay_free.bytes <= dev->delay_free.max_bytes &&
+          dev->delay_free.count <= dev->delay_free.max_count)
+         break;
+      list_del(&entry->lru_link);
+      dev->delay_free.bytes -= entry->base.size;
+      dev->delay_free.count--;
+      list_addtail(&entry->lru_link, &evict);
+   }
+   simple_mtx_unlock(&dev->delay_free.lock);
+
+   bool drained = !list_is_empty(&evict);
+   kbase_bo_cache_destroy_list(&evict);
+   return drained;
+}
+
+static bool
+kbase_delay_free_put(struct kbase_kmod_dev *dev, struct kbase_kmod_bo *bo)
+{
+   if (!dev->delay_free.enabled || bo->base.size > dev->delay_free.max_bytes)
+      return false;
+
+   struct list_head evict;
+   list_inithead(&evict);
+
+   simple_mtx_lock(&dev->delay_free.lock);
+   list_addtail(&bo->lru_link, &dev->delay_free.list);
+   dev->delay_free.bytes += bo->base.size;
+   dev->delay_free.count++;
+
+   while (dev->delay_free.bytes > dev->delay_free.max_bytes ||
+          dev->delay_free.count > dev->delay_free.max_count) {
+      if (list_is_empty(&dev->delay_free.list))
+         break;
+      struct kbase_kmod_bo *old =
+         list_first_entry(&dev->delay_free.list, struct kbase_kmod_bo, lru_link);
+      list_del(&old->lru_link);
+      dev->delay_free.bytes -= old->base.size;
+      dev->delay_free.count--;
+      list_addtail(&old->lru_link, &evict);
+   }
+   simple_mtx_unlock(&dev->delay_free.lock);
+
+   kbase_bo_cache_destroy_list(&evict);
+   return true;
+}
+
+static bool
 kbase_bo_cache_purge(struct kbase_kmod_dev *dev, const struct pan_kmod_vm *vm)
 {
    struct list_head evict;
@@ -736,6 +847,8 @@ kbase_bo_cache_purge(struct kbase_kmod_dev *dev, const struct pan_kmod_vm *vm)
 
    bool purged = !list_is_empty(&evict);
    kbase_bo_cache_destroy_list(&evict);
+   if (kbase_delay_free_drain(dev, vm, true))
+      purged = true;
    return purged;
 }
 
@@ -968,6 +1081,8 @@ kbase_kmod_bo_free(struct pan_kmod_bo *base)
    pan_kmod_bo_cleanup(base);
    kbase_kmod_bo_clean_cpu_cache(bo);
    if (kbase_bo_cache_put(dev, bo))
+      return;
+   if (kbase_delay_free_put(dev, bo))
       return;
    kbase_kmod_bo_destroy_now(bo);
 }

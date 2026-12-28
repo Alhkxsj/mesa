@@ -2,12 +2,14 @@
 // Copyright © 2026 Arm Ltd.
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU32;
 use compiler::enum_as_u8::EnumAsU8;
 use compiler::smallvec::SmallVec;
 
+use crate::debug::{DEBUG, DebugFlags};
 use crate::ir::*;
 use crate::model::SmallConstantTable;
-use crate::ops::{LogicOp, ShiftOp};
+use crate::ops::{LogicOp, OpCopy, ShiftOp};
 
 fn supported_swizzles(
     model: &dyn Model,
@@ -283,6 +285,104 @@ impl Shader<'_> {
                     continue;
                 }
                 lower_instr(instr, self.model, &mut vec_ctx);
+            }
+        }
+    }
+
+    /// Reuse already-materialized 32-bit scalar literals within a narrow
+    /// per-block window (<= 8 instructions) when an instruction's Imm32 source
+    /// cannot be encoded inline and would otherwise emit a duplicate MOV.
+    pub fn opt_reuse_nearby_literals(&mut self) {
+        if DEBUG.contains(DebugFlags::NO_LITERAL_REUSE) {
+            return;
+        }
+        const MAX_WINDOW: usize = 8;
+        let model = self.model;
+
+        for block in self.blocks.iter_mut() {
+            let mut recent: SmallVec<(NonZeroU32, SSAValue, usize)> =
+                Default::default();
+
+            for (ip, instr) in block.instrs.iter_mut().enumerate() {
+                if matches!(instr.op, Op::PhiDst(_) | Op::PhiSrc(_)) {
+                    continue;
+                }
+
+                // Rewrite non-inlineable Imm32 sources to a nearby live SSA
+                // copy of the same literal, avoiding redundant MOVs in
+                // legalize_early without extending live ranges across blocks.
+                if !matches!(instr.op, Op::Copy(_)) {
+                    for src_idx in 0..instr.srcs().len() {
+                        let src = &instr.srcs()[src_idx];
+                        let SrcRef::Imm32(imm) = src.src_ref else {
+                            continue;
+                        };
+                        if model.op_src_supports_imm32(
+                            &instr.op,
+                            src,
+                            imm.get(),
+                        ) {
+                            continue;
+                        }
+                        if model.op_fixed_src_reg(&instr.op, src).is_some()
+                            || model.op_src_is_staging_reg(&instr.op, src)
+                        {
+                            continue;
+                        }
+                        let Some(&(_, ssa, _)) = recent
+                            .iter()
+                            .rev()
+                            .find(|(v, _, def_ip)| {
+                                *v == imm && ip.saturating_sub(*def_ip) <= MAX_WINDOW
+                            })
+                        else {
+                            continue;
+                        };
+                        let candidate = Src {
+                            src_ref: ssa.into(),
+                            swizzle: src.swizzle,
+                            src_mod: src.src_mod,
+                            last_use: src.last_use,
+                        };
+                        if model.op_src_supports_swizzle(
+                            &instr.op,
+                            &candidate,
+                            candidate.swizzle,
+                        ) && model.op_src_supports_mod(
+                            &instr.op,
+                            &candidate,
+                            candidate.src_mod,
+                        ) {
+                            instr.srcs_mut()[src_idx].src_ref = ssa.into();
+                        }
+                    }
+                }
+
+                // Record plain 32-bit scalar literal copies as reuse anchors.
+                if let Op::Copy(copy) = &instr.op {
+                    let OpCopy {
+                        dst,
+                        dst_type,
+                        src,
+                    } = copy.as_ref();
+                    if dst_type.bits() == 32
+                        && dst_type.comps() == 1
+                        && src.src_mod.is_none()
+                        && src.swizzle.is_none()
+                    {
+                        if let (DstRef::SSA(dvec), SrcRef::Imm32(imm)) =
+                            (&dst.dst_ref, &src.src_ref)
+                        {
+                            if dvec.len() == 1 {
+                                recent.retain(|(v, _, def_ip)| {
+                                    *v != *imm
+                                        && ip.saturating_sub(*def_ip) < MAX_WINDOW
+                                });
+                                recent.push((*imm, dvec[0], ip));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
