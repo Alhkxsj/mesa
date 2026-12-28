@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,8 +24,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -490,7 +493,7 @@ kbase_dvfs_us_to_ticks(uint64_t us)
 static int
 kbase_powerd_connect(void)
 {
-   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
    if (fd < 0)
       return -1;
    struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -517,8 +520,8 @@ kbase_powerd_path(char *out, size_t size)
 {
    const char *env = getenv("PANVK_KBASE_POWERD");
    if (env && env[0]) {
-      snprintf(out, size, "%s", env);
-      return access(out, X_OK) == 0;
+      int n = snprintf(out, size, "%s", env);
+      return n > 0 && (size_t)n < size && access(out, X_OK) == 0;
    }
 
    Dl_info info;
@@ -548,6 +551,29 @@ kbase_powerd_path(char *out, size_t size)
 }
 
 static bool
+kbase_powerd_wait(pid_t pid)
+{
+   int64_t deadline = os_time_get_nano() + 500000000ll;
+   bool timed_out = false;
+   for (;;) {
+      int status;
+      pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid)
+         return !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      if (w < 0 && errno != EINTR)
+         return !timed_out && errno == ECHILD;
+
+      if (os_time_get_nano() >= deadline) {
+         if (timed_out || w < 0 || kill(pid, SIGKILL) < 0)
+            return false;
+         timed_out = true;
+         deadline = os_time_get_nano() + 50000000ll;
+      }
+      usleep(5000);
+   }
+}
+
+static bool
 kbase_powerd_spawn(void)
 {
    char path[PATH_MAX];
@@ -561,16 +587,27 @@ kbase_powerd_spawn(void)
     * inherit LD_PRELOAD or other per-application state. */
    const char *verbose = getenv("PANVK_KBASE_POWERD_VERBOSE");
    const char *sock_name = getenv("PANVK_KBASE_POWERD_SOCKET");
+   const char *opp_table = getenv("PANVK_KBASE_OPP_TABLE");
    char sock_env[160];
-   char *envp[4];
+   char opp_env[PATH_MAX + 32];
+   char *envp[5];
    unsigned ei = 0;
    envp[ei++] = (char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin";
    if (verbose && verbose[0])
       envp[ei++] = (char *)"PANVK_KBASE_POWERD_VERBOSE=1";
    if (sock_name && sock_name[0]) {
-      snprintf(sock_env, sizeof(sock_env), "PANVK_KBASE_POWERD_SOCKET=%s",
-               sock_name);
+      int n = snprintf(sock_env, sizeof(sock_env), "PANVK_KBASE_POWERD_SOCKET=%s",
+                       sock_name);
+      if (n < 0 || (size_t)n >= sizeof(sock_env))
+         return false;
       envp[ei++] = sock_env;
+   }
+   if (opp_table && opp_table[0]) {
+      int n = snprintf(opp_env, sizeof(opp_env), "PANVK_KBASE_OPP_TABLE=%s",
+                       opp_table);
+      if (n < 0 || (size_t)n >= sizeof(opp_env) || strlen(opp_table) >= PATH_MAX)
+         return false;
+      envp[ei++] = opp_env;
    }
    envp[ei] = NULL;
    char *argv[] = { path, NULL };
@@ -588,21 +625,9 @@ kbase_powerd_spawn(void)
 
    pid_t pid;
    int rc = posix_spawn(&pid, path, &fa, &attr, argv, envp);
-   bool ok = (rc == 0);
-   if (ok) {
-      /* The arbiter probes hardware, binds its name, forks to detach and exits
-       * the first process right away; reap it so we never leave a zombie. */
-      int st = 0;
-      pid_t w;
-      do {
-         w = waitpid(pid, &st, 0);
-      } while (w < 0 && errno == EINTR);
-      if (w > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0))
-         ok = false;
-   }
    posix_spawnattr_destroy(&attr);
    posix_spawn_file_actions_destroy(&fa);
-   return ok;
+   return rc == 0 && kbase_powerd_wait(pid);
 }
 
 static bool
@@ -662,7 +687,8 @@ kbase_powerd_send(struct panvk_kbase_dvfs_state *state, uint64_t idle_us)
       .size = sizeof(s),
       .pid = (uint32_t)getpid(),
       .profile = state->profile,
-      .flags = state->flags,
+      .flags = state->profile == PANVK_POWER_PROFILE_DESKTOP
+                  ? state->flags & ~PANVK_POWER_FLAG_DDR : state->flags,
       .submits = __atomic_load_n(&state->submit_counter, __ATOMIC_RELAXED),
       .presents = __atomic_load_n(&state->present_counter, __ATOMIC_RELAXED),
       .frame_us_ema = __atomic_load_n(&state->ema_frame_us, __ATOMIC_RELAXED),
@@ -790,72 +816,28 @@ kbase_resolve_active_lock_path(struct panvk_kbase_dvfs_state *state)
       else
          dir = "/tmp";
    }
-   snprintf(state->active_lock_path, sizeof(state->active_lock_path), "%s/%s",
-            dir, KBASE_MTK_ACTIVE_LOCK_NAME);
+   int n = snprintf(state->active_lock_path, sizeof(state->active_lock_path),
+                    "%s/%s", dir, KBASE_MTK_ACTIVE_LOCK_NAME);
+   if (n < 0 || (size_t)n >= sizeof(state->active_lock_path))
+      state->active_lock_path[0] = '\0';
 }
 
 static int
 kbase_open_lockfile(const char *primary, const char *fallback)
 {
-   int fd = open(primary, O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-   if (fd >= 0 || !strcmp(primary, fallback))
-      return fd;
-   return open(fallback, O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-}
-
-static bool
-kbase_lock_acquire_shared(const char *primary, const char *fallback,
-                          int *fd_out, bool *held_out)
-{
-   if (*held_out)
-      return true;
-
-   int fd = kbase_open_lockfile(primary, fallback);
+   int flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+   int fd = primary[0] ? open(primary, flags, 0600) : -1;
+   if (fd < 0 && strcmp(primary, fallback))
+      fd = open(fallback, flags, 0600);
    if (fd < 0)
-      return false;
-
-   int rc;
-   do {
-      rc = flock(fd, LOCK_SH);
-   } while (rc < 0 && errno == EINTR);
-
-   if (rc < 0) {
+      return -1;
+   struct stat st;
+   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+       st.st_nlink != 1 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
       close(fd);
-      return false;
+      return -1;
    }
-
-   *fd_out = fd;
-   *held_out = true;
-   return true;
-}
-
-/* Returns an fd holding LOCK_EX if we were the last holder, -1 if others
- * still hold the lock, -2 if the lock file is unavailable. */
-static int
-kbase_lock_release_and_probe_last(const char *primary, const char *fallback,
-                                  int *fd_ptr, bool *held_ptr)
-{
-   if (*held_ptr) {
-      if (*fd_ptr >= 0)
-         close(*fd_ptr);
-      *fd_ptr = -1;
-      *held_ptr = false;
-   }
-
-   int probe = kbase_open_lockfile(primary, fallback);
-   if (probe < 0)
-      return -2;
-
-   int rc;
-   do {
-      rc = flock(probe, LOCK_EX | LOCK_NB);
-   } while (rc < 0 && errno == EINTR);
-
-   if (rc == 0)
-      return probe;
-
-   close(probe);
-   return -1;
+   return fd;
 }
 
 static bool
@@ -873,7 +855,7 @@ kbase_read_active_power_policy(char *out, size_t out_size)
 
    size_t len = (size_t)(rbr - (lbr + 1));
    if (len >= out_size)
-      len = out_size - 1;
+      return false;
    memcpy(out, lbr + 1, len);
    out[len] = '\0';
    return true;
@@ -882,21 +864,22 @@ kbase_read_active_power_policy(char *out, size_t out_size)
 static void
 kbase_restore_power_policy_if_last(struct panvk_kbase_dvfs_state *state)
 {
-   int probe = kbase_lock_release_and_probe_last(
-      state->active_lock_path, KBASE_MTK_ACTIVE_LOCK_FALLBACK,
-      &state->active_lock_fd, &state->active_lock_held);
-
-   if (probe == -1)
+   if (!state->active_lock_held)
       return;
 
-   char restore[72];
-   snprintf(restore, sizeof(restore), "%s\n",
-            state->orig_power_policy[0] ? state->orig_power_policy
-                                        : "coarse_demand");
-   kbase_sysfs_write("/sys/class/misc/mali0/device", "power_policy", restore);
-
-   if (probe >= 0)
-      close(probe);
+   int fd = state->active_lock_fd;
+   char current[64];
+   if (state->orig_power_policy[0] && flock(fd, LOCK_EX | LOCK_NB) == 0 &&
+       kbase_read_active_power_policy(current, sizeof(current)) &&
+       !strcmp(current, "always_on")) {
+      char restore[sizeof(state->orig_power_policy) + 1];
+      snprintf(restore, sizeof(restore), "%s\n", state->orig_power_policy);
+      kbase_sysfs_write("/sys/class/misc/mali0/device", "power_policy", restore);
+   }
+   close(fd);
+   state->active_lock_fd = -1;
+   state->active_lock_held = false;
+   state->orig_power_policy[0] = '\0';
 }
 
 static void *
@@ -934,44 +917,52 @@ kbase_power_policy_touch(struct panvk_kbase_dvfs_state *state, int64_t now)
    if (state->power_always_on)
       return;
 
-   kbase_lock_acquire_shared(state->active_lock_path,
-                             KBASE_MTK_ACTIVE_LOCK_FALLBACK,
-                             &state->active_lock_fd, &state->active_lock_held);
+   int fd = kbase_open_lockfile(state->active_lock_path,
+                                KBASE_MTK_ACTIVE_LOCK_FALLBACK);
+   if (fd < 0)
+      return;
 
-   char cur_policy[64];
-   bool policy_ok = false;
-   if (kbase_read_active_power_policy(cur_policy, sizeof(cur_policy))) {
-      if (strcmp(cur_policy, "always_on") != 0) {
-         snprintf(state->orig_power_policy, sizeof(state->orig_power_policy),
-                  "%s", cur_policy);
-         policy_ok = kbase_sysfs_write("/sys/class/misc/mali0/device",
-                                       "power_policy", "always_on\n");
-      } else {
-         if (!state->orig_power_policy[0])
-            snprintf(state->orig_power_policy,
-                     sizeof(state->orig_power_policy), "%s", "coarse_demand");
-         policy_ok = true;
-      }
+   char *original = state->orig_power_policy;
+   const size_t size = sizeof(state->orig_power_policy);
+   memset(original, 0, size);
+   if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      if (!kbase_read_active_power_policy(original, size))
+         goto fail;
+      if (!strcmp(original, "always_on"))
+         original[0] = '\0';
+      if (pwrite(fd, original, size, 0) != (ssize_t)size)
+         goto fail;
+      if (flock(fd, LOCK_SH | LOCK_NB) < 0)
+         goto fail;
+      if (original[0] &&
+          !kbase_sysfs_write("/sys/class/misc/mali0/device", "power_policy",
+                             "always_on\n"))
+         goto fail;
+   } else {
+      if (errno != EWOULDBLOCK || flock(fd, LOCK_SH | LOCK_NB) < 0 ||
+          pread(fd, original, size, 0) != (ssize_t)size || original[size - 1])
+         goto fail;
    }
 
-   if (policy_ok) {
-      state->power_always_on = true;
-      if (!state->power_thread_started) {
-         if (pthread_create(&state->power_thread, NULL,
-                            kbase_power_hysteresis_thread, state) == 0) {
-            state->power_thread_started = true;
-         } else {
-            state->power_always_on = false;
-            kbase_restore_power_policy_if_last(state);
-         }
+   state->active_lock_fd = fd;
+   state->active_lock_held = true;
+   state->power_always_on = true;
+   if (!state->power_thread_started) {
+      if (pthread_create(&state->power_thread, NULL,
+                         kbase_power_hysteresis_thread, state) == 0) {
+         state->power_thread_started = true;
       } else {
-         pthread_cond_broadcast(&state->power_cond);
+         state->power_always_on = false;
+         kbase_restore_power_policy_if_last(state);
       }
-   } else if (state->active_lock_held) {
-      close(state->active_lock_fd);
-      state->active_lock_fd = -1;
-      state->active_lock_held = false;
+   } else {
+      pthread_cond_broadcast(&state->power_cond);
    }
+   return;
+
+fail:
+   close(fd);
+   original[0] = '\0';
 }
 
 /* --------------------------------------------------------- public API */
@@ -1005,6 +996,7 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
    const char *mtk_opt = getenv("PANVK_KBASE_MTK_BOOST");
    const char *prof_opt = getenv("PANVK_KBASE_MTK_PROFILE");
    const char *dvfs_opt = os_get_option("PANVK_KBASE_DVFS");
+   const bool profile_desktop = prof_opt && !strcasecmp(prof_opt, "desktop");
    if ((mtk_opt && !strcmp(mtk_opt, "0")) ||
        (prof_opt && !strcmp(prof_opt, "off")) ||
        (dvfs_opt && !strcmp(dvfs_opt, "none")))
@@ -1020,7 +1012,7 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
       return NULL;
 
    /* Keep launcher UI / compositors / driver probes on platform DVFS. */
-   if (!forced && kbase_is_launcher_ui_process())
+   if (!forced && !profile_desktop && kbase_is_launcher_ui_process())
       return NULL;
 
    if (access("/proc/ged", F_OK) != 0 &&
@@ -1036,13 +1028,15 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
    kbase_resolve_active_lock_path(state);
 
    state->profile = PANVK_POWER_PROFILE_AUTO;
-   if (prof_opt && !strcmp(prof_opt, "max"))
+   if (profile_desktop)
+      state->profile = PANVK_POWER_PROFILE_DESKTOP;
+   else if (prof_opt && !strcmp(prof_opt, "max"))
       state->profile = PANVK_POWER_PROFILE_MAX;
    else if (prof_opt && !strcmp(prof_opt, "balanced"))
       state->profile = PANVK_POWER_PROFILE_BALANCED;
 
    const char *ddr_opt = getenv("PANVK_KBASE_DDR_BOOST");
-   if (!ddr_opt || strcmp(ddr_opt, "0") != 0)
+   if (!profile_desktop && (!ddr_opt || strcmp(ddr_opt, "0") != 0))
       state->flags |= PANVK_POWER_FLAG_DDR;
 
    const char *hyst_env = getenv("PANVK_KBASE_IDLE_HYSTERESIS_MS");
