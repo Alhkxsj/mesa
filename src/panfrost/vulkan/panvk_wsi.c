@@ -80,10 +80,19 @@ panvk_kbase_sync_file_device_finalize(struct util_sync_provider *provider)
 }
 
 static VkResult
-panvk_kbase_sync_file_kcpu_error(void)
+panvk_kbase_sync_file_kcpu_error(bool *failed)
 {
-   return errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY :
-                            VK_ERROR_FEATURE_NOT_PRESENT;
+   switch (errno) {
+   case ENOSYS:
+   case EOPNOTSUPP:
+   case EINVAL:
+      *failed = true;
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   case ENOMEM:
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   default:
+      return VK_ERROR_UNKNOWN;
+   }
 }
 
 VkResult
@@ -96,10 +105,15 @@ panvk_kbase_sync_export_sync_file_kcpu(
    *sync_file = -1;
 
    struct panvk_device *dev = to_panvk_device(device);
-   if (!dev->kbase.ctx || !device->sync || !device->sync->finalize)
+   if (!dev->kbase.ctx || !device->sync)
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    simple_mtx_lock(&sync_file_devices.lock);
+   if (!device->sync->finalize) {
+      simple_mtx_unlock(&sync_file_devices.lock);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
    struct panvk_kbase_sync_file_device *state = sync_file_devices.devices;
    while (state && state->device != device)
       state = state->next;
@@ -128,13 +142,13 @@ panvk_kbase_sync_export_sync_file_kcpu(
       simple_mtx_unlock(&sync_file_devices.lock);
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
+
+   VkResult result;
+   int fd = -1;
    if (!*kcpu) {
       *kcpu = kbase_csf_kcpu_create(state->ctx);
-      if (!*kcpu) {
-         *failed = true;
-         simple_mtx_unlock(&sync_file_devices.lock);
-         return panvk_kbase_sync_file_kcpu_error();
-      }
+      if (!*kcpu)
+         goto fail_kcpu;
    }
 
    /* Batch CQS waits into as few KCPU_QUEUE_ENQUEUE ioctls as possible
@@ -162,26 +176,24 @@ panvk_kbase_sync_export_sync_file_kcpu(
             .nr_objs = batch,
          },
       };
-      if (kbase_csf_kcpu_enqueue(*kcpu, &command)) {
-         *failed = true;
-         simple_mtx_unlock(&sync_file_devices.lock);
-         return panvk_kbase_sync_file_kcpu_error();
-      }
+      if (kbase_csf_kcpu_enqueue(*kcpu, &command))
+         goto fail_kcpu;
       i += batch;
    }
 
-   int fd = -1;
-   if (kbase_csf_kcpu_fence_signal(*kcpu, &fd)) {
-      if (fd >= 0)
-         close(fd);
-      *failed = true;
-      simple_mtx_unlock(&sync_file_devices.lock);
-      return panvk_kbase_sync_file_kcpu_error();
-   }
+   if (kbase_csf_kcpu_fence_signal(*kcpu, &fd))
+      goto fail_kcpu;
 
    simple_mtx_unlock(&sync_file_devices.lock);
    *sync_file = fd;
    return VK_SUCCESS;
+
+fail_kcpu:
+   result = panvk_kbase_sync_file_kcpu_error(failed);
+   simple_mtx_unlock(&sync_file_devices.lock);
+   if (fd >= 0)
+      close(fd);
+   return result;
 }
 
 static bool
@@ -248,9 +260,9 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
 
    /* Software presentation is opt-in via PANVK_KBASE_WSI_SW=1; native dma-heap
     * WSI is the default on kbase (see panvk_kbase_wsi_mode()). */
+   const bool uses_kbase = panvk_physical_device_uses_kbase(physical_device);
    const bool sw_device =
-      panvk_physical_device_uses_kbase(physical_device) &&
-      panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW;
+      uses_kbase && panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW;
 
    /* Termux:X11 and Winlator present raw dma-buf FDs through the DRI3
     * PixmapFromBuffers request with a private modifier (1274) and do not
@@ -266,11 +278,10 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
        (dri3_option &&
         (!strcmp(dri3_option, "raw") || !strcmp(dri3_option, "termux"))));
    const bool kcpu_fences =
-       !sw_device && panvk_wsi_kcpu_fences_enabled(physical_device);
+      !sw_device && panvk_wsi_kcpu_fences_enabled(physical_device);
    const char *idle_fence_option = getenv("PANVK_KBASE_DRI3_IDLE_FENCE");
    const bool no_present_idle_fence =
-      !sw_device && !raw_fd_dri3 &&
-      panvk_physical_device_uses_kbase(physical_device) &&
+      uses_kbase && !sw_device && !raw_fd_dri3 &&
       (!idle_fence_option || !strcmp(idle_fence_option, "0"));
 
    result = wsi_device_init(&physical_device->wsi_device,
@@ -282,19 +293,20 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
                                /* kbase cannot attach a GPU completion fence to
                                 * the exported dma-buf, so wait for rendering
                                 * before queueing the image for presentation. */
-                                .wait_present_before_queue = !sw_device,
+                               .wait_present_before_queue = uses_kbase && !sw_device,
                                .x11_use_raw_fd_modifier = raw_fd_dri3,
-                                .x11_no_present_idle_fence = no_present_idle_fence,
+                               .x11_no_present_idle_fence = no_present_idle_fence,
 #ifdef HAVE_PAN_KMOD_KBASE
-                                .x11_skip_dmabuf_sync =
-                                   kbase_kmod_dev_dma_heap_is_uncached(physical_device->kmod.dev),
+                               .x11_skip_dmabuf_sync =
+                                  kbase_kmod_dev_dma_heap_is_uncached(
+                                     physical_device->kmod.dev),
 #endif
                             });
    if (result != VK_SUCCESS)
       return result;
 
-    physical_device->wsi_device.export_present_fence = kcpu_fences;
-    if (panvk_physical_device_uses_kbase(physical_device))
+   physical_device->wsi_device.export_present_fence = kcpu_fences;
+   if (uses_kbase)
       p_atomic_set(
          &physical_device->wsi_device.cached_sync_file_import_export_result,
          VK_ERROR_FEATURE_NOT_PRESENT - 1);
@@ -302,8 +314,7 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
    /* kbase sync state lives in userspace seqnos and cannot be copied as DRM
     * syncobj payloads. Keep even empty WSI submits on the real queue so
     * present fences are backed by the kbase submission timeline. */
-   physical_device->wsi_device.disable_unordered_submits =
-      panvk_physical_device_uses_kbase(physical_device);
+   physical_device->wsi_device.disable_unordered_submits = uses_kbase;
 
    /* DRM format modifiers are negotiated on dma-buf based platforms (Wayland,
     * display, headless).  The X11 raw-FD / no-idle-fence paths (Termux:X11,
@@ -312,8 +323,7 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
     * the previous linear-only behaviour on every platform. */
    const char *no_mods = getenv("PANVK_KBASE_WSI_NO_MODIFIERS");
    physical_device->wsi_device.supports_modifiers =
-      !(panvk_physical_device_uses_kbase(physical_device) && no_mods &&
-        strcmp(no_mods, "0") != 0);
+      !(uses_kbase && no_mods && strcmp(no_mods, "0") != 0);
    physical_device->wsi_device.can_present_on_device =
       panvk_can_present_on_device;
 
