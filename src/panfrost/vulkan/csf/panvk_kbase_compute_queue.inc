@@ -807,7 +807,7 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
     * fragment work per group, and the exception is registered on the
     * fragment stream of that same group.  On the multi-CSG layout this is
     * deliberately off (the legacy per-queue groups never set csi_handlers). */
-   const bool oom_handler =
+   bool oom_handler =
       single_csg && panvk_device_kbase_heap_ops(dev);
    struct kbase_csf_group *single_group = NULL;
    if (single_csg) {
@@ -839,8 +839,29 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
          dev->kbase.dvs_enabled = false;
          dev->kbase.dvs_disabled = true;
       }
-      if (!single_group)
+      /* Some kernels report UAPI >= 1.18 but do not implement the 40-byte
+       * CS_QUEUE_GROUP_CREATE_1_18 ioctl (ioctl nr 58); for example the
+       * MediaTek MT6983 (Mali-G710) kernel reports UAPI 1.18 and only accepts
+       * the 32-byte 1.6 layout, which cannot carry csi_handlers.  kbase then
+       * rejects a group created with the tiler-OOM exception handler (ENOTSUP).
+       * Retry without the handler and fall back to CPU-driven tiler heap
+       * renewal so device creation succeeds on those kernels. */
+      if (!single_group && oom_handler && errno == ENOTSUP) {
+         oom_handler = false;
+         dev->kbase.tiler_heap_ops = false;
+         single_group = kbase_csf_group_create(dev->kbase.ctx,
+                                               PANVK_SUBQUEUE_COUNT, priority,
+                                               false, 0);
+         if (single_group)
+            mesa_logw("panvk/kbase: kernel has no CS exception-handler CSG "
+                      "layout (UAPI 1.18 without ioctl 58); using the 1.6 "
+                      "layout and CPU tiler-heap renewal\n");
+      }
+      if (!single_group) {
+         mesa_loge("panvk/kbase: kbase_csf_group_create failed: %s\n",
+                   strerror(errno));
          return VK_ERROR_INITIALIZATION_FAILED;
+      }
    } else {
       dev->kbase.dvs_enabled = false;
       dev->kbase.dvs_disabled = true;
