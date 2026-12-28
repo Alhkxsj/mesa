@@ -867,7 +867,9 @@ impl AffinityMapBuilder<'_> {
             if let Some(repr) = phi_webs[idx] {
                 if let Some(&rb) = web_reg.get(&repr) {
                     let a = self.ssa_affinities.get_mut_by_idx(idx);
-                    if a.reg_byte().is_none() {
+                    let bytes = rb..(rb + u16::from(repr.bytes()));
+                    if a.reg_byte().is_none() && !a.interferes_with_fixed(bytes)
+                    {
                         a.reg_byte = rb;
                     }
                 }
@@ -1446,6 +1448,8 @@ impl LocalRegAlloc<'_> {
             .expect("Out of registers!");
         if self.arena.round_robin {
             self.search_start.set(b + u16::from(bytes));
+        } else {
+            self.search_start.set(0);
         }
         b..(b + u16::from(bytes))
     }
@@ -1544,7 +1548,7 @@ impl LocalRegAlloc<'_> {
                     });
 
                     // Increment the round-robin past the whole vector
-                    if self.arena.round_robin {
+                    if self.arena.is_reg() {
                         self.search_start.set(
                             bytes.start + u16::from(a.vec_size) - vec_offset,
                         );
@@ -1640,6 +1644,7 @@ impl LocalRegAlloc<'_> {
         if let Some(phi_bytes) = self.ssa_ref_phi_bytes(vec) {
             if self.is_aligned_unpinned_range(p, phi_bytes.clone(), align)
                 && self.bytes_are_unused(phi_bytes.clone())
+                && self.affinities.fixed_cost(vec, phi_bytes.clone()) == 0
             {
                 debug_assert_eq!(phi_bytes.len(), usize::from(ssa_bytes));
                 return phi_bytes;

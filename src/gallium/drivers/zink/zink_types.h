@@ -765,7 +765,7 @@ struct zink_bo {
 
    struct zink_bo_usage reads;
    struct zink_bo_usage writes;
-   bool gpu_written;
+   uint8_t gpu_written;
 
    struct pb_cache_entry cache_entry[];
 };

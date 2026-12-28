@@ -262,8 +262,8 @@ impl<A: AllocSSA> DstModProp<'_, A> {
                 let ssa = vec[0];
 
                 let src_type = SrcType::from_src(&op.src, DataType::F32);
-                let clamp_changed =
-                    self.try_remove_clamp(&mut op.clamp, ssa, src_type);
+                let clamp_changed = op.src.src_mod.is_none()
+                    && self.try_remove_clamp(&mut op.clamp, ssa, src_type);
 
                 if let Some(ssa_f16) = self.def_f16.get(&ssa) {
                     // If our source is now an f16, we need to convert to a
@@ -296,8 +296,8 @@ impl<A: AllocSSA> DstModProp<'_, A> {
                 let ssa = vec[0];
 
                 let src_type = SrcType::from_src(src, op.dst_type);
-                let clamp_changed =
-                    self.try_remove_clamp(&mut op.clamp, ssa, src_type);
+                let clamp_changed = src.src_mod.is_none()
+                    && self.try_remove_clamp(&mut op.clamp, ssa, src_type);
 
                 if let Some(ssa_f16) = self.def_f16.get(&ssa) {
                     debug_assert!(op.dst_type == DataType::F32);

@@ -2565,16 +2565,46 @@ zink_resource_needs_host_invalidate(const struct zink_resource *res)
    if (zink_panvk_cache_opt_disabled())
       return true;
    const struct zink_resource_object *obj = res->obj;
-   const struct zink_bo *bo = obj->bo;
-   if (!bo || bo->gpu_written || bo->writes.u)
+   struct zink_bo *bo = obj->bo;
+   if (!bo || zink_bo_gpu_written(bo) || bo->writes.u)
       return true;
    if (!bo->mem && bo->type == ZINK_BO_SLAB && bo->u.slab.real &&
-       bo->u.slab.real->gpu_written)
+       zink_bo_gpu_written(bo->u.slab.real))
       return true;
    if (res->base.is_shared || res->base.is_user_ptr ||
        obj->exportable || obj->exportable_dmabuf || obj->imported_mem)
       return true;
    return false;
+}
+
+static bool
+invalidate_buffer_range(struct zink_screen *screen, struct zink_resource *res,
+                        VkDeviceSize offset, VkDeviceSize size, bool write)
+{
+   struct zink_resource_object *obj = res->obj;
+   if (!size || obj->coherent || !zink_resource_needs_host_invalidate(res))
+      return true;
+
+   VkMappedMemoryRange ranges[2];
+   unsigned count = 0;
+   offset += obj->offset;
+   if (write) {
+      const VkDeviceSize mask = screen->info.props.limits.nonCoherentAtomSize - 1;
+      const VkDeviceSize end = offset + size;
+      if (offset & mask)
+         ranges[count++] = zink_resource_init_mem_range(screen, obj, offset, 1);
+      if ((end & mask) && end < obj->size &&
+          (!count || end > ranges[0].offset + ranges[0].size))
+         ranges[count++] = zink_resource_init_mem_range(screen, obj, end - 1, 1);
+   } else {
+      ranges[count++] = zink_resource_init_mem_range(screen, obj, offset, size);
+   }
+
+   if (count && VKSCR(InvalidateMappedMemoryRanges)(screen->dev, count, ranges) != VK_SUCCESS) {
+      mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+      return false;
+   }
+   return true;
 }
 
 /* Panfrost + Freedreno style UMA zero-stall BO shadowing for read-only-busy
@@ -2665,22 +2695,14 @@ shadow_readonly_busy_buffer(struct zink_context *ctx,
       valid_end = MIN2((uint32_t)res->valid_buffer_range.end, width0);
    }
 
-   if (valid_start < valid_end && !res->obj->coherent &&
-       zink_resource_needs_host_invalidate(res)) {
-      VkMappedMemoryRange inv =
-         zink_resource_init_mem_range(screen, res->obj,
-                                      res->obj->offset + valid_start,
-                                      valid_end - valid_start);
-      if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &inv) != VK_SUCCESS) {
-         mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+   if (valid_start < valid_end) {
+      if (!invalidate_buffer_range(screen, res, valid_start, valid_end - valid_start, false)) {
          zink_bo_unmap(screen, new_obj->bo);
          zink_bo_unmap(screen, res->obj->bo);
          zink_resource_object_reference(screen, &new_obj, NULL);
          return NULL;
       }
-   }
 
-   if (valid_start < valid_end) {
       uint32_t pre_len = 0;
       uint32_t suf_start = valid_end;
       uint32_t suf_len = 0;
@@ -2827,6 +2849,12 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
        (dst->obj->bo->writes.u && zink_batch_usage_is_unflushed(dst->obj->bo->writes.u)))
       return false;
 
+   uint8_t *src_base = zink_bo_map(screen, src->obj->bo);
+   if (!src_base)
+      return false;
+   if (!invalidate_buffer_range(screen, src, src_offset, size, false))
+      goto fail_src;
+
    uint8_t *dst_ptr = NULL;
    const bool dst_read_busy =
       !zink_resource_usage_check_completion(screen, dst, ZINK_RESOURCE_ACCESS_READ);
@@ -2836,18 +2864,14 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
       dst_ptr = shadow_readonly_busy_buffer(
          ctx, dst, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &dst_box);
       if (!dst_ptr)
-         return false;
+         goto fail_src;
    } else {
       uint8_t *dst_base = zink_bo_map(screen, dst->obj->bo);
       if (!dst_base)
-         return false;
+         goto fail_src;
+      if (!invalidate_buffer_range(screen, dst, dst_offset, size, true))
+         goto fail_dst;
       dst_ptr = dst_base + dst_offset;
-   }
-
-   uint8_t *src_base = zink_bo_map(screen, src->obj->bo);
-   if (!src_base) {
-      zink_bo_unmap(screen, dst->obj->bo);
-      return false;
    }
 
    memcpy(dst_ptr, src_base + src_offset, size);
@@ -2855,8 +2879,10 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
       VkMappedMemoryRange fl =
          zink_resource_init_mem_range(screen, dst->obj,
                                       dst->obj->offset + dst_offset, size);
-      if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &fl) != VK_SUCCESS)
+      if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &fl) != VK_SUCCESS) {
          mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
+         goto fail_dst;
+      }
    }
    zink_bo_unmap(screen, src->obj->bo);
    zink_bo_unmap(screen, dst->obj->bo);
@@ -2869,6 +2895,12 @@ zink_try_cpu_copy_buffer(struct zink_context *ctx,
    if (dst->real_buffer_range)
       util_range_add(&dst->base.b, dst->real_buffer_range, dst_offset, dst_offset + size);
    return true;
+
+fail_dst:
+   zink_bo_unmap(screen, dst->obj->bo);
+fail_src:
+   zink_bo_unmap(screen, src->obj->bo);
+   return false;
 }
 
 
@@ -2912,18 +2944,20 @@ zink_transfer_copy_bufimage(struct zink_context *ctx,
 }
 
 ALWAYS_INLINE static void
-align_offset_size(const VkDeviceSize alignment, VkDeviceSize *offset, VkDeviceSize *size, VkDeviceSize obj_size)
+align_offset_size(const VkDeviceSize alignment, VkDeviceSize *offset, VkDeviceSize *size, VkDeviceSize mem_size)
 {
-   VkDeviceSize align = *offset % alignment;
-   if (alignment - 1 > *offset)
-      *offset = 0;
-   else
-      *offset -= align, *size += align;
-   align = alignment - (*size % alignment);
-   if (*offset + *size + align > obj_size)
-      *size = obj_size - *offset;
-   else
-      *size += align;
+   if (!*size || *offset >= mem_size) {
+      *size = 0;
+      return;
+   }
+
+   const VkDeviceSize mask = alignment - 1;
+   VkDeviceSize end = *offset + MIN2(*size, mem_size - *offset);
+   const VkDeviceSize remainder = end & mask;
+   if (remainder)
+      end += MIN2(alignment - remainder, mem_size - end);
+   *offset &= ~mask;
+   *size = end - *offset;
 }
 
 VkMappedMemoryRange
@@ -2998,6 +3032,9 @@ zink_buffer_map(struct pipe_context *pctx,
                     struct pipe_transfer **transfer)
 {
    MESA_TRACE_FUNC();
+   if (!box->width)
+      return NULL;
+
    struct zink_context *ctx = zink_context(pctx);
    struct zink_screen *screen = zink_screen(pctx->screen);
    struct zink_resource *res = zink_resource(pres);
@@ -3490,6 +3527,9 @@ zink_transfer_flush_region(struct pipe_context *pctx,
                            struct pipe_transfer *ptrans,
                            const struct pipe_box *box)
 {
+   if (!box->width)
+      return;
+
    struct zink_context *ctx = zink_context(pctx);
    struct zink_resource *res = zink_resource(ptrans->resource);
    struct zink_transfer *trans = (struct zink_transfer *)ptrans;

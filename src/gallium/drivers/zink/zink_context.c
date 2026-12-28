@@ -5165,6 +5165,9 @@ void
 zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zink_resource *src,
                  unsigned dst_offset, unsigned src_offset, unsigned size, bool unsync)
 {
+   if (!size)
+      return;
+
    if (!unsync && zink_try_cpu_copy_buffer(ctx, dst, src, dst_offset, src_offset, size))
       return;
 

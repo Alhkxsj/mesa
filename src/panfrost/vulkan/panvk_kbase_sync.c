@@ -327,17 +327,16 @@ kbase_sync_probe(struct vk_sync *sync, enum vk_sync_wait_flags flags,
    /* First perform a zero-timeout lockless probe so already-retired GPU work
     * completes with zero clock_gettime() calls; only compute the monotonic
     * wait slice if the completion is genuinely still in flight. */
-   VkResult result = completion->ops.wait(completion->data,
-                                          completion->target_count,
-                                          completion->targets, 0);
-   if (result == VK_TIMEOUT && deadline != 0) {
+   VkResult result = VK_TIMEOUT;
+   if (deadline && completion->ops.describe) {
+      result = completion->ops.wait(completion->data, completion->target_count,
+                                    completion->targets, 0);
+   }
+   if (result == VK_TIMEOUT) {
       uint64_t wait_deadline =
          slice_deadline ? kbase_sync_slice(deadline) : deadline;
-      if (wait_deadline != 0) {
-         result = completion->ops.wait(completion->data,
-                                       completion->target_count,
-                                       completion->targets, wait_deadline);
-      }
+      result = completion->ops.wait(completion->data, completion->target_count,
+                                    completion->targets, wait_deadline);
    }
    if (result != VK_SUCCESS && result != VK_TIMEOUT && result >= 0)
       result = VK_ERROR_UNKNOWN;
@@ -512,11 +511,13 @@ struct kbase_sync_file_waiter {
 static int
 kbase_sync_file_poll_timeout(uint64_t deadline)
 {
+   if (!deadline)
+      return 0;
    if (deadline == UINT64_MAX)
       return -1;
 
    uint64_t now = os_time_get_nano();
-   if (!deadline || deadline <= now)
+   if (deadline <= now)
       return 0;
 
    uint64_t remaining = deadline - now;

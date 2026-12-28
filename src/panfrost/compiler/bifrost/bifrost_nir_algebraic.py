@@ -32,7 +32,7 @@ algebraic_late = [
 
     # Fuse Mali-specific clamps
     (('fmin', ('fmax', a, -1.0), 1.0), ('fsat_signed', a)),
-    (('fmax', ('fmin', a, 1.0), -1.0), ('fsat_signed', a)),
+    (('fmax', ('fmin(nnan)', a, 1.0), -1.0), ('fsat_signed', a)),
     (('fmax', a, 0.0), ('fclamp_pos', a)),
 
     (('bcsel_pan', 'b@32', ('iadd', 'a@32', 1), a), ('iadd', a, ('b2i32', b))),

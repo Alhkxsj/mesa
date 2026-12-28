@@ -53,7 +53,7 @@ pub fn repair_cfg(s: &mut Shader) {
 
     for bi in 0..n {
         let current_label = s.blocks[bi].label;
-        let fall_label = s.blocks.get(bi + 1).map(|x| x.label);
+        let fall_label = s.blocks.get(bi + 1).map(|x| remap[&x.label]);
 
         let Some(last) = s.blocks[bi].instrs.last_mut() else {
             continue; // Skip, will be removed by remapping
@@ -75,8 +75,7 @@ pub fn repair_cfg(s: &mut Shader) {
 
                 let fall_label =
                     fall_label.expect("Cannot fall through last block");
-                let fall_through = *remap.get(&fall_label).unwrap();
-                cfg.add_edge(current_label, fall_through);
+                cfg.add_edge(current_label, fall_label);
             }
             Op::Nop(_) => {
                 assert!(last.flow.get_end_shader());
