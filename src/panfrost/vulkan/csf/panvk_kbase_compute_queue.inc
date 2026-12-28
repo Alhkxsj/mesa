@@ -1531,7 +1531,13 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
          rearm[j].target = ++planned[j];
          uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
                                 PANVK_SUBQUEUE_COUNT * 4096;
-         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t), heap,
+         /* The rearm streams only drain prior work; keep them on the current
+          * heap so the shared heap descriptor still matches what in-flight
+          * frames read until they have retired. */
+         uint64_t rearm_heap = renew_heap ?
+            kbase_kmod_heap_context(queue->kbase.heap) : heap;
+         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t),
+                                   rearm_heap,
                                    NULL, 0, NULL, 0, NULL, 0, &rearm[j])) {
             result = VK_ERROR_UNKNOWN;
             goto out;
@@ -1712,15 +1718,23 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
    }
    if (renew_heap) {
       struct kbase_kmod_heap *old = queue->kbase.heap;
+      /* Drain all previously submitted VT/FRAG work before rewriting the
+       * shared tiler-heap descriptor.  In-flight frames dereference
+       * queue->tiler_heap.desc while running; with async submission (and
+       * without the CS exception-handler CSG layout) the previous frames can
+       * still be executing here, and overwriting base/bottom/top underneath
+       * them corrupts the heap and kills the queue group.  The rearm streams
+       * are encoded with the old heap and run after every prior entry on
+       * those queues, so waiting for them guarantees the descriptor is idle. */
+      const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
+      result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
+      if (result != VK_SUCCESS)
+         goto out;
       queue->kbase.retired_heap = old;
       queue->kbase.heap = replacement;
       replacement = NULL;
       kbase_graphics_heap_desc(queue, queue->kbase.heap);
       pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
-      const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
-      result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
-      if (result != VK_SUCCESS)
-         goto out;
       if (!queue->kbase.hide_retire_enabled ||
           !kbase_retire_heap_async(queue, old)) {
          const uint64_t destroy_t0 =
