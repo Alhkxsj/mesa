@@ -2896,7 +2896,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                                 (wsi->sw || wsi->wait_present_before_queue);
 #ifdef HAVE_LIBDRM
        if (!swapchain->is_headless && !swapchain->async_present_fence_wait &&
-           wsi->export_present_fence &&
+           (wsi->export_present_fence || swapchain->use_dma_buf_fences) &&
            !swapchain->image_info.explicit_sync &&
            swapchain->dma_buf_semaphore == VK_NULL_HANDLE) {
           VkResult attach_result = wsi_signal_dma_buf_from_fence(swapchain, image,

@@ -94,6 +94,7 @@ struct wsi_device {
 
    bool supports_modifiers;
    bool export_present_fence;
+   bool wayland_dma_buf_fences;
    uint32_t maxImageDimension2D;
    uint32_t optimalBufferCopyRowPitchAlignment;
    VkPresentModeKHR override_present_mode;

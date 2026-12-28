@@ -1034,7 +1034,13 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
    res->obj->dt_idx = UINT32_MAX;
    /* pick up pending present mode updates here */
    if (cdt->present_mode != cdt->swapchain->scci.presentMode) {
-      VkResult ret = update_swapchain(screen, cdt, cdt->caps.currentExtent.width, cdt->caps.currentExtent.height);
+      uint32_t w = cdt->caps.currentExtent.width;
+      uint32_t h = cdt->caps.currentExtent.height;
+      if (w == 0xFFFFFFFF || h == 0xFFFFFFFF) {
+         w = cdt->swapchain->scci.imageExtent.width;
+         h = cdt->swapchain->scci.imageExtent.height;
+      }
+      VkResult ret = update_swapchain(screen, cdt, w, h);
       if (ret != VK_SUCCESS)
          mesa_loge("zink: failed to set swap interval!");
    }
