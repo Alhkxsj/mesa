@@ -1834,9 +1834,11 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             uint64_t frq = kbase_arch_cntfrq();
             uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
             uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
+            uint64_t short_spin_ticks = (15ull * frq) / 1000000ull;
             uint64_t cur_ticks = kbase_arch_cntvct();
             uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);
             uint32_t spin_iter = 0;
+            bool short_tail_armed = false;
 
             while (cur_ticks < deadline_ticks) {
                if ((spin_iter & 15u) == 0 && ctx_is_lost(ctx)) {
@@ -1883,10 +1885,15 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                }
                if (use_wfe && wfe_q) {
                   if ((deadline_ticks - cur_ticks) < wfe_min_ticks) {
-                     /* Avoid falling back to a ~100us ISB busy-spin tail once
-                      * remaining WFE budget drops below the event-stream period;
-                      * exit straight into ppoll instead of burning CPU. */
-                     break;
+                     if (!short_tail_armed) {
+                        deadline_ticks =
+                           MIN2(deadline_ticks, cur_ticks + short_spin_ticks);
+                        short_tail_armed = true;
+                     }
+                     kbase_spin_backoff(spin_iter);
+                     if ((++spin_iter & 7u) == 0)
+                        cur_ticks = kbase_arch_cntvct();
+                     continue;
                   }
                   /* Arm the exclusive monitor on the ACE-Lite coherent seqno line
                    * and enter low-power WFE until the GPU's SYNC_ADD64 snoop clears
@@ -2008,6 +2015,12 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
          mtx_unlock(&ctx->reader_lock);
          errno = ECANCELED;
          WAIT_RETURN(-1);
+      }
+      int recheck = check_wait_targets(queues, count, targets, last_seen,
+                                       diag ? first_done_ns : NULL);
+      if (recheck) {
+         mtx_unlock(&ctx->reader_lock);
+         WAIT_RETURN(recheck);
       }
       now = monotonic_ns();
       if (!now || now >= abs_timeout_ns) {

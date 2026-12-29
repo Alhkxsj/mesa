@@ -88,6 +88,19 @@ struct panfrost_csf_batch {
       unsigned current_ep_sb;
    } cs;
 
+   struct {
+      bool valid;
+      uint64_t vertex_tsd;
+      uint64_t fragment_tsd;
+      uint64_t tsd_0;
+      uint64_t tiler_ctx;
+      uint64_t scissor_box;
+      uint64_t viewport_high;
+      uint64_t viewport_low;
+      uint64_t blend_desc;
+      uint64_t zsd;
+   } idvs_shadow;
+
    /* Pool used to allocate CS chunks. */
    struct panfrost_pool cs_chunk_pool;
 

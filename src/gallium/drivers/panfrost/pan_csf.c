@@ -478,6 +478,9 @@ void
 GENX(csf_select_endpoint_sb)(struct panfrost_batch *batch,
                              enum panfrost_scoreboard_slot slot)
 {
+   if (slot != PANFROST_SB_RENDER || batch->csf.cs.current_ep_sb != slot)
+      batch->csf.idvs_shadow.valid = false;
+
    if (batch->csf.cs.current_ep_sb == slot)
       return;
 
@@ -520,6 +523,7 @@ GENX(csf_init_batch)(struct panfrost_batch *batch)
    /* Setup the queue builder. Render batches need compute enabled for XFB. */
    batch->csf.cs.builder = malloc(sizeof(struct cs_builder));
    batch->csf.cs.current_ep_sb = ~0u;
+   batch->csf.idvs_shadow.valid = false;
    cs_builder_init(batch->csf.cs.builder, &conf, queue);
    cs_req_res(batch->csf.cs.builder, batch->type == PANFROST_BATCH_RENDER ?
               CS_TILER_RES | CS_IDVS_RES | CS_FRAG_RES | CS_COMPUTE_RES :
@@ -1482,6 +1486,7 @@ GENX(csf_emit_fragment_job)(struct panfrost_batch *batch,
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
 
+   batch->csf.idvs_shadow.valid = false;
    GENX(csf_select_endpoint_sb)(batch, PANFROST_SB_RENDER);
    struct cs_builder *b = batch->csf.cs.builder;
    struct pan_csf_tiler_oom_ctx *oom_ctx = batch->csf.tiler_oom_ctx.cpu;
@@ -1572,6 +1577,7 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
                       const struct pipe_grid_info *info)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+   batch->csf.idvs_shadow.valid = false;
    batch->csf.has_lsc_writes = true;
 
    /* Empty compute programs are invalid and don't make sense */
@@ -1713,6 +1719,7 @@ csf_emit_compute_barrier(struct panfrost_batch *batch,
 {
    struct cs_builder *b = batch->csf.cs.builder;
 
+   batch->csf.idvs_shadow.valid = false;
    cs_flush_stores(b);
    if (batch->csf.compute_sb_active &&
        (b->req_resource_mask & CS_COMPUTE_RES)) {
@@ -1744,6 +1751,7 @@ GENX(csf_launch_xfb)(struct panfrost_batch *batch,
                      const struct pipe_draw_info *info, unsigned count)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+   batch->csf.idvs_shadow.valid = false;
    batch->csf.has_lsc_writes = true;
 
    GENX(csf_select_endpoint_sb)(batch, PANFROST_SB_RENDER);
@@ -2004,6 +2012,16 @@ csf_emit_draw_flags(struct panfrost_context *ctx, enum mesa_prim mode,
    }
 }
 
+static inline void
+csf_emit_idvs_reg64(struct panfrost_batch *batch, struct cs_index reg,
+                    uint64_t *shadow, uint64_t value)
+{
+   if (!batch->csf.idvs_shadow.valid || *shadow != value) {
+      cs_move64_to(batch->csf.cs.builder, reg, value);
+      *shadow = value;
+   }
+}
+
 static uint32_t
 csf_emit_draw_state(struct panfrost_batch *batch,
                     const struct pipe_draw_info *info, uint64_t index_gpu_addr)
@@ -2025,6 +2043,7 @@ csf_emit_draw_state(struct panfrost_batch *batch,
    struct cs_builder *b = batch->csf.cs.builder;
 
    if (batch->draw_count == 0) {
+      batch->csf.idvs_shadow.valid = false;
       emit_tiler_oom_context(b, batch);
       cs_vt_start(batch->csf.cs.builder, cs_now());
    }
@@ -2042,31 +2061,41 @@ csf_emit_draw_state(struct panfrost_batch *batch,
    }
 
 #if PAN_ARCH >= 12
-   cs_move64_to(b, cs_reg64(b, MALI_IDVS_SR_VERTEX_TSD), batch->tls.gpu);
-   cs_move64_to(b, cs_reg64(b, MALI_IDVS_SR_FRAGMENT_TSD), batch->tls.gpu);
+   csf_emit_idvs_reg64(batch, cs_reg64(b, MALI_IDVS_SR_VERTEX_TSD),
+                       &batch->csf.idvs_shadow.vertex_tsd, batch->tls.gpu);
+   csf_emit_idvs_reg64(batch, cs_reg64(b, MALI_IDVS_SR_FRAGMENT_TSD),
+                       &batch->csf.idvs_shadow.fragment_tsd, batch->tls.gpu);
 #else
    if (secondary_shader) {
       cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_VARY_SPD),
                    panfrost_get_varying_shader(batch));
    }
 
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, TSD_0), batch->tls.gpu);
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, TSD_0),
+                       &batch->csf.idvs_shadow.tsd_0, batch->tls.gpu);
 #endif
 
    cs_move32_to(b, cs_sr_reg32(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET), 0);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
 
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, TILER_CTX), csf_get_tiler_desc(batch));
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, TILER_CTX),
+                       &batch->csf.idvs_shadow.tiler_ctx,
+                       csf_get_tiler_desc(batch));
 
    STATIC_ASSERT(sizeof(batch->scissor) == pan_size(SCISSOR));
    STATIC_ASSERT(sizeof(uint64_t) == pan_size(SCISSOR));
    uint64_t *sbd = (uint64_t *)&batch->scissor[0];
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, SCISSOR_BOX), *sbd);
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, SCISSOR_BOX),
+                       &batch->csf.idvs_shadow.scissor_box, *sbd);
 
 #if PAN_ARCH >= 12
    uint64_t *fifthgen_viewport = (uint64_t *)batch->fifthgen_viewport;
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, VIEWPORT_HIGH), fifthgen_viewport[0]);
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, VIEWPORT_LOW), fifthgen_viewport[1]);
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, VIEWPORT_HIGH),
+                       &batch->csf.idvs_shadow.viewport_high,
+                       fifthgen_viewport[0]);
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, VIEWPORT_LOW),
+                       &batch->csf.idvs_shadow.viewport_low,
+                       fifthgen_viewport[1]);
 #else
    cs_move32_to(b, cs_sr_reg32(b, IDVS, LOW_DEPTH_CLAMP),
                 fui(batch->minimum_z));
@@ -2082,9 +2111,12 @@ csf_emit_draw_state(struct panfrost_batch *batch,
 
    cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE),
                 vs->info.varyings.formats.generic_size_B);
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, BLEND_DESC),
-                batch->blend | MAX2(batch->key.nr_cbufs, 1));
-   cs_move64_to(b, cs_sr_reg64(b, IDVS, ZSD), batch->depth_stencil);
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, BLEND_DESC),
+                       &batch->csf.idvs_shadow.blend_desc,
+                       batch->blend | MAX2(batch->key.nr_cbufs, 1));
+   csf_emit_idvs_reg64(batch, cs_sr_reg64(b, IDVS, ZSD),
+                       &batch->csf.idvs_shadow.zsd, batch->depth_stencil);
+   batch->csf.idvs_shadow.valid = true;
 
    if (info->index_size)
       cs_move64_to(b, cs_sr_reg64(b, IDVS, INDEX_BUFFER), index_gpu_addr);
@@ -2237,7 +2269,6 @@ GENX(csf_launch_draw)(struct panfrost_batch *batch,
    cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_COUNT), draw->count);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_COUNT), info->instance_count);
    cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_OFFSET), 0);
-   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
 
    /* Base vertex offset on Valhall is used for both indexed and
     * non-indexed draws, in a simple way for either. Handle both cases.
@@ -2348,8 +2379,10 @@ GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
       pan_resource(indirect->buffer)->plane.base + indirect->offset;
    unsigned index_buffer_size =
       info->index_size ? info->index.resource->width0 : 0;
+   batch->csf.idvs_shadow.valid = false;
    csf_emit_indirect_draws(batch, info, drawid_offset, addr, batch->indices,
                            index_buffer_size, indirect);
+   batch->csf.idvs_shadow.valid = false;
 }
 
 void
@@ -2361,8 +2394,10 @@ GENX(csf_launch_draw_indirect_addr)(struct panfrost_batch *batch,
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
 
+   batch->csf.idvs_shadow.valid = false;
    csf_emit_indirect_draws(batch, info, batch->ctx->drawid, indirect_gpu_addr,
                            index_gpu_addr, index_size, NULL);
+   batch->csf.idvs_shadow.valid = false;
 }
 
 static struct pan_ptr
@@ -2417,6 +2452,7 @@ GENX(csf_launch_draw_fullscreen)(struct panfrost_batch *batch,
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
 
+   batch->csf.idvs_shadow.valid = false;
    GENX(csf_select_endpoint_sb)(batch, PANFROST_SB_RENDER);
    struct cs_builder *b = batch->csf.cs.builder;
    struct MALI_DCD_FLAGS_0 dcd_flags0_unpacked = { 0, };

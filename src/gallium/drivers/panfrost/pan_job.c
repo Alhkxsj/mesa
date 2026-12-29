@@ -120,12 +120,23 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
 
-   for (int i = 0; i < end_bo; ++i) {
-      if (!flags[i])
+   STATIC_ASSERT(sizeof(pan_bo_access) == 1);
+   unsigned i = 0;
+   uint64_t word;
+   for (; end_bo - i >= sizeof(word); i += sizeof(word)) {
+      memcpy(&word, &flags[i], sizeof(word));
+      if (!word)
          continue;
 
-      struct panfrost_bo *bo = pan_lookup_bo(dev, i);
-      panfrost_bo_unreference(bo);
+      for (unsigned j = i; j < i + sizeof(word); ++j) {
+         if (flags[j])
+            panfrost_bo_unreference(pan_lookup_bo(dev, j));
+      }
+   }
+
+   for (; i < end_bo; ++i) {
+      if (flags[i])
+         panfrost_bo_unreference(pan_lookup_bo(dev, i));
    }
 
    /* There is no more writer for anything we wrote */
@@ -821,22 +832,22 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
    PAN_TRACE_SCOPE(PAN_TRACE_GL_JOB, "%s reason=\"%s\"", __func__, reason);
    perf_debug(ctx, "Flushing everything due to: %s", reason);
 
-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   struct panfrost_batch *batch = ctx->batch[PANFROST_BATCH_COMPUTE];
    if (batch)
       panfrost_batch_submit(ctx, batch);
 
-   batch = panfrost_get_render_batch(ctx);
-   if (!batch)
-      return;
-
-   panfrost_batch_submit(ctx, batch);
+   batch = ctx->batch[PANFROST_BATCH_RENDER];
+   if (batch)
+      panfrost_batch_submit(ctx, batch);
 
    for (unsigned i = 0; i < PAN_MAX_RENDER_BATCHES; i++) {
       if (ctx->batches.slots[i].seqnum)
          panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
    }
 
-   if (pan_device(ctx->base.screen)->arch >= 10)
+   if (pan_device(ctx->base.screen)->arch >= 10 &&
+       (u_trace_should_process(&ctx->trace_context) ||
+        util_dynarray_num_elements(&ctx->trace_context.flushed_traces, void *)))
       u_trace_context_process(&ctx->trace_context, false);
 }
 
@@ -852,7 +863,10 @@ panfrost_flush_writer(struct panfrost_context *ctx,
    if (entry) {
       perf_debug(ctx, "Flushing writer due to: %s", reason);
       panfrost_batch_submit(ctx, entry->data);
-      if (pan_device(ctx->base.screen)->arch >= 10)
+      if (pan_device(ctx->base.screen)->arch >= 10 &&
+          (u_trace_should_process(&ctx->trace_context) ||
+           util_dynarray_num_elements(&ctx->trace_context.flushed_traces,
+                                      void *)))
          u_trace_context_process(&ctx->trace_context, false);
    }
 }
@@ -875,7 +889,9 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
       perf_debug(ctx, "Flushing user due to: %s", reason);
       panfrost_batch_submit(ctx, batch);
    }
-   if (pan_device(ctx->base.screen)->arch >= 10)
+   if (pan_device(ctx->base.screen)->arch >= 10 &&
+       (u_trace_should_process(&ctx->trace_context) ||
+        util_dynarray_num_elements(&ctx->trace_context.flushed_traces, void *)))
       u_trace_context_process(&ctx->trace_context, false);
 }
 
