@@ -593,6 +593,24 @@ panfrost_set_min_samples(struct pipe_context *pipe, unsigned min_samples)
 }
 
 static void
+panfrost_set_patch_vertices(struct pipe_context *pipe, uint8_t patch_vertices)
+{
+   pan_context(pipe)->patch_vertices = patch_vertices;
+}
+
+static void
+panfrost_set_tess_state(struct pipe_context *pipe,
+                        const float default_outer_level[4],
+                        const float default_inner_level[2])
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+   memcpy(ctx->default_outer_level, default_outer_level,
+          sizeof(ctx->default_outer_level));
+   memcpy(ctx->default_inner_level, default_inner_level,
+          sizeof(ctx->default_inner_level));
+}
+
+static void
 panfrost_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
                              unsigned num_viewports,
                              const struct pipe_viewport_state *viewports)
@@ -1588,6 +1606,8 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    gallium->set_sample_mask = panfrost_set_sample_mask;
    gallium->set_min_samples = panfrost_set_min_samples;
+   gallium->set_patch_vertices = panfrost_set_patch_vertices;
+   gallium->set_tess_state = panfrost_set_tess_state;
 
    gallium->set_viewport_states = panfrost_set_viewport_states;
    gallium->set_scissor_states = panfrost_set_scissor_states;
@@ -1644,6 +1664,9 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    /* By default mask everything on */
    ctx->sample_mask = ~0;
    ctx->active_queries = true;
+   ctx->patch_vertices = 3;
+   panfrost_set_tess_state(gallium, (const float[]){1, 1, 1, 1},
+                           (const float[]){1, 1});
 
    util_dynarray_init(&ctx->bo_access, ctx);
    util_dynarray_init(&ctx->global_buffers, ctx);

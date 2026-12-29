@@ -177,6 +177,9 @@ struct panfrost_context {
    unsigned base_vertex;
    unsigned base_instance;
    enum mesa_prim active_prim;
+   uint8_t patch_vertices;
+   float default_outer_level[4];
+   float default_inner_level[2];
 
    /* If instancing is enabled, vertex count padded for instance; if
     * it is disabled, just equal to plain vertex count */
@@ -596,8 +599,11 @@ pan_context(struct pipe_context *pcontext)
 static inline enum mesa_shader_stage
 panfrost_last_geom_stage(const struct panfrost_context *ctx)
 {
-   return ctx->uncompiled[MESA_SHADER_GEOMETRY] ? MESA_SHADER_GEOMETRY
-                                                 : MESA_SHADER_VERTEX;
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY])
+      return MESA_SHADER_GEOMETRY;
+   if (ctx->uncompiled[MESA_SHADER_TESS_EVAL])
+      return MESA_SHADER_TESS_EVAL;
+   return MESA_SHADER_VERTEX;
 }
 
 static inline struct panfrost_streamout_target *

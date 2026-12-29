@@ -870,6 +870,17 @@ panfrost_bind_shader_state(struct pipe_context *pctx, void *hwcso,
       panfrost_update_shader_variant(ctx, type);
 }
 
+static bool
+panfrost_defer_shader_variant(const nir_shader *nir)
+{
+   return nir->info.stage == MESA_SHADER_TESS_CTRL ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL ||
+          (nir->info.stage == MESA_SHADER_VERTEX &&
+           (nir->info.next_stage == MESA_SHADER_TESS_CTRL ||
+            nir->info.next_stage == MESA_SHADER_TESS_EVAL ||
+            nir->info.next_stage == MESA_SHADER_GEOMETRY));
+}
+
 void
 panfrost_update_shader_variant(struct panfrost_context *ctx,
                                mesa_shader_stage type)
@@ -887,9 +898,7 @@ panfrost_update_shader_variant(struct panfrost_context *ctx,
    if (!ctx->uncompiled[type])
       return;
 
-   if (type == MESA_SHADER_VERTEX &&
-       ctx->uncompiled[MESA_SHADER_VERTEX]->nir->info.next_stage ==
-          MESA_SHADER_GEOMETRY)
+   if (panfrost_defer_shader_variant(ctx->uncompiled[type]->nir))
       return;
 
    if (type == MESA_SHADER_GEOMETRY) {
@@ -940,6 +949,18 @@ panfrost_bind_vs_state(struct pipe_context *pctx, void *hwcso)
    /* Fragment shaders are linked with vertex shaders */
    struct panfrost_context *ctx = pan_context(pctx);
    panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+}
+
+static void
+panfrost_bind_tcs_state(struct pipe_context *pctx, void *hwcso)
+{
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_TESS_CTRL);
+}
+
+static void
+panfrost_bind_tes_state(struct pipe_context *pctx, void *hwcso)
+{
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_TESS_EVAL);
 }
 
 static void
@@ -1101,8 +1122,7 @@ panfrost_create_shader_state(struct pipe_context *pctx,
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
    }
 
-   if (nir->info.stage == MESA_SHADER_VERTEX &&
-       nir->info.next_stage == MESA_SHADER_GEOMETRY)
+   if (panfrost_defer_shader_variant(nir))
       return so;
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -1203,7 +1223,8 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
    struct panfrost_uncompiled_shader *vs = handles[MESA_SHADER_VERTEX];
    struct panfrost_uncompiled_shader *fs = handles[MESA_SHADER_FRAGMENT];
 
-   if (!fs || fs->nir->info.separate_shader)
+   if (!fs || fs->nir->info.separate_shader ||
+       handles[MESA_SHADER_TESS_CTRL] || handles[MESA_SHADER_TESS_EVAL])
       return;
 
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
@@ -1296,6 +1317,14 @@ panfrost_shader_context_init(struct pipe_context *pctx)
    pctx->create_vs_state = panfrost_create_shader_state;
    pctx->delete_vs_state = panfrost_delete_shader_state;
    pctx->bind_vs_state = panfrost_bind_vs_state;
+
+   pctx->create_tcs_state = panfrost_create_shader_state;
+   pctx->delete_tcs_state = panfrost_delete_shader_state;
+   pctx->bind_tcs_state = panfrost_bind_tcs_state;
+
+   pctx->create_tes_state = panfrost_create_shader_state;
+   pctx->delete_tes_state = panfrost_delete_shader_state;
+   pctx->bind_tes_state = panfrost_bind_tes_state;
 
    pctx->create_gs_state = panfrost_create_shader_state;
    pctx->delete_gs_state = panfrost_delete_shader_state;
