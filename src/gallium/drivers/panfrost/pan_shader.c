@@ -1005,6 +1005,11 @@ panfrost_create_shader_state(struct pipe_context *pctx,
                         ? tgsi_to_nir(cso->tokens, pctx->screen, false)
                         : cso->ir.nir;
 
+   if (pctx->screen->caps.glsl_feature_level >= 410 &&
+       !nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32))
+      nir->info.float_controls_execution_mode |=
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+
    struct panfrost_uncompiled_shader *so = panfrost_alloc_shader(nir);
 
    /* The driver gets ownership of the nir_shader for graphics. The NIR is
