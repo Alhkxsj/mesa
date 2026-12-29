@@ -2087,10 +2087,16 @@ csf_emit_draw_state(struct panfrost_batch *batch,
 
    struct pipe_rasterizer_state *rast = &ctx->rasterizer->base;
 
+   bool writes_point_size = panfrost_writes_point_size(ctx);
+   bool writes_prim_id = vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID;
+   bool fs_reads_prim_id =
+      fs_required && fs && fs->info.fs.reads_primitive_id;
+   bool extended_fifo = writes_point_size || vs->info.vs.needs_extended_fifo;
+
    struct mali_primitive_flags_packed primitive_flags;
    pan_pack(&primitive_flags, PRIMITIVE_FLAGS, cfg) {
 #if PAN_ARCH < 13
-      if (panfrost_writes_point_size(ctx))
+      if (writes_point_size)
          cfg.point_size_array_format = MALI_POINT_SIZE_ARRAY_FORMAT_FP16;
 #endif
 
@@ -2103,7 +2109,10 @@ csf_emit_draw_state(struct panfrost_batch *batch,
       cfg.primitive_restart = info->primitive_restart && info->index_size > 0;
       assert(!cfg.primitive_restart || panfrost_is_implicit_prim_restart(info));
 
-      cfg.position_fifo_format = panfrost_writes_point_size(ctx)
+      cfg.primitive_index_enable = fs_reads_prim_id;
+      cfg.primitive_index_override = writes_prim_id && fs_reads_prim_id;
+
+      cfg.position_fifo_format = extended_fifo
                                     ? MALI_FIFO_FORMAT_EXTENDED
                                     : MALI_FIFO_FORMAT_BASIC;
    }

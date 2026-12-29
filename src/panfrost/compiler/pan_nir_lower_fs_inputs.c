@@ -73,6 +73,15 @@ lower_fs_input_load(struct nir_builder *b,
    const nir_io_semantics sem = nir_intrinsic_io_semantics(load);
    nir_alu_type dest_type = nir_intrinsic_dest_type(load);
 
+   if (load->intrinsic == nir_intrinsic_load_input &&
+       sem.location == VARYING_SLOT_PRIMITIVE_ID &&
+       ctx->arch >= 9) {
+      b->cursor = nir_before_instr(&load->instr);
+      BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+      nir_def_replace(&load->def, nir_load_primitive_id(b));
+      return true;
+   }
+
    /* Indirect array varyings are not yet supported (num_slots > 1) */
    assert(sem.num_slots == 1);
    assert(nir_src_as_uint(*nir_get_io_offset_src(load)) == 0);
