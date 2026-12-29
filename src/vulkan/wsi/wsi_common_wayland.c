@@ -163,6 +163,7 @@ struct wsi_wl_image {
    struct loader_wayland_buffer wayland_buffer;
    bool busy;
    bool needs_fence_wait;
+   bool wait_for_fence_on_release;
    int shm_fd;
    void *shm_ptr;
    unsigned shm_size;
@@ -223,6 +224,7 @@ struct wsi_wl_swapchain {
    int32_t mailbox_pending_image;
    struct wl_callback *mailbox_frame;
    uint64_t mailbox_last_poll_ns;
+   uint32_t last_acquired_idx;
 
    struct {
       mtx_t lock; /* protects all members */
@@ -1826,6 +1828,9 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *surface,
  *  4) One to render to
  */
 #define WSI_WL_BUMPED_NUM_IMAGES 4
+#define WSI_WL_MAILBOX_NUM_IMAGES 6
+
+static const uint32_t wsi_wl_max_image_count = 0;
 
 /* Catch-all. 3 images is a sound default for everything except MAILBOX. */
 #define WSI_WL_DEFAULT_NUM_IMAGES 3
@@ -1888,7 +1893,7 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
       wsi_wl_display_finish(&temp_display);
 
    /* There is no real maximum */
-   caps->surfaceCapabilities.maxImageCount = 0;
+   caps->surfaceCapabilities.maxImageCount = wsi_wl_max_image_count;
 
    caps->surfaceCapabilities.currentExtent = (VkExtent2D) { UINT32_MAX, UINT32_MAX };
    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
@@ -2636,6 +2641,7 @@ wsi_wl_swapchain_release_images(struct wsi_swapchain *wsi_chain,
    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
+      chain->images[index].base.skip_dmabuf_sync = false;
       chain->images[index].busy = false;
    }
    return VK_SUCCESS;
@@ -3005,30 +3011,82 @@ wsi_wl_swapchain_acquire_next_image_explicit(struct wsi_swapchain *wsi_chain,
    return result;
 }
 
-static void
+static int
 wsi_wl_poll_events_nonblock(struct wsi_wl_swapchain *chain)
 {
    struct wsi_wl_display *display = chain->wsi_wl_surface->display;
    uint64_t now = os_time_get_nano();
+   int pending = wl_display_dispatch_queue_pending(display->wl_display, display->queue);
+   if (pending < 0)
+      return -1;
    if (now && chain->mailbox_last_poll_ns &&
-       now - chain->mailbox_last_poll_ns < 1000000ull) {
-      wl_display_dispatch_queue_pending(display->wl_display, display->queue);
-      return;
-   }
+       now - chain->mailbox_last_poll_ns < 1000000ull)
+      return pending;
+
    chain->mailbox_last_poll_ns = now;
-   wl_display_dispatch_queue_pending(display->wl_display, display->queue);
    if (wl_display_prepare_read_queue(display->wl_display, display->queue) == 0) {
       struct pollfd pfd = {
          .fd = wl_display_get_fd(display->wl_display),
          .events = POLLIN,
       };
       if (poll(&pfd, 1, 0) > 0) {
-         wl_display_read_events(display->wl_display);
-         wl_display_dispatch_queue_pending(display->wl_display, display->queue);
+         if (wl_display_read_events(display->wl_display) < 0)
+            return -1;
+         int ret = wl_display_dispatch_queue_pending(display->wl_display, display->queue);
+         if (ret != 0)
+            return ret;
       } else {
          wl_display_cancel_read(display->wl_display);
       }
    }
+   return pending;
+}
+
+static VkResult
+wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
+                            uint32_t image_index,
+                            const VkPresentRegionKHR *damage,
+                            uint64_t timeout);
+
+static VkResult
+wsi_wl_find_ready_image(struct wsi_wl_swapchain *chain, uint32_t start,
+                        uint32_t *index)
+{
+   const uint32_t count = chain->base.image_count;
+   uint32_t oldest = UINT32_MAX;
+   for (uint32_t i = 0, idx = start; i < count; i++, idx++) {
+      if (idx == count)
+         idx = 0;
+      struct wsi_wl_image *image = &chain->images[idx];
+      if (image->busy)
+         continue;
+      if (!image->needs_fence_wait) {
+         *index = idx;
+         return VK_SUCCESS;
+      }
+      if (oldest == UINT32_MAX ||
+          image->base.present_serial < chain->images[oldest].base.present_serial)
+         oldest = idx;
+   }
+
+   if (oldest == UINT32_MAX)
+      return VK_NOT_READY;
+
+   for (uint32_t i = 0, idx = start; i < count; i++, idx++) {
+      if (idx == count)
+         idx = 0;
+      if (chain->images[idx].busy)
+         continue;
+      VkResult result = chain->base.wsi->WaitForFences(
+         chain->base.device, 1, &chain->base.fences[idx], true, 0);
+      if (result == VK_TIMEOUT)
+         continue;
+      *index = idx;
+      return result;
+   }
+
+   *index = oldest;
+   return VK_TIMEOUT;
 }
 
 static VkResult
@@ -3037,8 +3095,6 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
                                              uint32_t *image_index)
 {
    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
-   struct timespec start_time, end_time;
-   struct timespec rel_timeout;
    struct mesa_trace_flow flow = { 0 };
 
    MESA_TRACE_FUNC_FLOW(&flow);
@@ -3048,13 +3104,13 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
       return VK_ERROR_OUT_OF_DATE_KHR;
 
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
-   timespec_from_nsec(&rel_timeout, info->timeout);
-
-   clock_gettime(CLOCK_MONOTONIC, &start_time);
-   timespec_add(&end_time, &rel_timeout, &start_time);
-
-   if (chain->mailbox_pacing)
-      wsi_wl_poll_events_nonblock(chain);
+   const bool mailbox = chain->mailbox_pacing &&
+                        chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+   const uint32_t start = mailbox ?
+      (chain->last_acquired_idx + 1) % chain->base.image_count : 0;
+   bool poll_mailbox = mailbox;
+   uint64_t deadline = 0;
+   uint32_t idx;
 
    while (1) {
       /* If we can use timestamps, we want to make sure the queue feedback
@@ -3066,41 +3122,55 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
          if (wsi_wl_swapchain_ensure_dispatch(chain) == -1)
             return VK_ERROR_OUT_OF_DATE_KHR;
       }
-      /* Try to find a free image (prefer one that does not need a fence wait). */
-      int32_t fallback_idx = -1;
-      for (uint32_t i = 0; i < chain->base.image_count; i++) {
-         if (!chain->images[i].busy) {
-            if (chain->images[i].needs_fence_wait) {
-               if (fallback_idx < 0)
-                  fallback_idx = (int32_t)i;
-               continue;
-            }
-            /* We found a non-busy image */
-            *image_index = i;
-            chain->images[i].busy = true;
-            loader_wayland_buffer_set_flow(&chain->images[i].wayland_buffer, &flow);
-            return (chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS);
-         }
+      VkResult result = wsi_wl_find_ready_image(chain, start, &idx);
+      if (result == VK_SUCCESS)
+         break;
+      if (result != VK_NOT_READY && result != VK_TIMEOUT)
+         return result;
+
+      if (poll_mailbox) {
+         poll_mailbox = false;
+         int ret = wsi_wl_poll_events_nonblock(chain);
+         if (ret < 0)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+         if (ret > 0)
+            continue;
       }
-      if (fallback_idx >= 0) {
-         uint32_t i = (uint32_t)fallback_idx;
-         VkResult wres = chain->base.wsi->WaitForFences(
-            chain->base.device, 1, &chain->base.fences[i], true, info->timeout);
-         if (wres == VK_TIMEOUT)
-            return info->timeout ? VK_TIMEOUT : VK_NOT_READY;
-         if (wres != VK_SUCCESS)
-            return wres;
-         chain->images[i].needs_fence_wait = false;
-         *image_index = i;
-         chain->images[i].busy = true;
-         loader_wayland_buffer_set_flow(&chain->images[i].wayland_buffer, &flow);
-         return (chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS);
+
+      uint64_t timeout = info->timeout;
+      if (deadline && deadline != UINT64_MAX) {
+         uint64_t now = os_time_get_nano();
+         timeout = deadline > now ? deadline - now : 0;
+         if (!timeout)
+            return VK_TIMEOUT;
+      }
+      if (result == VK_TIMEOUT) {
+         if (!timeout)
+            return VK_NOT_READY;
+         result = chain->base.wsi->WaitForFences(
+            chain->base.device, 1, &chain->base.fences[idx], true, timeout);
+         if (result != VK_SUCCESS)
+            return result;
+         break;
+      }
+
+      if (!timeout && mailbox)
+         return VK_NOT_READY;
+      if (!deadline && timeout)
+         deadline = os_time_get_absolute_timeout(timeout);
+      if (chain->mailbox_frame_ready && chain->mailbox_pending_image >= 0) {
+         result = wsi_wl_commit_mailbox_image(chain, chain->mailbox_pending_image,
+                                              NULL, timeout);
+         if (result != VK_SUCCESS)
+            return result;
       }
 
       /* Try to dispatch potential events. */
+      struct timespec end_time;
+      timespec_from_nsec(&end_time, deadline);
       int ret = loader_wayland_dispatch(wsi_wl_surface->display->wl_display,
                                         wsi_wl_surface->display->queue,
-                                        &end_time);
+                                        deadline == UINT64_MAX ? NULL : &end_time);
       if (ret == -1)
          return VK_ERROR_OUT_OF_DATE_KHR;
 
@@ -3108,6 +3178,13 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
       if (ret == 0)
          return (info->timeout ? VK_TIMEOUT : VK_NOT_READY);
    }
+
+   chain->last_acquired_idx = idx;
+   chain->images[idx].needs_fence_wait = false;
+   chain->images[idx].busy = true;
+   *image_index = idx;
+   loader_wayland_buffer_set_flow(&chain->images[idx].wayland_buffer, &flow);
+   return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 
 static void
@@ -3355,9 +3432,9 @@ set_timestamp(struct wsi_wl_swapchain *chain,
    return true;
 }
 
-static void
+static VkResult
 wsi_wl_attach_fence_if_needed(struct wsi_wl_swapchain *chain,
-                              uint32_t image_index)
+                              uint32_t image_index, uint64_t timeout)
 {
 #ifdef HAVE_LIBDRM
    if (chain->base.async_present_fence_wait &&
@@ -3367,26 +3444,32 @@ wsi_wl_attach_fence_if_needed(struct wsi_wl_swapchain *chain,
       VkResult attach = wsi_signal_dma_buf_from_fence(
          &chain->base, &chain->images[image_index].base,
          chain->base.fences[image_index]);
-      if (attach != VK_SUCCESS) {
-         chain->base.wsi->WaitForFences(chain->base.device, 1,
-                                        &chain->base.fences[image_index],
-                                        true, UINT64_MAX);
-      }
+      if (attach != VK_SUCCESS)
+         return chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                               &chain->base.fences[image_index],
+                                               true, timeout);
    }
 #endif
+   return VK_SUCCESS;
 }
 
 static const struct wl_callback_listener mailbox_frame_listener;
 
-static void
+static VkResult
 wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
                             uint32_t image_index,
-                            const VkPresentRegionKHR *damage)
+                            const VkPresentRegionKHR *damage,
+                            uint64_t timeout)
 {
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
 
-   wsi_wl_attach_fence_if_needed(chain, image_index);
+   VkResult result = wsi_wl_attach_fence_if_needed(chain, image_index, timeout);
+   if (result != VK_SUCCESS)
+      return result;
 
+   chain->mailbox_pending_image = -1;
+   chain->images[image_index].base.skip_dmabuf_sync = false;
+   chain->images[image_index].wait_for_fence_on_release = true;
    wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
                      chain->images[image_index].wayland_buffer.buffer, 0, 0);
 
@@ -3419,6 +3502,7 @@ wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
 
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
+   return VK_SUCCESS;
 }
 
 static void
@@ -3431,11 +3515,8 @@ mailbox_frame_handle_done(void *data, struct wl_callback *callback, uint32_t ser
    wl_callback_destroy(callback);
    chain->mailbox_frame_ready = true;
 
-   if (!chain->retired && chain->mailbox_pending_image >= 0) {
-      int32_t idx = chain->mailbox_pending_image;
-      chain->mailbox_pending_image = -1;
-      wsi_wl_commit_mailbox_image(chain, (uint32_t)idx, NULL);
-   }
+   if (!chain->retired && chain->mailbox_pending_image >= 0)
+      wsi_wl_commit_mailbox_image(chain, chain->mailbox_pending_image, NULL, 0);
 }
 
 static const struct wl_callback_listener mailbox_frame_listener = {
@@ -3487,40 +3568,35 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    if (ret != VK_SUCCESS)
       return ret;
 
-   if (chain->mailbox_pacing &&
-       chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
-       present_id == 0 && !chain->timing_request.serial &&
-       chain->legacy_fifo_ready &&
-       !(chain->fifo && chain->next_present_force_wait_barrier)) {
+   const bool mailbox = chain->mailbox_pacing &&
+                        chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+   const bool pace = mailbox && present_id == 0 && !chain->timing_request.serial &&
+                     chain->legacy_fifo_ready &&
+                     !(chain->fifo && chain->next_present_force_wait_barrier);
+   if (pace)
       wsi_wl_poll_events_nonblock(chain);
-      if (chain->mailbox_frame_ready) {
-         if (chain->mailbox_pending_image >= 0) {
-            uint32_t old_idx = (uint32_t)chain->mailbox_pending_image;
-            chain->mailbox_pending_image = -1;
-            chain->images[old_idx].needs_fence_wait = true;
-            chain->images[old_idx].busy = false;
-         }
-         wsi_wl_commit_mailbox_image(chain, image_index, damage);
-      } else {
-         if (chain->mailbox_pending_image >= 0) {
-            uint32_t old_idx = (uint32_t)chain->mailbox_pending_image;
-            chain->mailbox_pending_image = -1;
-            chain->images[old_idx].needs_fence_wait = true;
-            chain->images[old_idx].busy = false;
-         }
-         chain->images[image_index].busy = true;
-         chain->mailbox_pending_image = (int32_t)image_index;
-      }
-      return VK_SUCCESS;
-   }
 
    if (chain->mailbox_pending_image >= 0) {
       uint32_t old_idx = (uint32_t)chain->mailbox_pending_image;
       chain->mailbox_pending_image = -1;
+      chain->images[old_idx].base.skip_dmabuf_sync = true;
       chain->images[old_idx].needs_fence_wait = true;
       chain->images[old_idx].busy = false;
    }
-   wsi_wl_attach_fence_if_needed(chain, image_index);
+
+   if (pace) {
+      if (chain->mailbox_frame_ready)
+         return wsi_wl_commit_mailbox_image(chain, image_index, damage, UINT64_MAX);
+
+      chain->images[image_index].base.skip_dmabuf_sync = true;
+      chain->images[image_index].busy = true;
+      chain->mailbox_pending_image = (int32_t)image_index;
+      return VK_SUCCESS;
+   }
+
+   ret = wsi_wl_attach_fence_if_needed(chain, image_index, UINT64_MAX);
+   if (ret != VK_SUCCESS)
+      return ret;
 
    /* For KHR_swapchain_maintenance1. We might have transitioned from FIFO to MAILBOX.
     * In this case we need to let the FIFO request complete, before presenting MAILBOX. */
@@ -3549,6 +3625,8 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    }
 
    assert(image_index < chain->base.image_count);
+   chain->images[image_index].base.skip_dmabuf_sync = false;
+   chain->images[image_index].wait_for_fence_on_release = mailbox;
    wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
                      chain->images[image_index].wayland_buffer.buffer, 0, 0);
 
@@ -3724,6 +3802,8 @@ buffer_handle_release(void *data, struct wl_buffer *buffer)
 
    assert(image->wayland_buffer.buffer == buffer);
 
+   if (image->wait_for_fence_on_release)
+      image->needs_fence_wait = true;
    image->busy = false;
 }
 
@@ -3981,7 +4061,11 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    /* We need to allocate the chain handle early, since display initialization code relies on it.
     * We do not know the actual image count until we have initialized the display handle,
     * so allocate conservatively in case we need to bump the image count. */
-   size_t size = sizeof(*chain) + MAX2(WSI_WL_BUMPED_NUM_IMAGES, pCreateInfo->minImageCount) * sizeof(chain->images[0]);
+   const size_t image_capacity =
+      MAX2(WSI_WL_MAILBOX_NUM_IMAGES, pCreateInfo->minImageCount);
+   if (image_capacity > (SIZE_MAX - sizeof(*chain)) / sizeof(chain->images[0]))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   size_t size = sizeof(*chain) + image_capacity * sizeof(chain->images[0]);
    chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (chain == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4133,6 +4217,13 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       !wl_mailbox_env || strcmp(wl_mailbox_env, "0") != 0;
    chain->mailbox_pacing =
       chain->base.use_dma_buf_fences && num_images >= 3 && wl_mailbox_enabled;
+   if (chain->mailbox_pacing && present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+      uint32_t target = WSI_WL_MAILBOX_NUM_IMAGES;
+      if (wsi_wl_max_image_count)
+         target = MIN2(target, wsi_wl_max_image_count);
+      num_images = MAX2(num_images, target);
+   }
+   assert(num_images <= image_capacity);
    chain->mailbox_frame_ready = true;
    chain->mailbox_pending_image = -1;
    if (chain->mailbox_pacing)

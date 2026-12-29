@@ -28,6 +28,7 @@
 		dri_query_renderer_integer;
 		dri_flush_drawable;
 		dri_flush;
+		dri_flush_with_fence;
 		dri_invalidate_drawable;
 		dri2GalliumConfigQuery*;
 		dri_throttle;

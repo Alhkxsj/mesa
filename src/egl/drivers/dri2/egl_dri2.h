@@ -340,6 +340,7 @@ struct dri2_egl_surface {
 #ifdef HAVE_WAYLAND_PLATFORM
       struct loader_wayland_buffer wayland_buffer;
       bool wl_release;
+      struct pipe_fence_handle *kbase_fence;
       struct dri_image *dri_image;
       /* for is_different_gpu case. NULL else */
       struct dri_image *linear_copy;
@@ -352,7 +353,16 @@ struct dri2_egl_surface {
 #endif
       bool locked;
       int age;
-   } color_buffers[4], *back, *current;
+   } color_buffers[6], *back, *current;
+#endif
+
+#ifdef HAVE_WAYLAND_PLATFORM
+   bool kbase_mailbox_frame_ready;
+   struct wl_callback *kbase_mailbox_frame;
+   struct dri2_egl_buffer *kbase_mailbox_pending;
+   int64_t kbase_mailbox_last_poll_ns;
+   struct pipe_fence_handle *kbase_gpu_fences[3];
+   unsigned kbase_gpu_fence_idx;
 #endif
 
 #ifdef HAVE_ANDROID_PLATFORM

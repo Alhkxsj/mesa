@@ -1844,7 +1844,8 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
             uint64_t rem_ns = budget_ns - cur_ns;
             uint64_t frq = kbase_arch_cntfrq();
             uint64_t spin_ticks = ((__uint128_t)rem_ns * frq) / 1000000000ull;
-            uint64_t wfe_min_ticks = (100ull * frq) / 1000000ull;
+            const uint64_t wfe_min_us = pan_arch(ctx->dev->props.gpu_id) == 12 ? 20 : 100;
+            uint64_t wfe_min_ticks = (wfe_min_us * frq) / 1000000ull;
             uint64_t short_spin_ticks = (15ull * frq) / 1000000ull;
             uint64_t cur_ticks = kbase_arch_cntvct();
             uint64_t deadline_ticks = cur_ticks + (spin_ticks ? spin_ticks : 1ull);

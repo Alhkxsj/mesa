@@ -43,7 +43,9 @@
 #include <vulkan/vulkan_wayland.h>
 
 #include "util/anon_file.h"
+#include "util/os_time.h"
 #include "util/perf/cpu_trace.h"
+#include "util/u_call_once.h"
 #include "util/u_vector.h"
 #include "util/format/u_formats.h"
 #include "main/glconfig.h"
@@ -842,6 +844,7 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
       dri2_surf->wl_win->resize_callback = resize_callback;
 
    dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
+   dri2_surf->kbase_mailbox_frame_ready = true;
 
    if (!dri2_create_drawable(dri2_dpy, config, dri2_surf, dri2_surf))
       goto cleanup_dmabuf_feedback;
@@ -937,6 +940,159 @@ dri2_wl_create_pixmap_surface(_EGLDisplay *disp, _EGLConfig *conf,
    return NULL;
 }
 
+static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
+
+static bool
+dri2_wl_kbase_unthrottled(struct dri2_egl_display *dri2_dpy, _EGLSurface *draw)
+{
+   return draw->SwapInterval == 0 && dri2_dpy->wl_dmabuf &&
+          dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu &&
+          dri2_wl_has_kbase_panfrost(NULL);
+}
+
+static bool kbase_wl_sync;
+
+static void
+dri2_wl_init_kbase_sync(void)
+{
+   const char *sync = getenv("PANFROST_KBASE_WL_SYNC");
+   kbase_wl_sync = sync && strcmp(sync, "0") != 0;
+}
+
+static bool
+dri2_wl_kbase_mailbox_enabled(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, dri2_wl_init_kbase_sync);
+   return !kbase_wl_sync;
+}
+
+static bool
+dri2_wl_kbase_geometry_unchanged(const struct dri2_egl_surface *dri2_surf)
+{
+   return !dri2_surf->resized && !dri2_surf->dx && !dri2_surf->dy;
+}
+
+static void
+dri2_wl_kbase_unref_fence(struct dri2_egl_surface *dri2_surf,
+                          struct pipe_fence_handle **fence)
+{
+   if (*fence) {
+      struct dri2_egl_display *dri2_dpy =
+         dri2_egl_display(dri2_surf->base.Resource.Display);
+      struct pipe_screen *pscreen =
+         dri_get_pipe_screen(dri2_dpy->dri_screen_render_gpu);
+      pscreen->fence_reference(pscreen, fence, NULL);
+   }
+}
+
+static void
+dri2_wl_kbase_discard_buffer(struct dri2_egl_surface *dri2_surf,
+                             struct dri2_egl_buffer *buf)
+{
+   dri2_wl_kbase_unref_fence(dri2_surf, &buf->kbase_fence);
+   buf->locked = false;
+   buf->age = 0;
+   if (dri2_surf->current == buf)
+      dri2_surf->current = NULL;
+}
+
+static const struct wl_callback_listener kbase_mailbox_frame_listener;
+
+static bool
+dri2_wl_kbase_commit_buffer(struct dri2_egl_surface *dri2_surf,
+                            struct dri2_egl_buffer *buf, bool request_frame)
+{
+   struct dri2_egl_display *dri2_dpy =
+      dri2_egl_display(dri2_surf->base.Resource.Display);
+   struct wl_surface *surface = dri2_surf->wayland_surface.wrapper;
+
+   assert(buf->locked && !buf->wl_release && buf->wayland_buffer.buffer);
+   if (buf->kbase_fence) {
+      struct pipe_screen *pscreen =
+         dri_get_pipe_screen(dri2_dpy->dri_screen_render_gpu);
+      if (!pscreen->fence_finish(pscreen, NULL, buf->kbase_fence,
+                                 OS_TIMEOUT_INFINITE)) {
+         dri2_wl_kbase_discard_buffer(dri2_surf, buf);
+         return false;
+      }
+      pscreen->fence_reference(pscreen, &buf->kbase_fence, NULL);
+   }
+
+   wl_surface_attach(surface, buf->wayland_buffer.buffer, 0, 0);
+   dri2_surf->wl_win->attached_width = dri2_surf->base.Width;
+   dri2_surf->wl_win->attached_height = dri2_surf->base.Height;
+   wl_surface_damage(surface, 0, 0, INT32_MAX, INT32_MAX);
+   if (request_frame) {
+      assert(!dri2_surf->kbase_mailbox_frame);
+      dri2_surf->kbase_mailbox_frame = wl_surface_frame(surface);
+      if (dri2_surf->kbase_mailbox_frame) {
+         wl_callback_add_listener(dri2_surf->kbase_mailbox_frame,
+                                  &kbase_mailbox_frame_listener, dri2_surf);
+         dri2_surf->kbase_mailbox_frame_ready = false;
+      }
+   }
+   loader_wayland_presentation_feedback(&dri2_surf->wayland_presentation,
+                                        &buf->wayland_buffer, NULL);
+   wl_surface_commit(surface);
+   wl_display_flush(dri2_dpy->wl_dpy);
+   return true;
+}
+
+static void
+dri2_wl_kbase_discard_pending(struct dri2_egl_surface *dri2_surf)
+{
+   if (dri2_surf->kbase_mailbox_pending) {
+      dri2_wl_kbase_discard_buffer(dri2_surf, dri2_surf->kbase_mailbox_pending);
+      dri2_surf->kbase_mailbox_pending = NULL;
+   }
+}
+
+static void
+dri2_wl_kbase_finish_frame(struct dri2_egl_surface *dri2_surf, bool rearm)
+{
+   if (dri2_surf->kbase_mailbox_frame) {
+      wl_callback_destroy(dri2_surf->kbase_mailbox_frame);
+      dri2_surf->kbase_mailbox_frame = NULL;
+   }
+   dri2_surf->kbase_mailbox_frame_ready = true;
+   if (!rearm)
+      dri2_surf->kbase_mailbox_last_poll_ns = 0;
+
+   struct dri2_egl_buffer *buf = dri2_surf->kbase_mailbox_pending;
+   if (buf) {
+      dri2_surf->kbase_mailbox_pending = NULL;
+      if (dri2_surf->wl_win && !dri2_surf->resized)
+         dri2_wl_kbase_commit_buffer(dri2_surf, buf, rearm);
+      else
+         dri2_wl_kbase_discard_buffer(dri2_surf, buf);
+   }
+}
+
+static void
+kbase_mailbox_frame_handle_done(void *data, struct wl_callback *callback,
+                                uint32_t time)
+{
+   struct dri2_egl_surface *dri2_surf = data;
+
+   assert(callback == dri2_surf->kbase_mailbox_frame);
+   dri2_wl_kbase_finish_frame(dri2_surf, true);
+}
+
+static const struct wl_callback_listener kbase_mailbox_frame_listener = {
+   .done = kbase_mailbox_frame_handle_done,
+};
+
+static void
+dri2_wl_kbase_release_buffers(struct dri2_egl_surface *dri2_surf)
+{
+   dri2_wl_kbase_discard_pending(dri2_surf);
+   dri2_wl_kbase_finish_frame(dri2_surf, false);
+   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
+      dri2_wl_kbase_unref_fence(dri2_surf,
+                               &dri2_surf->color_buffers[i].kbase_fence);
+}
+
 /**
  * Called via eglDestroySurface(), drv->DestroySurface().
  */
@@ -953,6 +1109,10 @@ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
       free(surf);
       return EGL_TRUE;
    }
+
+   dri2_wl_kbase_release_buffers(dri2_surf);
+   for (unsigned i = 0; i < ARRAY_SIZE(dri2_surf->kbase_gpu_fences); i++)
+      dri2_wl_kbase_unref_fence(dri2_surf, &dri2_surf->kbase_gpu_fences[i]);
 
    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
       if (dri2_surf->color_buffers[i].wayland_buffer.buffer)
@@ -1001,6 +1161,18 @@ dri2_wl_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
+   if (surf->SwapInterval == 0 && interval > 0) {
+      if (dri2_wl_kbase_unthrottled(dri2_egl_display(disp), surf) &&
+          dri2_wl_kbase_mailbox_enabled()) {
+         struct dri2_egl_context *dri2_ctx =
+            dri2_egl_context(_eglGetCurrentContext());
+         if (dri2_ctx && dri2_ctx->dri_context)
+            dri_flush(dri2_ctx->dri_context, dri2_surf->dri_drawable, 0,
+                      __DRI2_NOTHROTTLE_SWAPBUFFER);
+      }
+      dri2_wl_kbase_finish_frame(dri2_surf, false);
+   }
+
    kopperSetSwapInterval(dri2_surf->dri_drawable, interval);
 
    return EGL_TRUE;
@@ -1009,6 +1181,7 @@ dri2_wl_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
 static void
 dri2_wl_release_buffers(struct dri2_egl_surface *dri2_surf)
 {
+   dri2_wl_kbase_release_buffers(dri2_surf);
    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
       if (dri2_surf->color_buffers[i].wayland_buffer.buffer) {
          if (dri2_surf->color_buffers[i].locked) {
@@ -1258,15 +1431,15 @@ create_dri_image_from_formats(struct dri2_egl_surface *dri2_surf,
                     surf_modifiers_count, &dri2_dpy->formats);
 }
 
-static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
+#define WL_DEFAULT_BUFFER_COUNT 4
 
 static void
-select_free_buffer(struct dri2_egl_surface *dri2_surf)
+select_free_buffer(struct dri2_egl_surface *dri2_surf, unsigned count)
 {
    if (dri2_surf->back)
       return;
 
-   for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+   for (unsigned i = 0; i < count; i++) {
       /* Get an unlocked buffer, preferably one with a dri_buffer
        * already allocated and with minimum age.
        */
@@ -1280,24 +1453,48 @@ select_free_buffer(struct dri2_egl_surface *dri2_surf)
    }
 }
 
+static int
+dri2_wl_kbase_poll_events(struct dri2_egl_display *dri2_dpy,
+                          struct dri2_egl_surface *dri2_surf, bool starved)
+{
+   int64_t now = os_time_get_nano();
+   if (!starved && dri2_surf->kbase_mailbox_last_poll_ns &&
+       now - dri2_surf->kbase_mailbox_last_poll_ns < 1000000)
+      return 0;
+
+   dri2_surf->kbase_mailbox_last_poll_ns = now;
+   if (wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy,
+                                         dri2_surf->wl_queue) < 0)
+      return -1;
+
+   const struct timespec timeout = {0, 0};
+   return wl_display_dispatch_queue_timeout(dri2_dpy->wl_dpy,
+                                            dri2_surf->wl_queue, &timeout);
+}
+
 static void
 wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
                      struct dri2_egl_surface *dri2_surf)
 {
    MESA_TRACE_FUNC();
 
+   const bool mailbox = dri2_surf->kbase_mailbox_frame ||
+      (dri2_wl_kbase_unthrottled(dri2_dpy, &dri2_surf->base) &&
+       dri2_wl_kbase_mailbox_enabled());
+   const unsigned count = mailbox ? ARRAY_SIZE(dri2_surf->color_buffers)
+                                  : WL_DEFAULT_BUFFER_COUNT;
+
    /* There might be a buffer release already queued that wasn't processed */
-   wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
-   select_free_buffer(dri2_surf);
+   if (!dri2_surf->kbase_mailbox_frame)
+      wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
+   select_free_buffer(dri2_surf, count);
 
    if (dri2_surf->back == NULL && dri2_surf->base.SwapInterval == 0 &&
        dri2_dpy->wl_dmabuf && dri2_wl_has_kbase_panfrost(NULL)) {
-      const struct timespec timeout = {0, 0};
-      if (wl_display_dispatch_queue_timeout(dri2_dpy->wl_dpy,
-                                            dri2_surf->wl_queue, &timeout) < 0)
+      if (dri2_wl_kbase_poll_events(dri2_dpy, dri2_surf, true) < 0)
          return;
 
-      select_free_buffer(dri2_surf);
+      select_free_buffer(dri2_surf, count);
    }
 
    while (dri2_surf->back == NULL) {
@@ -1310,7 +1507,7 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
       if (wl_display_roundtrip_queue(dri2_dpy->wl_dpy, dri2_surf->wl_queue) < 0)
          return;
 
-      select_free_buffer(dri2_surf);
+      select_free_buffer(dri2_surf, count);
    }
 }
 
@@ -1823,6 +2020,22 @@ throttle(struct dri2_egl_display *dri2_dpy,
    return 0;
 }
 
+static void
+dri2_wl_kbase_pace_gpu(struct dri2_egl_surface *dri2_surf,
+                       struct pipe_screen *pscreen,
+                       struct pipe_fence_handle *fence)
+{
+   unsigned idx = dri2_surf->kbase_gpu_fence_idx;
+   struct pipe_fence_handle *old = dri2_surf->kbase_gpu_fences[idx];
+   dri2_surf->kbase_gpu_fences[idx] = fence;
+   dri2_surf->kbase_gpu_fence_idx =
+      (idx + 1) % ARRAY_SIZE(dri2_surf->kbase_gpu_fences);
+   if (old) {
+      pscreen->fence_finish(pscreen, NULL, old, OS_TIMEOUT_INFINITE);
+      pscreen->fence_reference(pscreen, &old, NULL);
+   }
+}
+
 /**
  * Called via eglSwapBuffers(), drv->SwapBuffers().
  */
@@ -1852,16 +2065,34 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
     *   - using any wl_* function because accessing them from this thread
     *     and glthread causes troubles (see #7624 and #8136)
     */
-   const bool kbase_unthrottled =
-      draw->SwapInterval == 0 &&
-      dri2_dpy->wl_dmabuf &&
-      dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu &&
-      dri2_wl_has_kbase_panfrost(NULL);
+   const bool kbase_unthrottled = dri2_wl_kbase_unthrottled(dri2_dpy, draw);
+   bool kbase_mailbox =
+      kbase_unthrottled && dri2_wl_kbase_mailbox_enabled() && n_rects == 0 &&
+      dri2_wl_kbase_geometry_unchanged(dri2_surf);
+   struct pipe_fence_handle *kbase_fence = NULL;
+   struct pipe_screen *pscreen = NULL;
 
-   dri2_flush_drawable_for_swapbuffers_flags(
-      disp, draw,
-      kbase_unthrottled ? __DRI2_NOTHROTTLE_SWAPBUFFER
-                        : __DRI2_THROTTLE_SWAPBUFFER);
+   if (kbase_mailbox) {
+      struct dri2_egl_context *dri2_ctx =
+         dri2_egl_context(_eglGetCurrentContext());
+      if (!dri2_ctx || !dri2_ctx->dri_context)
+         return _eglError(EGL_BAD_CONTEXT, "dri2_swap_buffers");
+
+      pscreen = dri_get_pipe_screen(dri2_dpy->dri_screen_render_gpu);
+      dri_flush_with_fence(
+         dri2_ctx->dri_context, dri2_surf->dri_drawable,
+         __DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_INVALIDATE_ANCILLARY,
+         __DRI2_NOTHROTTLE_SWAPBUFFER, &kbase_fence);
+      if (kbase_fence)
+         dri2_wl_kbase_pace_gpu(dri2_surf, pscreen, kbase_fence);
+   } else {
+      dri2_flush_drawable_for_swapbuffers_flags(
+         disp, draw,
+         kbase_unthrottled ? __DRI2_NOTHROTTLE_SWAPBUFFER
+                           : __DRI2_THROTTLE_SWAPBUFFER);
+      if (dri2_surf->kbase_mailbox_frame || dri2_surf->kbase_mailbox_pending)
+         dri2_wl_kbase_finish_frame(dri2_surf, false);
+   }
    dri_invalidate_drawable(dri2_surf->dri_drawable);
 
    if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1)
@@ -1875,6 +2106,14 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
     * rendering. */
    if (update_buffers_if_needed(dri2_surf, &flow) < 0)
       return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
+
+   if (kbase_mailbox && !dri2_wl_kbase_geometry_unchanged(dri2_surf)) {
+      dri2_wl_kbase_finish_frame(dri2_surf, false);
+      if (kbase_fence &&
+          !pscreen->fence_finish(pscreen, NULL, kbase_fence, OS_TIMEOUT_INFINITE))
+         return _eglError(EGL_BAD_SURFACE, "dri2_swap_buffers");
+      kbase_mailbox = false;
+   }
 
    if (draw->SwapInterval > 0) {
       dri2_surf->throttle_callback =
@@ -1897,8 +2136,11 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
          image = dri2_surf->current->dri_image;
 
       buffer = create_wl_buffer(dri2_dpy, dri2_surf, image);
-      if (buffer == NULL)
+      if (buffer == NULL) {
+         if (kbase_mailbox)
+            dri2_wl_kbase_discard_buffer(dri2_surf, dri2_surf->current);
          return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
+      }
       loader_wayland_wrap_buffer(&dri2_surf->current->wayland_buffer, buffer);
 
       dri2_surf->current->wl_release = false;
@@ -1908,6 +2150,27 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
                              dri2_surf);
 
       loader_wayland_buffer_set_flow(&dri2_surf->current->wayland_buffer, &flow);
+   }
+
+   if (kbase_mailbox) {
+      struct dri2_egl_buffer *buf = dri2_surf->current;
+      if (kbase_fence)
+         pscreen->fence_reference(pscreen, &buf->kbase_fence, kbase_fence);
+
+      if (dri2_wl_kbase_poll_events(dri2_dpy, dri2_surf, false) < 0) {
+         dri2_wl_kbase_discard_buffer(dri2_surf, buf);
+         return _eglError(EGL_BAD_NATIVE_WINDOW, "dri2_swap_buffers");
+      }
+
+      dri2_wl_kbase_discard_pending(dri2_surf);
+      if (dri2_surf->kbase_mailbox_frame_ready) {
+         if (!dri2_wl_kbase_commit_buffer(dri2_surf, buf, true))
+            return _eglError(EGL_BAD_SURFACE, "dri2_swap_buffers");
+      } else {
+         assert(buf->locked);
+         dri2_surf->kbase_mailbox_pending = buf;
+      }
+      return EGL_TRUE;
    }
 
    wl_surface_attach(dri2_surf->wayland_surface.wrapper,
@@ -2941,7 +3204,7 @@ swrast_update_buffers(struct dri2_egl_surface *dri2_surf)
 
    /* else choose any another free location */
    while (!dri2_surf->back) {
-      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+      for (int i = 0; i < WL_DEFAULT_BUFFER_COUNT; i++) {
          if (!dri2_surf->color_buffers[i].locked) {
             dri2_surf->back = &dri2_surf->color_buffers[i];
             if (dri2_surf->back->wayland_buffer.buffer)
