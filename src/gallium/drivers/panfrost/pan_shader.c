@@ -14,9 +14,11 @@
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "nir_serialize.h"
+#include "nir_xfb_info.h"
 #include "pan_bo.h"
 #include "pan_context.h"
 #include "pan_compiler.h"
+#include "pan_gs.h"
 #include "pan_nir.h"
 #include "pan_trace.h"
 #include "compiler/bifrost/bifrost_compile.h"
@@ -266,17 +268,16 @@ panfrost_nir_guard_xfb_bounds(nir_shader *s, const struct panfrost_sysvals *sv)
 }
 
 static void
-panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+panfrost_shader_compile(struct panfrost_screen *screen, nir_shader *s,
                         struct util_debug_callback *dbg,
                         const struct pan_varying_layout *varying_layout,
                         struct panfrost_shader_key *key, unsigned req_local_mem,
+                        bool res_indices_lowered,
                         struct panfrost_shader_binary *out)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_SHADER);
 
    struct panfrost_device *dev = pan_device(&screen->base);
-
-   nir_shader *s = nir_shader_clone(NULL, ir);
 
    /* While graphics shaders are preprocessed at CSO create time, compute
     * kernels are not preprocessed until they're cloned since the driver does
@@ -284,7 +285,7 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
     * Compute CSOs call this function during create time, so preprocessing
     * happens at CSO create time regardless.
     */
-   if (mesa_shader_stage_is_compute(s->info.stage)) {
+   if (mesa_shader_stage_is_compute(s->info.stage) && !res_indices_lowered) {
       pan_preprocess_nir(s, dev->arch);
    }
 
@@ -352,8 +353,12 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
                midgard_get_quirks(dev->model->gpu_prod_id) & MIDGARD_BROKEN_BLEND_LOADS);
    }
 
+   if (s->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, s, panfrost_nir_lower_fs_viewport, &out->sysvals);
+
    /* Lower resource indices */
-   NIR_PASS(_, s, panfrost_nir_lower_res_indices, dev->arch);
+   if (!res_indices_lowered)
+      NIR_PASS(_, s, panfrost_nir_lower_res_indices, dev->arch);
 
    pan_postprocess_nir(s, &inputs, &out->info);
 
@@ -429,6 +434,36 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
 }
 
 static void
+panfrost_shader_upload(struct panfrost_screen *screen,
+                       struct panfrost_pool *shader_pool,
+                       struct panfrost_pool *desc_pool,
+                       struct panfrost_compiled_shader *state,
+                       struct panfrost_shader_binary *res)
+{
+   state->info = res->info;
+   state->sysvals = res->sysvals;
+
+   if (res->binary.size) {
+      state->bin = panfrost_pool_take_ref(
+         shader_pool,
+         pan_pool_upload_aligned(&shader_pool->base, res->binary.data,
+                                 res->binary.size, 128));
+   }
+
+   util_dynarray_fini(&res->binary);
+
+   /* Don't upload RSD for fragment shaders since they need draw-time
+    * merging for e.g. depth/stencil/alpha. RSDs are replaced by simpler
+    * shader program descriptors on Valhall, which can be preuploaded even
+    * for fragment shaders. */
+   bool upload =
+      state->info.stage != MESA_SHADER_FRAGMENT || screen->dev.arch > 7;
+   screen->vtbl.prepare_shader(state, desc_pool, upload);
+
+   panfrost_analyze_sysvals(state);
+}
+
+static void
 panfrost_shader_get(struct pipe_screen *pscreen,
                     struct panfrost_pool *shader_pool,
                     struct panfrost_pool *desc_pool,
@@ -438,7 +473,6 @@ panfrost_shader_get(struct pipe_screen *pscreen,
                     unsigned req_local_mem)
 {
    struct panfrost_screen *screen = pan_screen(pscreen);
-   struct panfrost_device *dev = pan_device(pscreen);
 
    struct panfrost_shader_binary res = {0};
 
@@ -449,38 +483,267 @@ panfrost_shader_get(struct pipe_screen *pscreen,
                                      &state->key, &res)) {
 
       /* Only use the varying_layout for FS if the key agrees */
-      bool use_layout = uncompiled->nir->info.stage != MESA_SHADER_FRAGMENT ||
-                        state->key.fs.vs_varying_layout.known != 0;
-      const struct pan_varying_layout *varying_layout =
-         use_layout ? &uncompiled->vs_varying_layout : NULL;
-      panfrost_shader_compile(screen, uncompiled->nir, dbg, varying_layout,
-                              &state->key, req_local_mem, &res);
+      const struct pan_varying_layout *layout = &uncompiled->vs_varying_layout;
+      if (uncompiled->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         layout = &state->key.fs.vs_varying_layout;
+         if (!layout->known)
+            layout = NULL;
+      }
+      panfrost_shader_compile(screen, nir_shader_clone(NULL, uncompiled->nir),
+                              dbg, layout, &state->key, req_local_mem, false,
+                              &res);
 
       panfrost_disk_cache_store(screen->disk_cache, uncompiled, &state->key,
                                 &res);
    }
 
-   state->info = res.info;
-   state->sysvals = res.sysvals;
+   panfrost_shader_upload(screen, shader_pool, desc_pool, state, &res);
+}
 
-   if (res.binary.size) {
-      state->bin = panfrost_pool_take_ref(
-         shader_pool,
-         pan_pool_upload_aligned(&shader_pool->base, res.binary.data,
-                                 res.binary.size, 128));
+static nir_def *
+load_gs_params_addr(nir_builder *b, void *data)
+{
+   return nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0),
+                                 .base = PAN_GS_SYSVAL_PARAMS_BASE,
+                                 .range = 8);
+}
+
+static nir_def *
+load_gs_out_buf_addr(nir_builder *b, void *data)
+{
+   return nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0),
+                                 .base = PAN_GS_SYSVAL_OUT_BUF_BASE,
+                                 .range = 8);
+}
+
+static const struct pan_nir_gs_options gs_options = {
+   .callbacks = {
+      .load_params_addr = load_gs_params_addr,
+      .load_gs_out_buf_addr = load_gs_out_buf_addr,
+   },
+   .has_tessellation = false,
+};
+
+static void
+panfrost_compile_gs_cs(struct panfrost_context *ctx, nir_shader *nir,
+                       struct panfrost_compiled_shader *prog)
+{
+   struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+   bool from_vs = nir->info.stage == MESA_SHADER_VERTEX;
+   uint64_t attributes = from_vs ? nir->info.inputs_read : 0;
+
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   nir->info.next_stage = MESA_SHADER_NONE;
+   nir->options = screen->base.nir_options[MESA_SHADER_COMPUTE];
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->info.workgroup_size[0] = 64;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   nir->info.workgroup_size_variable = false;
+   if (!nir->info.num_ubos)
+      nir->info.first_ubo_is_default_ubo = true;
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_GLOBAL_INVOCATION_ID);
+   nir->info.inputs_read = 0;
+   nir->info.outputs_written = 0;
+   nir->info.outputs_read = 0;
+   nir->info.inputs_read_indirectly = 0;
+   nir->info.outputs_written_indirectly = 0;
+   nir->info.clip_distance_array_size = 0;
+   nir->info.cull_distance_array_size = 0;
+   nir->info.writes_memory = true;
+   nir->info.has_transform_feedback_varyings = false;
+   memset(nir->info.xfb_stride, 0, sizeof(nir->info.xfb_stride));
+   ralloc_free(nir->xfb_info);
+   nir->xfb_info = NULL;
+   nir->num_inputs = nir->num_outputs = 0;
+
+   const nir_lower_compute_system_values_options opts = {0};
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &opts);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_shader_in | nir_var_shader_out | nir_var_function_temp,
+            NULL);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   struct panfrost_shader_binary res = {0};
+   panfrost_shader_compile(screen, nir, &ctx->base.debug, NULL, &prog->key, 0,
+                           from_vs, &res);
+   if (from_vs) {
+      res.info.attributes_read = attributes;
+      res.info.attributes_read_count = util_bitcount64(attributes);
+      res.info.attribute_count += res.info.attributes_read_count;
+   }
+   panfrost_shader_upload(screen, &ctx->shaders, &ctx->descs, prog, &res);
+}
+
+struct panfrost_compiled_shader *
+panfrost_get_vs_gs_in(struct panfrost_context *ctx)
+{
+   struct panfrost_uncompiled_shader *vs = ctx->uncompiled[MESA_SHADER_VERTEX];
+   if (!vs)
+      return NULL;
+
+   simple_mtx_lock(&vs->lock);
+   if (!vs->vs_gs_in) {
+      struct panfrost_device *dev = pan_device(ctx->base.screen);
+      struct pan_nir_gs_options opts = gs_options;
+      opts.rewrite_per_instance_load_attr_pan = dev->arch >= 10;
+
+      nir_shader *nir = nir_shader_clone(NULL, vs->nir);
+      NIR_PASS(_, nir, panfrost_nir_lower_res_indices, dev->arch);
+      NIR_PASS(_, nir, pan_nir_lower_vs_inputs);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, pan_nir_lower_vs_to_gs_in_cs, &opts,
+               &vs->vs_gs_outputs_mask);
+
+      vs->vs_gs_in = rzalloc(vs, struct panfrost_compiled_shader);
+      panfrost_compile_gs_cs(ctx, nir, vs->vs_gs_in);
+   }
+   struct panfrost_compiled_shader *prog = vs->vs_gs_in;
+   simple_mtx_unlock(&vs->lock);
+   return prog;
+}
+
+static void
+panfrost_gs_collect_xfb(struct panfrost_gs_compiled *gs,
+                        const nir_xfb_info *xfb)
+{
+   if (!xfb)
+      return;
+
+   gs->xfb_buffers_written = xfb->buffers_written;
+   for (unsigned i = 0; i < PAN_GS_MAX_XFB_BUFFERS; i++) {
+      unsigned stream = xfb->buffer_to_stream[i];
+      if ((xfb->buffers_written & BITFIELD_BIT(i)) &&
+          stream < PAN_GS_MAX_XFB_STREAMS)
+         gs->xfb_stream_buffers[stream] |= BITFIELD_BIT(i);
+      gs->xfb_strides[i] = xfb->buffers[i].stride;
    }
 
-   util_dynarray_fini(&res.binary);
+   if (!xfb->output_count)
+      return;
 
-   /* Don't upload RSD for fragment shaders since they need draw-time
-    * merging for e.g. depth/stencil/alpha. RSDs are replaced by simpler
-    * shader program descriptors on Valhall, which can be preuploaded even
-    * for fragment shaders. */
-   bool upload =
-      !(uncompiled->nir->info.stage == MESA_SHADER_FRAGMENT && dev->arch <= 7);
-   screen->vtbl.prepare_shader(state, desc_pool, upload);
+   unsigned max_copies = xfb->output_count * PAN_GS_MAX_XFB_COPIES_PER_OUTPUT;
+   gs->xfb_copies = rzalloc_array(gs, struct pan_gs_xfb_copy, max_copies);
+   gs->xfb_copy_count = pan_gs_build_xfb_copies(
+      xfb, gs->outputs_mask, PAN_GS_MAX_XFB_STREAMS, gs->xfb_copies);
+}
 
-   panfrost_analyze_sysvals(state);
+static void
+panfrost_gs_collect_info(struct panfrost_gs_compiled *gs, nir_shader *nir)
+{
+   pan_nir_gs_collect_outputs(nir, 0, &gs->out_info);
+   const uint64_t mask = gs->out_info.outputs_mask;
+   gs->outputs_mask = mask;
+   gs->out_stride_B = util_bitcount64(mask) * 16;
+   gs->vertices_out = nir->info.gs.vertices_out;
+   gs->invocations = MAX2(nir->info.gs.invocations, 1);
+   gs->input_prim = nir->info.gs.input_primitive;
+   gs->output_prim = nir->info.gs.output_primitive;
+   gs->reduced_out_prim = u_reduced_prim(gs->output_prim);
+   gs->active_stream_mask = nir->info.gs.active_stream_mask ?: 1;
+   gs->clip_dist_count = MIN2(nir->info.clip_distance_array_size, 8);
+   gs->cull_dist_count = MIN2(nir->info.cull_distance_array_size, 8);
+   gs->writes_viewport = mask & VARYING_BIT_VIEWPORT;
+   gs->writes_layer = mask & VARYING_BIT_LAYER;
+   gs->writes_psiz = mask & VARYING_BIT_PSIZ;
+   gs->writes_prim_id = mask & VARYING_BIT_PRIMITIVE_ID;
+
+   gs->pos_slot_off = pan_gs_slot_byte_offset(mask, VARYING_SLOT_POS) / 16;
+   gs->vp_slot_off = UINT8_MAX;
+   if (gs->writes_viewport)
+      gs->vp_slot_off =
+         pan_gs_slot_byte_offset(mask, VARYING_SLOT_VIEWPORT) / 16;
+
+   gs->cull_slot_off = UINT8_MAX;
+   if (gs->cull_dist_count) {
+      if (mask & VARYING_BIT_CULL_DIST0) {
+         gs->cull_slot_off =
+            pan_gs_slot_byte_offset(mask, VARYING_SLOT_CULL_DIST0) / 16;
+      } else if (mask & VARYING_BIT_CLIP_DIST0) {
+         gs->cull_slot_off =
+            pan_gs_slot_byte_offset(mask, VARYING_SLOT_CLIP_DIST0) / 16;
+         gs->cull_in_clip_slot = true;
+      }
+   }
+
+   panfrost_gs_collect_xfb(gs, nir->xfb_info);
+}
+
+static void
+panfrost_compile_gs_rast(struct panfrost_context *ctx,
+                         struct panfrost_gs_compiled *gs,
+                         uint32_t noperspective_varyings)
+{
+   struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+   nir_shader *nir = pan_nir_build_gs_rast_vs(
+      screen->base.nir_options[MESA_SHADER_VERTEX], &gs_options.callbacks,
+      "panfrost_gs_rast_vs", &gs->out_info, gs->out_stride_B,
+      gs->clip_dist_count, gs->cull_dist_count, gs->writes_psiz,
+      gs->writes_layer, gs->writes_prim_id, false);
+   nir->info.first_ubo_is_default_ubo = true;
+   pan_preprocess_nir(nir, screen->dev.arch);
+   NIR_PASS(_, nir, panfrost_nir_lower_cull_distance_vs);
+   pan_varying_collect_formats(&gs->rast_varying_layout, nir, screen->dev.arch);
+   pan_build_varying_layout_compact(&gs->rast_varying_layout, nir,
+                                    screen->dev.arch);
+
+   gs->gs_rast = rzalloc(gs, struct panfrost_compiled_shader);
+   gs->gs_rast->key.vs.noperspective_varyings = noperspective_varyings;
+   struct panfrost_shader_binary res = {0};
+   panfrost_shader_compile(screen, nir, &ctx->base.debug,
+                           &gs->rast_varying_layout, &gs->gs_rast->key, 0,
+                           false, &res);
+   panfrost_shader_upload(screen, &ctx->shaders, &ctx->descs, gs->gs_rast,
+                          &res);
+}
+
+static struct panfrost_gs_compiled *
+panfrost_get_gs_for_shader(struct panfrost_context *ctx,
+                           struct panfrost_uncompiled_shader *so,
+                           const struct panfrost_uncompiled_shader *fs)
+{
+   if (!so)
+      return NULL;
+
+   uint32_t noperspective = fs ? fs->noperspective_varyings : 0;
+   simple_mtx_lock(&so->lock);
+   struct panfrost_gs_compiled *gs = so->gs_compiled;
+   if (!gs) {
+      gs = rzalloc(so, struct panfrost_gs_compiled);
+      nir_shader *nir = nir_shader_clone(NULL, so->nir);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      panfrost_gs_collect_info(gs, nir);
+      unsigned max_prims =
+         pan_gs_decomposed_prims_upper(gs->output_prim, gs->vertices_out);
+      NIR_PASS(_, nir, pan_nir_lower_gs_to_cs, &gs_options, gs->outputs_mask,
+               gs->out_stride_B, gs->vertices_out, max_prims, gs->output_prim,
+               gs->invocations, gs->active_stream_mask);
+      gs->gs_cs = rzalloc(gs, struct panfrost_compiled_shader);
+      gs->gs_cs->stream_output = so->stream_output;
+      panfrost_compile_gs_cs(ctx, nir, gs->gs_cs);
+      panfrost_compile_gs_rast(ctx, gs, noperspective);
+      so->gs_compiled = gs;
+   } else {
+      while (gs->gs_rast->key.vs.noperspective_varyings != noperspective) {
+         if (!gs->next) {
+            gs->next = ralloc_memdup(so, gs, sizeof(*gs));
+            panfrost_compile_gs_rast(ctx, gs->next, noperspective);
+         }
+         gs = gs->next;
+      }
+   }
+   simple_mtx_unlock(&so->lock);
+   return gs;
+}
+
+struct panfrost_gs_compiled *
+panfrost_get_gs_compiled(struct panfrost_context *ctx)
+{
+   return panfrost_get_gs_for_shader(ctx, ctx->uncompiled[MESA_SHADER_GEOMETRY],
+                                     ctx->uncompiled[MESA_SHADER_FRAGMENT]);
 }
 
 static void
@@ -504,6 +767,8 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    struct pipe_framebuffer_state *fb = &ctx->pipe_framebuffer;
    struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
+   struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
+   enum mesa_prim prim = gs ? gs->reduced_out_prim : ctx->active_prim;
 
    /* gl_FragColor lowering needs the number of colour buffers */
    if (uncompiled->fragcolor_lowered) {
@@ -511,7 +776,7 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
    }
 
    /* Point sprite lowering needed on Bifrost and newer */
-   if (dev->arch >= 6 && rast && ctx->active_prim == MESA_PRIM_POINTS) {
+   if (dev->arch >= 6 && rast && prim == MESA_PRIM_POINTS) {
       key->sprite_coord_enable = rast->sprite_coord_enable;
    }
 
@@ -519,17 +784,21 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
    if (rast) {
       key->clip_plane_enable = rast->clip_plane_enable;
 
-      if (u_reduced_prim(ctx->active_prim) == MESA_PRIM_LINES)
+      if (u_reduced_prim(prim) == MESA_PRIM_LINES)
          key->line_smooth = rast->line_smooth;
    }
 
-   if (dev->arch >= 6 && ctx->uncompiled[MESA_SHADER_VERTEX]) {
-      key->cull_distance_size =
-         ctx->uncompiled[MESA_SHADER_VERTEX]->cull_distance_size;
-   }
+   if (gs) {
+      key->cull_distance_size = gs->cull_dist_count;
+      key->vs_varying_layout = gs->rast_varying_layout;
+   } else {
+      if (dev->arch >= 6 && ctx->uncompiled[MESA_SHADER_VERTEX])
+         key->cull_distance_size =
+            ctx->uncompiled[MESA_SHADER_VERTEX]->cull_distance_size;
 
-   if (!key->clip_plane_enable && !key->cull_distance_size)
-      key->vs_varying_layout = uncompiled->vs_varying_layout;
+      if (!key->clip_plane_enable && !key->cull_distance_size)
+         key->vs_varying_layout = uncompiled->vs_varying_layout;
+   }
 
    if (dev->arch <= 5) {
       u_foreach_bit(i, (nir->info.outputs_read >> FRAG_RESULT_DATA0)) {
@@ -556,14 +825,6 @@ panfrost_build_key(struct panfrost_context *ctx,
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
       panfrost_build_vs_key(ctx, &key->vs, uncompiled);
-      break;
-   case MESA_SHADER_GEOMETRY:
-      memset(&key->gs, 0, sizeof(key->gs));
-      if (ctx->uncompiled[MESA_SHADER_VERTEX] &&
-          ctx->uncompiled[MESA_SHADER_VERTEX]->nir) {
-         key->gs.vs_outputs_mask =
-            ctx->uncompiled[MESA_SHADER_VERTEX]->nir->info.outputs_written;
-      }
       break;
    case MESA_SHADER_FRAGMENT:
       panfrost_build_fs_key(ctx, &key->fs, uncompiled);
@@ -626,8 +887,21 @@ panfrost_update_shader_variant(struct panfrost_context *ctx,
    if (!ctx->uncompiled[type])
       return;
 
-   if (type == MESA_SHADER_GEOMETRY && !ctx->uncompiled[MESA_SHADER_VERTEX])
+   if (type == MESA_SHADER_VERTEX &&
+       ctx->uncompiled[MESA_SHADER_VERTEX]->nir->info.next_stage ==
+          MESA_SHADER_GEOMETRY)
       return;
+
+   if (type == MESA_SHADER_GEOMETRY) {
+      struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
+      if (ctx->prog[type] != gs->gs_rast) {
+         ctx->prog[type] = gs->gs_rast;
+         ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;
+         ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+         ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+      }
+      return;
+   }
 
    /* Match the appropriate variant */
    struct panfrost_uncompiled_shader *uncompiled = ctx->uncompiled[type];
@@ -676,16 +950,10 @@ panfrost_bind_gs_state(struct pipe_context *pctx, void *hwcso)
    if (ctx->uncompiled[MESA_SHADER_GEOMETRY] == hwcso)
       return;
 
-   ctx->uncompiled[MESA_SHADER_GEOMETRY] = hwcso;
-   ctx->prog[MESA_SHADER_GEOMETRY] = NULL;
-
-   ctx->dirty |= PAN_DIRTY_TLS_SIZE;
-   ctx->dirty_shader[MESA_SHADER_GEOMETRY] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_GEOMETRY);
    ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
    ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
-
-   if (hwcso)
-      panfrost_update_shader_variant(ctx, MESA_SHADER_GEOMETRY);
+   panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
 }
 
 static void
@@ -696,6 +964,7 @@ panfrost_bind_fs_state(struct pipe_context *pctx, void *hwcso)
    /* Vertex shaders are linked with fragment shaders */
    struct panfrost_context *ctx = pan_context(pctx);
    panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   panfrost_update_shader_variant(ctx, MESA_SHADER_GEOMETRY);
 }
 
 static unsigned
@@ -827,6 +1096,10 @@ panfrost_create_shader_state(struct pipe_context *pctx,
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
    }
 
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       nir->info.next_stage == MESA_SHADER_GEOMETRY)
+      return so;
+
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       if (dev->arch >= 6 && nir->info.cull_distance_array_size > 0) {
          so->cull_distance_size = MIN2(nir->info.cull_distance_array_size, 8);
@@ -884,22 +1157,33 @@ panfrost_create_shader_state(struct pipe_context *pctx,
 }
 
 static void
+panfrost_release_shader_bos(struct panfrost_compiled_shader *prog)
+{
+   if (!prog)
+      return;
+
+   panfrost_bo_unreference(prog->bin.bo);
+   panfrost_bo_unreference(prog->state.bo);
+   panfrost_bo_unreference(prog->linkage.bo);
+}
+
+static void
 panfrost_delete_shader_state(struct pipe_context *pctx, void *so)
 {
    struct panfrost_uncompiled_shader *cso =
       (struct panfrost_uncompiled_shader *)so;
 
-   util_dynarray_foreach(&cso->variants, struct panfrost_compiled_shader, so) {
-      panfrost_bo_unreference(so->bin.bo);
-      panfrost_bo_unreference(so->state.bo);
-      panfrost_bo_unreference(so->linkage.bo);
-   }
+   util_dynarray_foreach(&cso->variants, struct panfrost_compiled_shader, prog)
+      panfrost_release_shader_bos(prog);
 
-   if (cso->xfb) {
-      panfrost_bo_unreference(cso->xfb->bin.bo);
-      panfrost_bo_unreference(cso->xfb->state.bo);
-      panfrost_bo_unreference(cso->xfb->linkage.bo);
-      free(cso->xfb);
+   panfrost_release_shader_bos(cso->xfb);
+   free(cso->xfb);
+   panfrost_release_shader_bos(cso->vs_gs_in);
+   if (cso->gs_compiled) {
+      panfrost_release_shader_bos(cso->gs_compiled->gs_cs);
+      for (struct panfrost_gs_compiled *gs = cso->gs_compiled; gs;
+           gs = gs->next)
+         panfrost_release_shader_bos(gs->gs_rast);
    }
 
    simple_mtx_destroy(&cso->lock);
@@ -917,25 +1201,25 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
    if (!fs || fs->nir->info.separate_shader)
       return;
 
-   /* We only handle VS and FS for now, it's not clear how varying layout will
-    * fit when more shader types are supported.  So assert those are the only
-    * shaders present.
-    */
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
       if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_GEOMETRY &&
           i != MESA_SHADER_FRAGMENT)
          assert(handles[i] == NULL);
    }
 
-   /* Only copy the varying layout if we have a VS, sometimes we don't have one
-    * (e.g. fixed-function VS), in those cases we just compile a default FS.
-    */
-   if (vs && !handles[MESA_SHADER_GEOMETRY])
-      fs->vs_varying_layout = vs->vs_varying_layout;
+   struct panfrost_gs_compiled *gs =
+      panfrost_get_gs_for_shader(ctx, handles[MESA_SHADER_GEOMETRY], fs);
 
    simple_mtx_lock(&fs->lock);
 
+   if (vs && !gs)
+      fs->vs_varying_layout = vs->vs_varying_layout;
+
    struct panfrost_shader_key key = panfrost_default_shader_key(fs);
+   if (gs) {
+      key.fs.vs_varying_layout = gs->rast_varying_layout;
+      key.fs.cull_distance_size = gs->cull_dist_count;
+   }
    panfrost_new_variant_locked(ctx, fs, &key);
 
    simple_mtx_unlock(&fs->lock);

@@ -9,6 +9,7 @@
  */
 
 #include "gallium/auxiliary/util/u_blend.h"
+#include "indices/u_primconvert.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
 #include "util/macros.h"
@@ -34,6 +35,7 @@
 #include "pan_csf.h"
 #include "pan_fb_preload.h"
 #include "pan_format.h"
+#include "pan_gs.h"
 #include "pan_jm.h"
 #include "pan_job.h"
 #include "pan_pool.h"
@@ -978,7 +980,7 @@ panfrost_emit_vertex_buffers(struct panfrost_batch *batch)
 
 static void panfrost_pack_attribute(struct panfrost_device *dev,
                                     const struct pipe_vertex_element el,
-                                    unsigned base_instance,
+                                    unsigned base_instance, bool compute,
                                     struct mali_attribute_packed *out);
 
 static uint64_t
@@ -987,7 +989,8 @@ panfrost_emit_vertex_data(struct panfrost_batch *batch)
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_vertex_state *vtx = ctx->vertex;
 
-   if (!ctx->base_instance || !vtx->has_instanced_attribs) {
+   bool compute = ctx->gs_params_gpu != 0;
+   if ((!ctx->base_instance && !compute) || !vtx->has_instanced_attribs) {
       return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
                                      vtx->num_elements * pan_size(ATTRIBUTE),
                                      pan_alignment(ATTRIBUTE));
@@ -997,12 +1000,14 @@ panfrost_emit_vertex_data(struct panfrost_batch *batch)
    struct pan_ptr T = pan_pool_alloc_desc_array(&batch->pool.base,
                                                 vtx->num_elements, ATTRIBUTE);
    struct mali_attribute_packed *out = T.cpu;
+   if (!out)
+      return 0;
    memcpy(out, vtx->attributes, vtx->num_elements * pan_size(ATTRIBUTE));
 
    for (unsigned i = 0; i < vtx->num_elements; ++i) {
       if (vtx->pipe[i].instance_divisor > 0 && vtx->pipe[i].src_stride > 0) {
          panfrost_pack_attribute(dev, vtx->pipe[i], ctx->base_instance,
-                                 &out[i]);
+                                 compute, &out[i]);
       }
    }
 
@@ -1020,6 +1025,8 @@ panfrost_emit_images(struct panfrost_batch *batch, mesa_shader_stage stage)
 
    struct pan_ptr T =
       pan_pool_alloc_desc_array(&batch->pool.base, last_bit, TEXTURE);
+   if (!T.cpu)
+      return 0;
 
    struct mali_texture_packed *out = (struct mali_texture_packed *)T.cpu;
 
@@ -1336,12 +1343,6 @@ panfrost_upload_rt_conversion_sysval(struct panfrost_batch *batch,
 }
 #endif
 
-static unsigned
-panfrost_xfb_offset(unsigned stride, struct pipe_stream_output_target *target)
-{
-   return target->buffer_offset + (pan_so_target(target)->offset * stride);
-}
-
 static void
 panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
                         uint64_t ptr_gpu, struct panfrost_compiled_shader *ss,
@@ -1353,6 +1354,15 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
       int sysval = ss->sysvals.sysvals[i];
 
       switch (PAN_SYSVAL_TYPE(sysval)) {
+      case PAN_SYSVAL_GS_PARAMS:
+         uniforms[i].du[0] = batch->ctx->gs_params_gpu;
+         break;
+      case PAN_SYSVAL_GS_OUT_BUF:
+         uniforms[i].du[0] = batch->ctx->gs_out_buf_gpu;
+         break;
+      case PAN_SYSVAL_ACTIVE_VIEWPORT:
+         uniforms[i].u[0] = batch->ctx->active_viewport;
+         break;
       case PAN_SYSVAL_VIEWPORT_SCALE:
          panfrost_upload_viewport_scale_sysval(batch, &uniforms[i]);
          break;
@@ -1370,10 +1380,6 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
 
       case PAN_SYSVAL_XFB: {
          unsigned buf = PAN_SYSVAL_ID(sysval);
-         struct panfrost_compiled_shader *vs =
-            batch->ctx->prog[MESA_SHADER_VERTEX];
-         struct pipe_stream_output_info *so = &vs->stream_output;
-         unsigned stride = so->stride[buf] * 4;
 
          struct pipe_stream_output_target *target = NULL;
          if (buf < batch->ctx->streamout.num_targets)
@@ -1386,7 +1392,7 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
          }
 
          struct panfrost_resource *rsrc = pan_resource(target->buffer);
-         unsigned offset = panfrost_xfb_offset(stride, target);
+         unsigned offset = target->buffer_offset + pan_so_target(target)->offset;
          unsigned end = target->buffer_offset + target->buffer_size;
 
          if (offset < end)
@@ -1501,6 +1507,8 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
 
    struct pan_ptr ssbos =
       pan_pool_alloc_desc_array(&batch->pool.base, ssbo_count, BUFFER);
+   if (!ssbos.cpu)
+      return 0;
    struct mali_buffer_packed *bufs = ssbos.cpu;
 
    memset(bufs, 0, sizeof(bufs[0]) * ssbo_count);
@@ -2045,6 +2053,8 @@ static uint64_t
 panfrost_upload_wa_sampler(struct panfrost_batch *batch)
 {
    struct pan_ptr T = pan_pool_alloc_desc(&batch->pool.base, SAMPLER);
+   if (!T.cpu)
+      return 0;
    pan_cast_and_pack(T.cpu, SAMPLER, cfg)
       ;
    return T.gpu;
@@ -3108,7 +3118,7 @@ panfrost_compute_xfb_bounds(struct panfrost_context *ctx,
       if (!stride)
          continue;
 
-      uint64_t used_bytes = (uint64_t)pan_so_target(target)->offset * stride;
+      uint64_t used_bytes = pan_so_target(target)->offset;
       uint64_t avail_bytes =
          (used_bytes < target->buffer_size)
             ? (target->buffer_size - used_bytes)
@@ -3159,7 +3169,9 @@ panfrost_update_streamout_offsets(struct panfrost_context *ctx,
       if (!ctx->streamout.targets[i])
          continue;
 
-      pan_so_target(ctx->streamout.targets[i])->offset += (uint32_t)count;
+      unsigned stride =
+         ctx->prog[MESA_SHADER_VERTEX]->stream_output.stride[i] * 4;
+      pan_so_target(ctx->streamout.targets[i])->offset += count * stride;
    }
 }
 
@@ -3182,10 +3194,10 @@ panfrost_update_streamout_offsets(struct panfrost_context *ctx,
 static uint64_t
 panfrost_val_emit_varying_descriptors(struct panfrost_batch *batch)
 {
+   struct panfrost_context *ctx = batch->ctx;
    struct panfrost_compiled_shader *vs =
-      batch->ctx->prog[MESA_SHADER_VERTEX];
-   struct panfrost_compiled_shader *fs =
-      batch->ctx->prog[MESA_SHADER_FRAGMENT];
+      ctx->active_rast_vs ? ctx->active_rast_vs : ctx->prog[MESA_SHADER_VERTEX];
+   struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
 
    const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
    const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
@@ -3199,6 +3211,8 @@ panfrost_val_emit_varying_descriptors(struct panfrost_batch *batch)
    struct mali_attribute_packed *descs = bufs.cpu;
 
    batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] = fs_in_slots;
+   if (!descs)
+      return 0;
 
    const bool fullscreen = batch->fullscreen_texcoord_buf != 0;
 
@@ -3866,6 +3880,85 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
    }
 }
 
+#if PAN_ARCH >= 10
+uint64_t GENX(panfrost_gs_emit_cs_state)(struct panfrost_batch *batch,
+                                         mesa_shader_stage stage,
+                                         struct panfrost_compiled_shader *cs);
+bool GENX(panfrost_gs_emit_raster_state)(struct panfrost_batch *batch);
+
+static bool
+gs_resources_ready(struct panfrost_batch *batch, mesa_shader_stage stage)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   return batch->uniform_buffers[stage] && batch->samplers[stage] &&
+          (!ctx->sampler_view_count[stage] || batch->textures[stage]) &&
+          (!ctx->ssbo_mask[stage] || batch->ssbos[stage]) &&
+          (!ctx->image_mask[stage] || batch->images[stage]);
+}
+
+uint64_t
+GENX(panfrost_gs_emit_cs_state)(struct panfrost_batch *batch,
+                                mesa_shader_stage stage,
+                                struct panfrost_compiled_shader *cs)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_compiled_shader *saved = ctx->prog[stage];
+   if (stage == MESA_SHADER_VERTEX) {
+      batch->attribs[stage] = panfrost_emit_vertex_data(batch);
+      batch->attrib_bufs[stage] = panfrost_emit_vertex_buffers(batch);
+      if ((!batch->attribs[stage] && ctx->vertex->num_elements) ||
+          (!batch->attrib_bufs[stage] && ctx->vb_mask))
+         return 0;
+   }
+
+   ctx->prog[stage] = cs;
+   ctx->dirty_shader[stage] = (enum pan_dirty_shader)~0;
+   ctx->dirty |= PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID;
+   batch->push_uniforms[stage] = 0;
+   panfrost_update_shader_state(batch, stage);
+   ctx->prog[stage] = saved;
+
+   if (!batch->rsd[stage] || !gs_resources_ready(batch, stage))
+      return 0;
+   return panfrost_emit_resources(batch, stage);
+}
+
+bool
+GENX(panfrost_gs_emit_raster_state)(struct panfrost_batch *batch)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   ctx->dirty |= PAN_DIRTY_VIEWPORT | PAN_DIRTY_SCISSOR | PAN_DIRTY_PARAMS |
+                 PAN_DIRTY_TLS_SIZE;
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   batch->viewport = panfrost_emit_viewport(batch);
+   if (batch->scissor_culls_everything)
+      return false;
+
+   ctx->dirty &= ~PAN_DIRTY_VERTEX;
+   panfrost_update_state_3d(batch);
+   panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+   panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
+   if (!batch->depth_stencil || !batch->blend ||
+       !gs_resources_ready(batch, MESA_SHADER_VERTEX) ||
+       !gs_resources_ready(batch, MESA_SHADER_FRAGMENT) ||
+       (batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] &&
+        !batch->attribs[MESA_SHADER_FRAGMENT])) {
+      panfrost_dirty_state_all(ctx);
+      return false;
+   }
+   panfrost_clean_state_3d(ctx);
+
+   if (panfrost_batch_skip_rasterization(batch))
+      return false;
+
+   if (batch->draw_count == 0)
+      trace_panfrost_start_vertex_tiler(
+         &batch->trace, &(struct panfrost_trace_cs_info){ .batch = batch });
+   return true;
+}
+#endif
+
 static void
 panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                   unsigned drawid_offset,
@@ -3881,6 +3974,51 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
 
    ctx->draw_calls++;
+
+#if PAN_ARCH >= 10
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY]) {
+      if (info->mode == MESA_PRIM_LINE_LOOP ||
+          (info->index_size && info->primitive_restart &&
+           !panfrost_is_implicit_prim_restart(info))) {
+         uint32_t modes = pipe->screen->caps.supported_prim_modes &
+                          ~BITFIELD_BIT(MESA_PRIM_LINE_LOOP);
+         struct primconvert_config cfg = {
+            .primtypes_mask = modes,
+            .restart_primtypes_mask = modes,
+            .fixed_prim_restart = true,
+         };
+         struct primconvert_context *pc = util_primconvert_create_config(pipe, &cfg);
+         if (!pc)
+            return;
+         util_primconvert_save_rasterizer_state(pc, &ctx->rasterizer->base);
+         util_primconvert_draw_vbo(pc, info, drawid_offset, indirect, draws,
+                                   num_draws);
+         util_primconvert_destroy(pc);
+         return;
+      }
+
+      if (indirect && indirect->buffer && ctx->vertex &&
+          ctx->vertex->has_instanced_attribs) {
+         panfrost_draw_indirect_cpu(pipe, info, drawid_offset, indirect);
+         return;
+      }
+
+      struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
+      if (!gs)
+         return;
+
+      struct panfrost_batch *batch = prepare_draw(pipe, gs->reduced_out_prim);
+      if (batch) {
+         panfrost_update_active_prim(ctx, gs->reduced_out_prim);
+         GENX(panfrost_draw_gs)(batch, info, drawid_offset, indirect, draws,
+                                 num_draws);
+      }
+      return;
+   }
+
+   if (ctx->streamout.num_targets)
+      panfrost_gs_sync_queries(ctx);
+#endif
 
    if (indirect && indirect->buffer) {
       assert(num_draws == 1);
@@ -3908,6 +4046,16 @@ panfrost_draw_fullscreen(struct panfrost_context *ctx,
       mesa_loge("prepare_draw failed");
       return;
    }
+
+#if PAN_ARCH >= 10
+   struct panfrost_uncompiled_shader *gs =
+      ctx->uncompiled[MESA_SHADER_GEOMETRY];
+   struct panfrost_compiled_shader *rast_vs = ctx->active_rast_vs;
+   ctx->uncompiled[MESA_SHADER_GEOMETRY] = NULL;
+   ctx->active_rast_vs = NULL;
+   if (gs)
+      ctx->dirty |= PAN_DIRTY_RASTERIZER;
+#endif
 
    /* Fullscreen draw calls don't configure any position or varying shader but
     * link info is needed. The active primitive update takes care of the
@@ -3939,6 +4087,12 @@ panfrost_draw_fullscreen(struct panfrost_context *ctx,
    batch->fullscreen_texcoord_buf = 0;
 
    batch->draw_count++;
+#if PAN_ARCH >= 10
+   ctx->uncompiled[MESA_SHADER_GEOMETRY] = gs;
+   ctx->active_rast_vs = rast_vs;
+   if (gs)
+      panfrost_dirty_state_all(ctx);
+#endif
 }
 
 /* Launch grid is the compute equivalent of draw_vbo, so in this routine, we
@@ -4387,12 +4541,12 @@ panfrost_create_rasterizer_state(struct pipe_context *pctx,
 static void
 panfrost_pack_attribute(struct panfrost_device *dev,
                         const struct pipe_vertex_element el,
-                        unsigned base_instance,
+                        unsigned base_instance, bool compute,
                         struct mali_attribute_packed *out)
 {
    pan_pack(out, ATTRIBUTE, cfg) {
       cfg.table = PAN_TABLE_ATTRIBUTE_BUFFER;
-      cfg.frequency = (el.instance_divisor > 0)
+      cfg.frequency = el.instance_divisor && !compute
                          ? MALI_ATTRIBUTE_FREQUENCY_INSTANCE
                          : MALI_ATTRIBUTE_FREQUENCY_VERTEX;
       cfg.format = GENX(pan_format_from_pipe_format)(el.src_format)->hw;
@@ -4401,21 +4555,17 @@ panfrost_pack_attribute(struct panfrost_device *dev,
       cfg.buffer_index = el.vertex_buffer_index;
       cfg.stride = el.src_stride;
 
-      if (el.instance_divisor == 0) {
+      if (el.instance_divisor == 0 || (compute && el.instance_divisor == 1)) {
          /* Per-vertex */
          cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
-         cfg.offset_enable = true;
+         cfg.offset_enable = !el.instance_divisor;
       } else if (util_is_power_of_two_or_zero(el.instance_divisor)) {
          /* Per-instance, POT divisor */
          cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
          cfg.divisor_r = __builtin_ctz(el.instance_divisor);
       } else {
          /* Per-instance, NPOT divisor */
          cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
-
          cfg.divisor_d = pan_compute_npot_divisor(
             el.instance_divisor, &cfg.divisor_r, &cfg.divisor_e);
       }
@@ -4440,7 +4590,7 @@ panfrost_create_vertex_elements_state(struct pipe_context *pctx,
       so->strides[elements[i].vertex_buffer_index] = elements[i].src_stride;
 #if PAN_ARCH >= 9
    for (unsigned i = 0; i < num_elements; ++i) {
-      panfrost_pack_attribute(dev, elements[i], 0, &so->attributes[i]);
+      panfrost_pack_attribute(dev, elements[i], 0, false, &so->attributes[i]);
       if (elements[i].instance_divisor > 0 && elements[i].src_stride > 0)
          so->has_instanced_attribs = true;
    }

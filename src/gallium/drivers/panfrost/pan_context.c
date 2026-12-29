@@ -44,6 +44,7 @@
 #include "pan_blitter.h"
 #include "pan_device.h"
 #include "pan_fence.h"
+#include "pan_gs.h"
 #include "pan_screen.h"
 #include "pan_trace.h"
 #include "pan_util.h"
@@ -754,6 +755,8 @@ panfrost_destroy(struct pipe_context *pipe)
 
    u_printf_destroy(&panfrost->printf.ctx);
    panfrost_bo_unreference(panfrost->printf.bo);
+   panfrost_bo_unreference(panfrost->gs_xfb_counters_bo);
+   panfrost_bo_unreference(panfrost->gs_query_counters_bo);
 
    if (panfrost->writers)
       _mesa_hash_table_destroy(panfrost->writers, NULL);
@@ -862,10 +865,153 @@ panfrost_emit_write_timestamp(struct panfrost_context *ctx,
    screen->vtbl.emit_write_timestamp(batch, rsrc, offset);
 }
 
+struct panfrost_gs_query_counters {
+   uint64_t prims_gen[PAN_GS_MAX_XFB_STREAMS];
+   struct {
+      uint64_t written, needed;
+   } tf[PAN_GS_MAX_XFB_STREAMS];
+   uint64_t stat_gs_prims, stat_clip_inv, stat_clip_prims;
+};
+
+static void
+panfrost_gs_upload_offsets(struct panfrost_context *ctx)
+{
+   struct panfrost_bo *bo = ctx->gs_xfb_counters_bo;
+   if (!bo || ctx->gs_query_dirty)
+      return;
+
+   uint32_t *offsets = bo->ptr.cpu;
+   for (unsigned i = 0; i < PAN_GS_MAX_XFB_BUFFERS; ++i) {
+      struct pipe_stream_output_target *target = ctx->streamout.targets[i];
+      offsets[i] = target ? pan_so_target(target)->offset : 0;
+   }
+   panfrost_bo_kbase_cache_sync(bo, 0, PAN_GS_MAX_XFB_BUFFERS * sizeof(*offsets),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+}
+
+static void
+panfrost_gs_flush_counters(struct panfrost_context *ctx,
+                           struct panfrost_batch *current)
+{
+   unsigned handle = panfrost_bo_handle(ctx->gs_query_counters_bo);
+   unsigned i;
+   BITSET_FOREACH_SET(i, ctx->batches.active, PAN_MAX_RENDER_BATCHES) {
+      struct panfrost_batch *batch = &ctx->batches.slots[i];
+      if (batch != current &&
+          handle < util_dynarray_num_elements(&batch->bos, pan_bo_access) &&
+          *util_dynarray_element(&batch->bos, pan_bo_access, handle))
+         panfrost_flush_batch(batch, "Geometry shader counters");
+   }
+}
+
+bool panfrost_gs_prepare_queries(struct panfrost_batch *batch,
+                                 struct pan_gs_xfb_prep_args *xfb,
+                                 struct pan_gs_compact_args *compact,
+                                 unsigned rast_stream);
+
+bool
+panfrost_gs_prepare_queries(struct panfrost_batch *batch,
+                            struct pan_gs_xfb_prep_args *xfb,
+                            struct pan_gs_compact_args *compact,
+                            unsigned rast_stream)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   if (!ctx->gs_xfb_counters_bo) {
+      ctx->gs_xfb_counters_bo = panfrost_bo_create(
+         dev, PAN_GS_MAX_XFB_BUFFERS * sizeof(uint32_t), 0, "GS XFB offsets");
+      if (!ctx->gs_xfb_counters_bo)
+         return false;
+   }
+
+   if (!ctx->gs_query_counters_bo) {
+      size_t size = sizeof(struct panfrost_gs_query_counters);
+      struct panfrost_bo *bo = panfrost_bo_create(dev, size, 0, "GS queries");
+      if (!bo)
+         return false;
+      memset(bo->ptr.cpu, 0, size);
+      panfrost_bo_kbase_cache_sync(bo, 0, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+      ctx->gs_query_counters_bo = bo;
+   }
+
+   if (ctx->gs_query_dirty)
+      panfrost_gs_flush_counters(ctx, batch);
+   else
+      panfrost_gs_upload_offsets(ctx);
+
+   panfrost_batch_write_bo(batch, ctx->gs_xfb_counters_bo);
+   panfrost_batch_write_bo(batch, ctx->gs_query_counters_bo);
+
+   uint64_t base = ctx->gs_query_counters_bo->ptr.gpu;
+#define GS_COUNTER(field) (base + offsetof(struct panfrost_gs_query_counters, field))
+   for (unsigned s = 0; s < PAN_GS_MAX_XFB_STREAMS; ++s) {
+      xfb[s].counters_gpu = ctx->gs_xfb_counters_bo->ptr.gpu;
+      if (!ctx->active_queries)
+         continue;
+      if (xfb[s].buffers_written)
+         xfb[s].xfb_query_ptr = GS_COUNTER(tf[s]);
+      if (s != rast_stream) {
+         xfb[s].prims_gen_query_ptr = GS_COUNTER(prims_gen[s]);
+         xfb[s].stat_gs_prims_addr = GS_COUNTER(stat_gs_prims);
+      }
+   }
+
+   if (ctx->active_queries) {
+      compact->prims_gen_query_addr = GS_COUNTER(prims_gen[rast_stream]);
+      compact->stat_gs_prims_addr = GS_COUNTER(stat_gs_prims);
+      if (!((struct pipe_rasterizer_state *)ctx->rasterizer)->rasterizer_discard) {
+         compact->stat_clip_inv_addr = GS_COUNTER(stat_clip_inv);
+         compact->stat_clip_prims_addr = GS_COUNTER(stat_clip_prims);
+      }
+   }
+#undef GS_COUNTER
+   return true;
+}
+
+void
+panfrost_gs_sync_queries(struct panfrost_context *ctx)
+{
+   struct panfrost_bo *query = ctx->gs_query_counters_bo;
+   struct panfrost_bo *xfb = ctx->gs_xfb_counters_bo;
+   if (!ctx->gs_query_dirty || !query || !xfb)
+      return;
+
+   panfrost_gs_flush_counters(ctx, NULL);
+   if (!panfrost_bo_wait(query, INT64_MAX, true) ||
+       !panfrost_bo_wait(xfb, INT64_MAX, true))
+      return;
+
+   struct panfrost_gs_query_counters *counters = query->ptr.cpu;
+   const uint32_t *offsets = xfb->ptr.cpu;
+   panfrost_bo_kbase_cache_sync(query, 0, sizeof(*counters),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+   panfrost_bo_kbase_cache_sync(xfb, 0, PAN_GS_MAX_XFB_BUFFERS * sizeof(*offsets),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+
+   for (unsigned s = 0; s < PAN_GS_MAX_XFB_STREAMS; ++s) {
+      ctx->prims_generated[s] += counters->prims_gen[s];
+      ctx->tf_prims_generated[s] += counters->tf[s].written;
+      if (counters->tf[s].needed > counters->tf[s].written)
+         ctx->tf_overflow_count[s]++;
+   }
+
+   struct panfrost_streamout *so = &ctx->streamout;
+   for (unsigned i = 0; i < so->num_targets; ++i) {
+      if (so->targets[i])
+         pan_so_target(so->targets[i])->offset = offsets[i];
+   }
+
+   memset(counters, 0, sizeof(*counters));
+   panfrost_bo_kbase_cache_sync(query, 0, sizeof(*counters),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   ctx->gs_query_dirty = false;
+}
+
 static bool
 panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
 {
    struct panfrost_context *ctx = pan_context(pipe);
+   panfrost_gs_sync_queries(ctx);
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    struct panfrost_query *query = (struct panfrost_query *)q;
 
@@ -932,6 +1078,7 @@ static bool
 panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
 {
    struct panfrost_context *ctx = pan_context(pipe);
+   panfrost_gs_sync_queries(ctx);
    struct panfrost_query *query = (struct panfrost_query *)q;
 
    switch (query->type) {
@@ -1251,6 +1398,7 @@ panfrost_set_stream_output_targets(struct pipe_context *pctx,
    struct panfrost_context *ctx = pan_context(pctx);
    struct panfrost_streamout *so = &ctx->streamout;
 
+   panfrost_gs_sync_queries(ctx);
    assert(num_targets <= ARRAY_SIZE(so->targets));
 
    for (unsigned i = 0; i < num_targets; i++) {
@@ -1264,6 +1412,7 @@ panfrost_set_stream_output_targets(struct pipe_context *pctx,
       pipe_so_target_reference(&so->targets[i], NULL);
 
    so->num_targets = num_targets;
+   panfrost_gs_upload_offsets(ctx);
    ctx->dirty |= PAN_DIRTY_SO;
 }
 

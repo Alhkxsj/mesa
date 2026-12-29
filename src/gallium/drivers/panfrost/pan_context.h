@@ -189,6 +189,13 @@ struct panfrost_context {
    struct panfrost_uncompiled_shader *uncompiled[MESA_SHADER_STAGES];
    struct panfrost_compiled_shader *prog[MESA_SHADER_STAGES];
 
+   uint64_t gs_params_gpu;
+   uint64_t gs_out_buf_gpu;
+   struct panfrost_compiled_shader *active_rast_vs;
+   struct panfrost_bo *gs_xfb_counters_bo;
+   struct panfrost_bo *gs_query_counters_bo;
+   bool gs_query_dirty;
+
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    uint32_t vb_mask;
 
@@ -314,7 +321,7 @@ struct pan_linkage {
 /* Define some common types. We start at one for easy indexing of hash
  * tables internal to the compiler */
 
-enum {
+enum pan_sysval_type {
    PAN_SYSVAL_VIEWPORT_SCALE = 1,
    PAN_SYSVAL_VIEWPORT_OFFSET = 2,
    PAN_SYSVAL_TEXTURE_SIZE = 3,
@@ -334,6 +341,9 @@ enum {
    PAN_SYSVAL_NUM_VERTICES = 18,
    PAN_SYSVAL_PRINTF_BUFFER = 19,
    PAN_SYSVAL_IMAGE_SAMPLES = 20,
+   PAN_SYSVAL_GS_PARAMS = 21,
+   PAN_SYSVAL_GS_OUT_BUF = 22,
+   PAN_SYSVAL_ACTIVE_VIEWPORT = 23,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
@@ -478,6 +488,10 @@ struct panfrost_uncompiled_shader {
    /* Compiled transform feedback program, if one is required */
    struct panfrost_compiled_shader *xfb;
 
+   struct panfrost_compiled_shader *vs_gs_in;
+   uint64_t vs_gs_outputs_mask;
+   struct panfrost_gs_compiled *gs_compiled;
+
    /* On fragments shaders, bit mask of varyings using noprespective
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
@@ -540,6 +554,9 @@ bool panfrost_disk_cache_retrieve(
 void panfrost_disk_cache_init(struct panfrost_screen *screen);
 
 bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
+
+bool panfrost_nir_lower_fs_viewport(nir_shader *s,
+                                    struct panfrost_sysvals *sysvals);
 
 bool panfrost_nir_lower_sysvals(nir_shader *s, unsigned arch,
                                 struct panfrost_sysvals *sysvals);
