@@ -15,6 +15,7 @@
 #include "util/disk_cache.h"
 #include "util/log.h"
 #include "util/set.h"
+#include "util/simple_mtx.h"
 #include "util/u_blitter.h"
 #include "util/u_dynarray.h"
 
@@ -140,6 +141,11 @@ struct panfrost_screen {
    char renderer_string[100];
    struct panfrost_vtable vtbl;
    struct disk_cache *disk_cache;
+
+   simple_mtx_t gs_helper_lock;
+   struct panfrost_gs_internal_cs *tess_gs_link;
+   struct panfrost_gs_internal_cs *gs_prep, *gs_compact, *gs_compact_flat;
+   struct panfrost_gs_internal_cs *gs_xfb_prep, *gs_xfb_copy;
 
    float heap_memory_percent;
 

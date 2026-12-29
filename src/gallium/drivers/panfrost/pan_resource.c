@@ -1444,6 +1444,9 @@ panfrost_resource_wait(struct panfrost_resource *rsrc,
                        struct panfrost_context *ctx, int64_t timeout_ns,
                        bool wait_readers)
 {
+   if (rsrc->base.target == PIPE_BUFFER && panfrost_is_kbase(rsrc->bo->dev))
+      return panfrost_bo_wait(rsrc->bo, timeout_ns, wait_readers);
+
    /* The BO is shared, we have to do a KMD wait. */
    if (rsrc->bo->flags & PAN_BO_SHARED)
       return panfrost_bo_wait(rsrc->bo, timeout_ns, wait_readers);
@@ -1593,6 +1596,47 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
            !(rsrc->bo->flags & PAN_BO_SHARED));
 }
 
+static void
+panfrost_copy_bo_range(struct panfrost_bo *dst, struct panfrost_bo *src,
+                       size_t offset, size_t size)
+{
+   if (!size)
+      return;
+
+   panfrost_bo_kbase_cache_sync(
+      src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+   util_streaming_load_memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset,
+                              size);
+   panfrost_bo_kbase_cache_sync(dst, offset, size,
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+}
+
+static void
+panfrost_shadow_buffer(struct panfrost_context *ctx,
+                        struct panfrost_resource *rsrc,
+                        struct panfrost_bo *newbo, unsigned usage,
+                        const struct pipe_box *box)
+{
+   unsigned size = rsrc->base.width0;
+
+   if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
+      _mesa_hash_table_remove_key(ctx->writers, rsrc);
+      util_range_set_empty(&rsrc->valid_buffer_range);
+      pan_minmax_cache_invalidate(rsrc->index_cache, 1, 0, size);
+   } else if (usage & PIPE_MAP_DISCARD_RANGE) {
+      unsigned end = (unsigned)box->x + box->width;
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x);
+      panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end);
+   } else {
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, size);
+   }
+}
+
+struct panfrost_buffer_transfer {
+   struct panfrost_transfer base;
+   struct panfrost_bo *read_bo;
+};
+
 static void *
 panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
                  unsigned level,
@@ -1608,13 +1652,23 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
    enum pipe_format format = rsrc->image.props.format;
    int bytes_per_block = util_format_get_blocksize(format);
    struct panfrost_bo *bo = rsrc->bo;
+   bool is_buffer = resource->target == PIPE_BUFFER;
 
    /* Can't map tiled/compressed directly */
    if ((usage & PIPE_MAP_DIRECTLY) &&
        rsrc->modifier != DRM_FORMAT_MOD_LINEAR)
       return NULL;
 
-   struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
+   if (is_buffer && (box->x < 0 || box->width < 0 ||
+                     (unsigned)box->x + box->width > resource->width0))
+      return NULL;
+
+   struct panfrost_transfer *transfer =
+      rzalloc_size(pctx, is_buffer ? sizeof(struct panfrost_buffer_transfer)
+                                   : sizeof(*transfer));
+   if (!transfer)
+      return NULL;
+
    transfer->base.level = level;
    transfer->base.usage = usage;
    transfer->base.box = *box;
@@ -1675,59 +1729,50 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
 
    /* If we haven't already mmaped, now's the time */
    if (panfrost_bo_mmap(bo))
-      return NULL;
+      goto fail;
 
    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
       pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
                             panfrost_bo_size(bo), NULL);
    }
 
-   /* Upgrade writes to uninitialized ranges to UNSYNCHRONIZED */
-   if ((usage & PIPE_MAP_WRITE) && resource->target == PIPE_BUFFER &&
-       !util_ranges_intersect(&rsrc->valid_buffer_range, box->x,
-                              box->x + box->width)) {
-
-      usage |= PIPE_MAP_UNSYNCHRONIZED;
-   }
-
    /* Upgrade DISCARD_RANGE to WHOLE_RESOURCE if the whole resource is
     * being mapped.
     */
-   if (panfrost_can_discard(resource, box, usage)) {
+   if (panfrost_can_discard(resource, box, usage))
       usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+
+   bool discard = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+
+   /* Upgrade writes to uninitialized ranges to UNSYNCHRONIZED */
+   if (is_buffer && !discard && (usage & PIPE_MAP_WRITE) &&
+       !(usage & (PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED)) &&
+       !(bo->flags & PAN_BO_SHARED) &&
+       !util_ranges_intersect(&rsrc->valid_buffer_range, box->x,
+                              (unsigned)box->x + box->width) &&
+       !panfrost_any_batch_writes_rsrc(ctx, rsrc) &&
+       panfrost_resource_wait(rsrc, ctx, 0, false)) {
+      usage |= PIPE_MAP_UNSYNCHRONIZED;
    }
 
-   bool create_new_bo = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
-   bool copy_resource = false;
+   bool persistent = resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT;
+   bool can_rename = !(bo->flags & PAN_BO_SHARED) &&
+                     !(resource->flags & PIPE_RESOURCE_FLAG_FIXED_ADDRESS) &&
+                     !rsrc->separate_stencil && !rsrc->shadow_image &&
+                     (!persistent || (!is_buffer && !already_mapped));
+   bool shadow = !persistent && (usage & PIPE_MAP_WRITE) &&
+                 !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+                 (is_buffer ? !discard
+                            : panfrost_any_batch_reads_rsrc(ctx, rsrc));
+   int64_t timeout = usage & PIPE_MAP_DONTBLOCK ? 0 : INT64_MAX;
 
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
-       !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
-       (usage & PIPE_MAP_WRITE) && panfrost_any_batch_reads_rsrc(ctx, rsrc)) {
-      /* When a resource to be modified is already being used by a
-       * pending batch, it is often faster to copy the whole BO than
-       * to flush and split the frame in two.
-       */
-
-      panfrost_flush_writer(ctx, rsrc, "Shadow resource creation");
-      panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
-
-      create_new_bo = true;
-      copy_resource = !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
-   }
-
-   /* Shadowing with separate stencil may require additional accounting.
-    * Bail in these exotic cases.
-    */
-   if (rsrc->separate_stencil || rsrc->shadow_image) {
-      create_new_bo = false;
-      copy_resource = false;
-   }
-
-   if (create_new_bo &&
-       (!(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) ||
-        !already_mapped)) {
-      /* Make sure we re-emit any descriptors using this resource */
-      panfrost_dirty_state_all(ctx);
+   if (can_rename && (discard || shadow)) {
+      if (shadow) {
+         panfrost_flush_writer(ctx, rsrc, "Shadow resource creation");
+         if (!panfrost_resource_wait(rsrc, ctx, 0, false) &&
+             (!timeout || !panfrost_resource_wait(rsrc, ctx, timeout, false)))
+            goto fail;
+      }
 
       /* If the BO is used by one of the pending batches or if it's
        * not ready yet (still accessed by one of the already flushed
@@ -1737,25 +1782,21 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
           !panfrost_resource_wait(rsrc, ctx, 0, true)) {
          /* We want the BO to be MMAPed. */
          uint32_t flags = bo->flags & ~PAN_BO_DELAY_MMAP;
-         struct panfrost_bo *newbo = NULL;
-
-         /* When the BO has been imported/exported, we can't
-          * replace it by another one, otherwise the
-          * importer/exporter wouldn't see the change we're
-          * doing to it.
-          */
-         if (!(bo->flags & PAN_BO_SHARED)) {
-            newbo =
-               panfrost_bo_create(dev, panfrost_bo_size(bo), flags, bo->label);
-         }
+         struct panfrost_bo *newbo =
+            panfrost_bo_create(dev, panfrost_bo_size(bo), flags, bo->label);
 
          if (newbo) {
-            if (copy_resource) {
+            if (is_buffer) {
+               panfrost_shadow_buffer(ctx, rsrc, newbo, usage, box);
+            } else if (!discard) {
                panfrost_bo_kbase_cache_sync(
-                  rsrc->bo, 0, panfrost_bo_size(rsrc->bo),
+                  bo, 0, panfrost_bo_size(bo),
                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
-               memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, panfrost_bo_size(bo));
+               memcpy(newbo->ptr.cpu, bo->ptr.cpu, panfrost_bo_size(bo));
             }
+
+            /* Make sure we re-emit any descriptors using this resource */
+            panfrost_dirty_state_all(ctx);
 
             /* Swap the pointers, dropping a reference to
              * the old BO which is no long referenced from
@@ -1766,9 +1807,9 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
             rsrc->plane.base = newbo->ptr.gpu;
             pan_crc_state_set_ptr(&rsrc->crc_state, &newbo->ptr);
 
-            if (!copy_resource && drm_is_afbc(rsrc->modifier)) {
+            if (discard && drm_is_afbc(rsrc->modifier)) {
                if (panfrost_resource_init_afbc_headers(rsrc))
-                  return NULL;
+                  goto fail;
             }
 
             bo = newbo;
@@ -1778,24 +1819,28 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
              */
             panfrost_flush_batches_accessing_rsrc(
                ctx, rsrc, "Resource access with high memory pressure");
-            panfrost_resource_wait(rsrc, ctx, INT64_MAX, true);
+            if (!panfrost_resource_wait(rsrc, ctx, timeout, true))
+               goto fail;
          }
       }
    } else if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (usage & PIPE_MAP_WRITE) {
          panfrost_flush_batches_accessing_rsrc(ctx, rsrc, "Synchronized write");
-         panfrost_resource_wait(rsrc, ctx, INT64_MAX, true);
+         if (!panfrost_resource_wait(rsrc, ctx, timeout, true))
+            goto fail;
       } else if (usage & PIPE_MAP_READ) {
          panfrost_flush_writer(ctx, rsrc, "Synchronized read");
-         panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+         if (!panfrost_resource_wait(rsrc, ctx, timeout, false))
+            goto fail;
       }
    }
 
    if ((usage & PIPE_MAP_READ) ||
-       ((usage & PIPE_MAP_WRITE) &&
-        !(usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE | PIPE_MAP_DISCARD_RANGE))))
+       ((usage & PIPE_MAP_WRITE) && !discard &&
+        (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE))))
       panfrost_bo_kbase_cache_sync(
-         bo, 0, panfrost_bo_size(bo),
+         bo, is_buffer ? rsrc->plane.layout.slices[level].offset_B + box->x : 0,
+         is_buffer ? box->width : panfrost_bo_size(bo),
          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
    /* For access to compressed textures, we want the (x, y, w, h)
@@ -1828,7 +1873,14 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
       unsigned dpw = PIPE_MAP_DIRECTLY | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT;
 
       if ((usage & dpw) == dpw && rsrc->index_cache)
-         return NULL;
+         goto fail;
+
+      if (is_buffer && (usage & PIPE_MAP_READ)) {
+         struct panfrost_buffer_transfer *buf =
+            (struct panfrost_buffer_transfer *)transfer;
+         panfrost_bo_reference(bo);
+         buf->read_bo = bo;
+      }
 
       transfer->base.stride =
          rsrc->plane.layout.slices[level].tiled_or_linear.row_stride_B;
@@ -1853,6 +1905,12 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
                 rsrc->plane.layout.slices[level].tiled_or_linear.row_stride_B +
              box_blocks.x * bytes_per_block;
    }
+
+fail:
+   pipe_resource_reference(&transfer->base.resource, NULL);
+   ralloc_free(transfer);
+   *out_transfer = NULL;
+   return NULL;
 }
 
 void
@@ -2369,6 +2427,18 @@ pan_resource_afbcp_update(struct panfrost_context *ctx,
 }
 
 static void
+panfrost_flush_buffer_range(struct panfrost_resource *rsrc, unsigned offset,
+                            unsigned size)
+{
+   panfrost_bo_kbase_cache_sync(rsrc->bo,
+                                rsrc->plane.layout.slices[0].offset_B + offset,
+                                size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset,
+                  offset + size);
+   pan_minmax_cache_invalidate(rsrc->index_cache, 1, offset, size);
+}
+
+static void
 panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_RESOURCE);
@@ -2476,15 +2546,18 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
       }
    }
 
-   util_range_add(&prsrc->base, &prsrc->valid_buffer_range, transfer->box.x,
-                  transfer->box.x + transfer->box.width);
-
-   if (transfer->usage & PIPE_MAP_WRITE) {
+   if (prsrc->base.target == PIPE_BUFFER) {
+      struct panfrost_buffer_transfer *buf =
+         (struct panfrost_buffer_transfer *)trans;
+      if ((transfer->usage & PIPE_MAP_WRITE) &&
+          !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT))
+         panfrost_flush_buffer_range(prsrc, transfer->box.x,
+                                     transfer->box.width);
+      if (buf->read_bo)
+         panfrost_bo_unreference(buf->read_bo);
+   } else if (transfer->usage & PIPE_MAP_WRITE) {
       panfrost_bo_kbase_cache_sync(prsrc->bo, 0, panfrost_bo_size(prsrc->bo),
                                    PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
-      pan_minmax_cache_invalidate(prsrc->index_cache,
-                                  util_format_get_blocksize(prsrc->base.format),
-                                  transfer->box.x, transfer->box.width);
    }
 
    /* Derefence the resource */
@@ -2502,6 +2575,13 @@ panfrost_ptr_flush_region(struct pipe_context *pctx,
    struct panfrost_resource *rsc = pan_resource(transfer->resource);
    struct panfrost_transfer *trans = pan_transfer(transfer);
 
+   if (transfer->resource->target == PIPE_BUFFER) {
+      if (transfer->usage & PIPE_MAP_WRITE)
+         panfrost_flush_buffer_range(rsc, (unsigned)transfer->box.x + box->x,
+                                     box->width);
+      return;
+   }
+
    if (transfer->usage & PIPE_MAP_WRITE) {
       struct panfrost_bo *sync_bo =
          trans->staging.rsrc ? pan_resource(trans->staging.rsrc)->bo : rsc->bo;
@@ -2509,13 +2589,7 @@ panfrost_ptr_flush_region(struct pipe_context *pctx,
                                    PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
    }
 
-   if (transfer->resource->target == PIPE_BUFFER) {
-      util_range_add(&rsc->base, &rsc->valid_buffer_range,
-                     transfer->box.x + box->x,
-                     transfer->box.x + box->x + box->width);
-   } else {
-      BITSET_SET(rsc->valid.data, transfer->level);
-   }
+   BITSET_SET(rsc->valid.data, transfer->level);
 }
 
 static void

@@ -73,6 +73,15 @@ lower_fs_input_load(struct nir_builder *b,
    const nir_io_semantics sem = nir_intrinsic_io_semantics(load);
    nir_alu_type dest_type = nir_intrinsic_dest_type(load);
 
+   if (load->intrinsic == nir_intrinsic_load_input &&
+       sem.location == VARYING_SLOT_PRIMITIVE_ID &&
+       ctx->arch >= 9) {
+      b->cursor = nir_before_instr(&load->instr);
+      BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+      nir_def_replace(&load->def, nir_load_primitive_id(b));
+      return true;
+   }
+
    /* Indirect array varyings are not yet supported (num_slots > 1) */
    assert(sem.num_slots == 1);
    assert(nir_src_as_uint(*nir_get_io_offset_src(load)) == 0);
@@ -121,6 +130,20 @@ lower_fs_input_load(struct nir_builder *b,
                                     .src_type = dest_type,
                                     .io_semantics = sem,
                                     .flags = sample_loc);
+      } else if (load->def.bit_size == 8) {
+         /* Valhall LD_VAR_BUF_FLAT (KRAID & Bifrost) only supports 16/32-bit
+          * loads. Load an aligned 16-bit element and extract the byte (e.g.
+          * VARYING_SLOT_LAYER / VARYING_SLOT_VIEWPORT at offset 2).
+          */
+         assert(load_comps == 1);
+         nir_def *aligned_off = nir_imm_int(b, slot->offset & ~1u);
+         nir_alu_type load_type = nir_alu_type_get_base_type(dest_type) | 16;
+         res = nir_load_var_buf_flat_pan(b, 1, 16, aligned_off,
+                                         .src_type = load_type,
+                                         .io_semantics = sem);
+         if (slot->offset & 1u)
+            res = nir_ushr_imm(b, res, 8);
+         res = nir_u2u8(b, res);
       } else {
          res = nir_load_var_buf_flat_pan(b, load_comps, load->def.bit_size,
                                          offset_B,
@@ -139,10 +162,10 @@ lower_fs_input_load(struct nir_builder *b,
                                 .io_semantics = sem,
                                 .flags = sample_loc);
       } else {
-         /* LD_VAR_FLAT doesn't have a 16-bit int type, down-convert manually */
+         /* LD_VAR_FLAT doesn't have an 8/16-bit int type, down-convert manually */
          bool down_conv =
             nir_alu_type_get_base_type(dest_type) != nir_type_float &&
-            nir_alu_type_get_type_size(dest_type) == 16;
+            nir_alu_type_get_type_size(dest_type) <= 16;
          uint8_t load_bit_size = down_conv ? 32 : load->def.bit_size;
          dest_type = nir_alu_type_get_base_type(dest_type) | load_bit_size;
 
@@ -151,7 +174,7 @@ lower_fs_input_load(struct nir_builder *b,
                                      .io_semantics = sem);
 
          if (down_conv)
-            res = nir_u2u16(b, res);
+            res = nir_u2uN(b, res, load->def.bit_size);
       }
    }
 

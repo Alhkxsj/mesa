@@ -1,9 +1,41 @@
 // Copyright © 2026 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
+use crate::debug::{DEBUG, DebugFlags};
 use crate::ir::*;
 use crate::ops::*;
 use crate::ssa_value::SSAValueIndexedVec;
+
+fn invert_int_cmp(op: CmpOp) -> Option<CmpOp> {
+    match op {
+        CmpOp::Eq => Some(CmpOp::Ne),
+        CmpOp::Ne => Some(CmpOp::Eq),
+        CmpOp::Lt => Some(CmpOp::Ge),
+        CmpOp::Ge => Some(CmpOp::Lt),
+        CmpOp::Le => Some(CmpOp::Gt),
+        CmpOp::Gt => Some(CmpOp::Le),
+        _ => None,
+    }
+}
+
+fn src_f32_imm(src: &Src) -> Option<f32> {
+    if !src.swizzle.is_none() {
+        return None;
+    }
+    let raw = match src.src_ref {
+        SrcRef::Zero => 0.0_f32,
+        SrcRef::Imm32(v) => f32::from_bits(v.get()),
+        _ => return None,
+    };
+    let val = match src.src_mod {
+        SrcMod::None => raw,
+        SrcMod::FAbs => raw.abs(),
+        SrcMod::FNeg => -raw,
+        SrcMod::FNegAbs => -raw.abs(),
+        _ => return None,
+    };
+    Some(val)
+}
 
 /// Checks if all sources for the Opcode support swizzles and modifiers
 fn op_supports_srcs(model: &dyn Model, op: &Op) -> bool {
@@ -371,10 +403,200 @@ impl Fuse {
         }))
     }
 
+    // c = ICMP.<op> a, b
+    // d = ICMP.eq c, 0   (or .ne)
+    //      =>
+    // d = ICMP.<inv(op)> a, b  (or <op>)
+    fn fuse_icmp_zero(&self, s: &Shader, outer: &OpICmp) -> Option<Op> {
+        if outer.accum_op != CmpAccumOp::None
+            || (outer.cmp_op != CmpOp::Eq && outer.cmp_op != CmpOp::Ne)
+        {
+            return None;
+        }
+        let c_src = if outer.srcs[0].is_zero() {
+            &outer.srcs[1]
+        } else if outer.srcs[1].is_zero() {
+            &outer.srcs[0]
+        } else {
+            return None;
+        };
+        if !c_src.src_mod.is_none() || !c_src.swizzle.is_none() {
+            return None;
+        }
+        let SrcRef::SSA(vec) = &c_src.src_ref else {
+            return None;
+        };
+        if vec.len() != 1 {
+            return None;
+        }
+        let inner = self.get_foldable_cmp(s, vec[0])?;
+        if inner.is_float()
+            || inner.accum_op() != CmpAccumOp::None
+            || inner.src_type().bits() != outer.src_type.bits()
+            || inner.src_type().comps() != outer.src_type.comps()
+        {
+            return None;
+        }
+        let new_op = if outer.cmp_op == CmpOp::Eq {
+            invert_int_cmp(inner.cmp_op())?
+        } else {
+            inner.cmp_op()
+        };
+        Some(Op::from(OpICmp {
+            dst: outer.dst.clone(),
+            src_type: inner.src_type(),
+            res_type: outer.res_type,
+            cmp_op: new_op,
+            srcs: inner.srcs().clone(),
+            accum: outer.accum.clone(),
+            accum_op: CmpAccumOp::None,
+        }))
+    }
+
+    fn fuse_mux_same(&self, mux: &OpMux) -> Option<Op> {
+        if mux.src0 != mux.src1
+            || !mux.src0.src_mod.is_none()
+            || !mux.src0.swizzle.is_none()
+        {
+            return None;
+        }
+        Some(Op::from(OpCopy {
+            dst: mux.dst.clone(),
+            dst_type: mux.dst_type,
+            src: mux.src0.clone(),
+        }))
+    }
+
+    fn fuse_csel_same(&self, csel: &OpCSel) -> Option<Op> {
+        if csel.sel_srcs[0] != csel.sel_srcs[1]
+            || !csel.sel_srcs[0].src_mod.is_none()
+            || !csel.sel_srcs[0].swizzle.is_none()
+        {
+            return None;
+        }
+        Some(Op::from(OpCopy {
+            dst: csel.dst.clone(),
+            dst_type: csel.cmp_type,
+            src: csel.sel_srcs[0].clone(),
+        }))
+    }
+
+    // Fuse FMin(FMax(x, 0.0), 1.0) or FMax(FMin(x, 1.0), 0.0) into
+    // FAdd(x, -0.0).clamp_0_1 (and [-1, 1] -> clamp_m1_1) so opt_dst_mod_prop
+    // folds the clamp straight onto the producer ALU op.
+    fn fuse_fmin_fmax_clamp(&self, s: &Shader, i: &Instr) -> Option<Op> {
+        let (outer_is_min, dst, dst_type, prop_nan, clamp, srcs) = match &i.op {
+            Op::FMin(op) => (
+                true,
+                &op.dst,
+                op.dst_type,
+                op.propagate_nan,
+                op.clamp,
+                &op.srcs,
+            ),
+            Op::FMax(op) => (
+                false,
+                &op.dst,
+                op.dst_type,
+                op.propagate_nan,
+                op.clamp,
+                &op.srcs,
+            ),
+            _ => return None,
+        };
+        if dst_type != DataType::F32 || prop_nan || clamp != FClamp::None {
+            return None;
+        }
+
+        let (inner_src, outer_const) = if let Some(v) = src_f32_imm(&srcs[1]) {
+            (&srcs[0], v)
+        } else if let Some(v) = src_f32_imm(&srcs[0]) {
+            (&srcs[1], v)
+        } else {
+            return None;
+        };
+        if !inner_src.src_mod.is_none() || !inner_src.swizzle.is_none() {
+            return None;
+        }
+        let SrcRef::SSA(vec) = &inner_src.src_ref else {
+            return None;
+        };
+        if vec.len() != 1 || self.ssa_map[vec[0]].use_count != 1 {
+            return None;
+        }
+        let def = self.ssa_map[vec[0]].def_site;
+        if def.block_idx == usize::MAX {
+            return None;
+        }
+        let inner_instr = &s.blocks[def.block_idx].instrs[def.instr_idx];
+        let (inner_is_min, inner_srcs) = match &inner_instr.op {
+            Op::FMin(op)
+                if !outer_is_min
+                    && op.dst_type == DataType::F32
+                    && !op.propagate_nan
+                    && op.clamp == FClamp::None =>
+            {
+                (true, &op.srcs)
+            }
+            Op::FMax(op)
+                if outer_is_min
+                    && op.dst_type == DataType::F32
+                    && !op.propagate_nan
+                    && op.clamp == FClamp::None =>
+            {
+                (false, &op.srcs)
+            }
+            _ => return None,
+        };
+
+        let (x_src, inner_const) = if let Some(v) = src_f32_imm(&inner_srcs[1])
+        {
+            (&inner_srcs[0], v)
+        } else if let Some(v) = src_f32_imm(&inner_srcs[0]) {
+            (&inner_srcs[1], v)
+        } else {
+            return None;
+        };
+
+        let (lo, hi) = if outer_is_min && !inner_is_min {
+            (inner_const, outer_const)
+        } else {
+            (outer_const, inner_const)
+        };
+        let target_clamp = if lo == 0.0 && hi == 1.0 {
+            FClamp::ZeroToOne
+        } else if lo == -1.0 && hi == 1.0 {
+            FClamp::NegOneToOne
+        } else {
+            return None;
+        };
+
+        Some(Op::from(OpFAdd {
+            dst: dst.clone(),
+            dst_type: DataType::F32,
+            round: FRound::NearestEven,
+            clamp: target_clamp,
+            srcs: [x_src.clone(), Src::from((-0.0_f32).to_bits())],
+        }))
+    }
+
     pub fn visit(&self, s: &Shader, i: &Instr) -> Option<Op> {
+        let extra = !DEBUG.contains(DebugFlags::NO_CMP_FUSE);
         match &i.op {
             Op::Discard(op) => self.fuse_discard(s, op),
-            Op::Mux(op) => self.fuse_mux_csel(s, op),
+            Op::Mux(op) => {
+                if extra {
+                    if let Some(copy) = self.fuse_mux_same(op) {
+                        return Some(copy);
+                    }
+                }
+                self.fuse_mux_csel(s, op)
+            }
+            Op::CSel(op) if extra => self.fuse_csel_same(op),
+            Op::ICmp(op) if extra => self.fuse_icmp_zero(s, op),
+            Op::FMin(_) | Op::FMax(_) if extra => {
+                self.fuse_fmin_fmax_clamp(s, i)
+            }
             Op::ShiftLop(op) => self.fuse_shift_lop_accum(s, op),
             Op::Branch(op) => self.fuse_branch(s, op),
             _ => None,

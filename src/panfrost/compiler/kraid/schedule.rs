@@ -1,6 +1,8 @@
 // Copyright © 2026 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
+use crate::census::{self, ScheduleStats};
+use crate::debug::{DEBUG, DebugFlags};
 use crate::ir::*;
 use crate::liveness::*;
 use crate::ops::{MemoryEffect, VaryingUpdateMode};
@@ -33,11 +35,34 @@ fn is_barrier(op: &Op) -> bool {
     matches!(op, Op::Barrier(_) | Op::ScheduleBarrier(_))
 }
 
-fn is_latency_hiding_msg(model: &dyn Model, op: &Op) -> bool {
-    model.op_is_message(op)
-        && !is_mem_write(op)
-        && !op.writes_discard()
-        && !matches!(op, Op::Blend(_) | Op::BlendCall(_) | Op::Barrier(_))
+/// Classify latency-hiding read messages so long-latency texture/buffer/
+/// attribute loads hoist ahead of shorter varying/tile reads without
+/// exceeding the register occupancy budget.
+///   0 = non-message / write / barrier / blend
+///   1 = medium-latency varying/tile read
+///   2 = long-latency texture / memory / attribute load
+fn msg_latency_tier(model: &dyn Model, op: &Op) -> u8 {
+    if !model.op_is_message(op)
+        || is_mem_write(op)
+        || op.writes_discard()
+        || matches!(op, Op::Blend(_) | Op::BlendCall(_) | Op::Barrier(_))
+    {
+        return 0;
+    }
+    match op {
+        Op::TexSingle(_)
+        | Op::TexFetch(_)
+        | Op::TexGather(_)
+        | Op::TexGradient(_)
+        | Op::VarTexBufSingle(_)
+        | Op::VarTexBufGather(_)
+        | Op::Load(_)
+        | Op::LdCvt(_)
+        | Op::LdPka(_)
+        | Op::LdTex(_)
+        | Op::LdAttr(_) => 2,
+        _ => 1,
+    }
 }
 
 fn respects_barrier(op: &Op) -> bool {
@@ -214,6 +239,7 @@ fn pressure_schedule_block(
     ssa_alloc: &SSAValueAllocator,
     b: &mut BasicBlock,
     bl: &BlockLiveness,
+    stats: &mut ScheduleStats,
 ) {
     let body_range = b.body_ip_range();
 
@@ -262,14 +288,15 @@ fn pressure_schedule_block(
     let mut orig_msg_pos_sum: usize = 0;
     let mut new_msg_pos_sum: usize = 0;
     for ip in body_range.clone() {
-        if is_latency_hiding_msg(model, &b.instrs[ip].op) {
-            orig_msg_pos_sum += ip;
+        let tier = usize::from(msg_latency_tier(model, &b.instrs[ip].op));
+        if tier > 0 {
+            orig_msg_pos_sum += ip * tier;
         }
     }
 
     loop {
         let mut best_ip = usize::MAX;
-        let mut best_key = (u8::MAX, true, i32::MAX);
+        let mut best_key = (u8::MAX, u8::MAX, i32::MAX);
         let cur_reg = live.bytes().reg;
         for ip in deps.ready() {
             let mut rel_pressure = 0_i32;
@@ -284,22 +311,22 @@ fn pressure_schedule_block(
                 }
             }
 
-            let is_msg = is_latency_hiding_msg(model, &b.instrs[ip].op);
+            let msg_tier = msg_latency_tier(model, &b.instrs[ip].op);
             let next_reg = (cur_reg as i32 + rel_pressure).max(0) as u32;
-            // In bottom-up scheduling, picking non-messages first pushes
-            // latency-hiding read messages earlier in the block. Three explicit
-            // tiers preserve strict preference for staying <= pressure_budget:
-            //   tier 0: <= pressure_budget (hoist read messages, then min pressure)
+            // In bottom-up scheduling, picking smaller msg_tier first places
+            // ALU at the bottom, medium-latency reads in the middle, and
+            // long-latency TEX/LOAD/LD_ATTR closest to the top of the block.
+            //   tier 0: <= pressure_budget (hoist by msg_tier, then min pressure)
             //   tier 1: (pressure_budget, max_allowed_reg] (min pressure only)
             //   tier 2: > max_allowed_reg (min pressure only, last resort)
             let key = if orig_max_reg <= cliff_budget
                 && next_reg <= pressure_budget
             {
-                (0u8, is_msg, rel_pressure)
+                (0u8, msg_tier, rel_pressure)
             } else if next_reg <= max_allowed_reg {
-                (1u8, false, rel_pressure)
+                (1u8, 0u8, rel_pressure)
             } else {
-                (2u8, false, rel_pressure)
+                (2u8, 0u8, rel_pressure)
             };
 
             if key <= best_key {
@@ -316,8 +343,9 @@ fn pressure_schedule_block(
         assert!(schedule[best_ip] == usize::MAX);
         end_ip -= 1;
         schedule[best_ip] = end_ip;
-        if is_latency_hiding_msg(model, &b.instrs[best_ip].op) {
-            new_msg_pos_sum += end_ip;
+        let tier = usize::from(msg_latency_tier(model, &b.instrs[best_ip].op));
+        if tier > 0 {
+            new_msg_pos_sum += end_ip * tier;
         }
 
         let bytes = live.insert_instr_bottom_up(model, &b.instrs[best_ip]);
@@ -329,6 +357,10 @@ fn pressure_schedule_block(
     // Assert we placed all of them
     assert!(end_ip == body_range.start);
 
+    stats.blocks += 1;
+    stats.orig_max_reg = stats.orig_max_reg.max(orig_max_reg);
+    stats.orig_msg_pos += orig_msg_pos_sum;
+
     // Accept the new schedule if it reduces register pressure, OR (only when
     // already within the 32-reg occupancy cliff) keeps pressure within the safe
     // headroom while hoisting read messages earlier. Never extend live ranges
@@ -338,17 +370,38 @@ fn pressure_schedule_block(
         && max_live.reg <= max_allowed_reg
         && new_msg_pos_sum < orig_msg_pos_sum;
     if better_pressure || better_latency {
+        let mut moved = 0usize;
+        for ip in body_range {
+            if schedule[ip] != ip {
+                moved += 1;
+            }
+        }
+        stats.accepted += 1;
+        stats.moved += moved;
+        stats.new_max_reg = stats.new_max_reg.max(max_live.reg);
+        stats.new_msg_pos += new_msg_pos_sum;
         // SAFETY:
         //
         // We already asserted that we placed each instruction exactly once.
         unsafe {
             b.reorder_instrs(|ip| Some(schedule[ip]), b.instrs.len());
         }
+    } else {
+        stats.new_max_reg = stats.new_max_reg.max(orig_max_reg);
+        stats.new_msg_pos += orig_msg_pos_sum;
     }
 }
 
 impl Shader<'_> {
     pub fn schedule_for_pressure(&mut self) {
+        let log_sched = DEBUG.contains(DebugFlags::SCHEDULE_STATS)
+            || DEBUG.contains(DebugFlags::PRESSURE);
+        let hash = if log_sched {
+            census::shader_hash(self)
+        } else {
+            0
+        };
+        let mut stats = ScheduleStats::default();
         let live = Liveness::for_shader(self);
         for (bi, block) in self.blocks.iter_mut().enumerate() {
             pressure_schedule_block(
@@ -356,7 +409,11 @@ impl Shader<'_> {
                 &self.ssa_alloc,
                 block,
                 live.block(bi),
+                &mut stats,
             );
+        }
+        if log_sched && census::should_log_shader() {
+            eprintln!("{}", census::format_schedule_line(hash, &stats));
         }
     }
 }

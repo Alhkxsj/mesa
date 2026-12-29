@@ -98,7 +98,7 @@ struct panlib_tess_compact_data {
    uint32_t cull_back;               /* 72 */
    uint32_t vp_flip_sign;            /* 76 */
    uint32_t provoking_last;          /* 80 */
-   uint32_t _pad;                    /* 84 */
+   uint32_t dense_indices;
 };
 static_assert(sizeof(struct panlib_tess_compact_data) == 88,
               "struct panlib_tess_compact_data layout mismatch");

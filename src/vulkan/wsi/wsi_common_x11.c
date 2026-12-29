@@ -38,10 +38,13 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "drm-uapi/drm_fourcc.h"
 #include "util/libdrm.h"
 #include "util/cnd_monotonic.h"
@@ -50,6 +53,7 @@
 #include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/u_debug.h"
+#include "util/u_math.h"
 #include "util/u_thread.h"
 #include "util/xmlconfig.h"
 #include "util/timespec.h"
@@ -1239,6 +1243,8 @@ struct x11_image {
    VkPresentModeKHR                          present_mode;
    xcb_rectangle_t                           rects[MAX_DAMAGE_RECTS];
    int                                       rectangle_count;
+   void *                                    kbase_sync_map;
+   size_t                                    kbase_sync_map_size;
    struct wsi_image_timing_request           timing_request;
 
    /* In IMMEDIATE and MAILBOX modes, we can have multiple pending presentations per image.
@@ -1263,6 +1269,22 @@ struct x11_present_timing_entry {
    uint64_t ust;
 };
 #define X11_SWAPCHAIN_REFRESH_RATE_WINDOW_SIZE 16
+
+struct x11_sync_stats {
+   VkPresentModeKHR last_mode;
+   uint64_t valid_dmg;
+   uint64_t zero_dmg;
+   uint64_t partial_sync;
+   uint64_t full_sync;
+   uint64_t complete_count;
+   uint64_t sample_count;
+   uint64_t last_msc;
+   uint64_t last_ust;
+   uint64_t msc_delta_sum;
+   uint64_t ust_delta_sum_us;
+   uint64_t ust_delta_min_us;
+   uint64_t ust_delta_max_us;
+};
 
 struct x11_swapchain {
    struct wsi_swapchain                        base;
@@ -1329,12 +1351,157 @@ struct x11_swapchain {
 
    struct wsi_image_timing_request              timing_request;
    bool                                         has_reliable_msc;
-   bool                                         last_complete_is_flip;
+   atomic_bool                                  last_complete_is_flip;
+
+   bool                                         partial_sync_enabled;
+   bool                                         sync_stats_enabled;
+   struct x11_sync_stats                        sync_stats;
 
    struct x11_image                             images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+
+static void
+x11_sync_stats_complete(struct x11_sync_stats *stats, uint64_t msc, uint64_t ust)
+{
+   if (stats->complete_count && stats->last_ust &&
+       msc >= stats->last_msc && ust >= stats->last_ust) {
+      uint64_t delta = ust - stats->last_ust;
+      stats->msc_delta_sum += msc - stats->last_msc;
+      stats->ust_delta_sum_us += delta;
+      if (!stats->sample_count || delta < stats->ust_delta_min_us)
+         stats->ust_delta_min_us = delta;
+      stats->ust_delta_max_us = MAX2(stats->ust_delta_max_us, delta);
+      stats->sample_count++;
+   }
+
+   stats->last_msc = msc;
+   stats->last_ust = ust;
+   stats->complete_count++;
+}
+
+static void
+x11_swapchain_print_stats(const struct x11_sync_stats *stats)
+{
+   double samples = stats->sample_count;
+   double avg_msc = samples ? stats->msc_delta_sum / samples : 0.0;
+   double avg_ust_ms = samples ? stats->ust_delta_sum_us / samples / 1000.0 : 0.0;
+
+   fprintf(stderr,
+           "wsi-x11-stats: mode=%d valid_dmg=%" PRIu64 " zero_dmg=%" PRIu64
+           " partial_sync=%" PRIu64 " full_sync=%" PRIu64 " completes=%" PRIu64
+           " avg_msc=%.2f avg_ust_ms=%.2f min_ust_ms=%.2f max_ust_ms=%.2f\n",
+           stats->last_mode, stats->valid_dmg, stats->zero_dmg,
+           stats->partial_sync, stats->full_sync, stats->complete_count,
+           avg_msc, avg_ust_ms, stats->ust_delta_min_us / 1000.0,
+           stats->ust_delta_max_us / 1000.0);
+}
+
+#if defined(HAVE_X11_DRM) && defined(__aarch64__) && defined(__linux__)
+static unsigned
+x11_kbase_cache_line_size(void)
+{
+   static atomic_uint line_size = ATOMIC_VAR_INIT(0);
+   unsigned value = atomic_load(&line_size);
+   if (value == 0) {
+      uint64_t ctr;
+      __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+      unsigned new_value = 4u << ((ctr >> 16) & 0xf);
+      if (new_value == 0 || new_value > 4096)
+         new_value = 64;
+      if (!atomic_compare_exchange_strong(&line_size, &value, new_value))
+         value = atomic_load(&line_size);
+      else
+         value = new_value;
+   }
+   return value;
+}
+
+static ATTRIBUTE_NOINLINE bool
+x11_kbase_partial_civac_sync(struct x11_swapchain *chain,
+                            struct x11_image *image)
+{
+   if (image->update_area == None || image->rectangle_count <= 0 ||
+       image->rectangle_count > MAX_DAMAGE_RECTS || image->base.dma_buf_fd < 0 ||
+       image->base.num_planes != 1 || image->base.offsets[0] != 0 ||
+       (image->base.drm_modifier != DRM_FORMAT_MOD_LINEAR &&
+        image->base.drm_modifier != DRM_FORMAT_MOD_INVALID))
+      return false;
+
+   switch (chain->base.image_info.create.format) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      break;
+   default:
+      return false;
+   }
+
+   const uint64_t pitch = image->base.row_pitches[0];
+   if (!chain->extent.width || !chain->extent.height ||
+       pitch < (uint64_t)chain->extent.width * 4 ||
+       image->kbase_sync_map == MAP_FAILED)
+      return false;
+
+   if (!image->kbase_sync_map) {
+      struct stat st;
+      image->kbase_sync_map = MAP_FAILED;
+      if (fstat(image->base.dma_buf_fd, &st) || st.st_size <= 0)
+         return false;
+
+      uint64_t size = st.st_size;
+      if (image->base.sizes[0])
+         size = MIN2(size, image->base.sizes[0]);
+      if (size < pitch * chain->extent.height || size > SIZE_MAX)
+         return false;
+
+      image->kbase_sync_map_size = size;
+      image->kbase_sync_map = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, image->base.dma_buf_fd, 0);
+      if (image->kbase_sync_map == MAP_FAILED)
+         return false;
+   }
+
+   const unsigned line_size = x11_kbase_cache_line_size();
+   const size_t map_size = image->kbase_sync_map_size;
+   uint64_t total_bytes = 0;
+
+   for (unsigned pass = 0; pass < 2; pass++) {
+      for (int i = 0; i < image->rectangle_count; i++) {
+         const xcb_rectangle_t *rect = &image->rects[i];
+         const uint64_t left = rect->x * 4;
+         const uint64_t right = left + rect->width * 4;
+         const uint32_t bottom = rect->y + rect->height;
+         for (uint32_t y = rect->y; y < bottom; y++) {
+            uint64_t row_start = ROUND_DOWN_TO(y * pitch + left, line_size);
+            uint64_t row_end = align64(y * pitch + right, line_size);
+            if (pass == 0) {
+               if (row_end > map_size)
+                  return false;
+               total_bytes += row_end - row_start;
+               continue;
+            }
+
+            for (uint64_t addr = row_start; addr < row_end; addr += line_size) {
+               uintptr_t address = (uintptr_t)image->kbase_sync_map + addr;
+               __asm__ volatile("dc civac, %0" : : "r"(address) : "memory");
+            }
+         }
+      }
+
+      if (pass == 0 &&
+          (__uint128_t)total_bytes * 100 >= (__uint128_t)map_size * 35)
+         return false;
+   }
+
+   __asm__ volatile("dsb sy" : : : "memory");
+   return true;
+}
+#endif
 
 static bool x11_refresh_rate_estimate_is_stable(struct x11_swapchain *swapchain, uint64_t base_rate)
 {
@@ -1432,7 +1599,10 @@ static void x11_present_complete(struct x11_swapchain *swapchain,
                                  struct x11_image *image, uint32_t index,
                                  uint64_t msc, uint64_t ust, bool flip)
 {
-   swapchain->last_complete_is_flip = flip;
+   atomic_store_explicit(&swapchain->last_complete_is_flip, flip,
+                         memory_order_relaxed);
+   if (swapchain->sync_stats_enabled)
+      x11_sync_stats_complete(&swapchain->sync_stats, msc, ust);
 
    /* Update estimate for refresh rate. */
    if (swapchain->base.present_timing.active)
@@ -1777,7 +1947,6 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
 
    return VK_SUCCESS;
 }
-#ifdef HAVE_X11_DRM
 /**
  * Send image to X server via Present extension.
  */
@@ -1802,6 +1971,7 @@ x11_use_composited_immediate(const struct x11_swapchain *chain,
           chain->base.image_count >= 3;
 }
 
+#ifdef HAVE_X11_DRM
 static VkResult
 x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
                         uint64_t target_msc, VkPresentModeKHR present_mode)
@@ -2080,7 +2250,8 @@ x11_swapchain_present_timing_is_out_of_order_completion(
     * The primary way this weirdness manifests for present timing is that COMPLETE may get signaled,
     * but the timestamp query has not yet been written and we cannot properly report timestamps.
     */
-   return !chain->last_complete_is_flip && !wsi_conn->is_xwayland && (request->feedback || request->time);
+   return (request->feedback || request->time) && !wsi_conn->is_xwayland &&
+          !atomic_load_explicit(&chain->last_complete_is_flip, memory_order_relaxed);
 }
 
 /* This matches Wayland. */
@@ -2256,7 +2427,9 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
    if (result < 0)
       return result;
 
-   assert(*image_index < chain->base.image_count);
+   if (*image_index >= chain->base.image_count)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
    if (chain->images[*image_index].needs_fence_wait) {
       /* Fast non-blocking check: if this replaced image is still rendering on
        * the GPU and acquire_queue has another image ready, prefer the older
@@ -2267,9 +2440,17 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
       if (wait_res == VK_TIMEOUT && timeout > 0) {
          for (uint32_t tries = 1; tries < chain->base.image_count; tries++) {
             uint32_t next_idx = 0;
-            if (wsi_queue_pull(&chain->acquire_queue, &next_idx, 0) != VK_SUCCESS)
+            VkResult pull_res =
+               wsi_queue_pull(&chain->acquire_queue, &next_idx, 0);
+            if (pull_res == VK_TIMEOUT)
                break;
             wsi_queue_push(&chain->acquire_queue, *image_index);
+            if (pull_res < 0)
+               return pull_res;
+            if (next_idx >= chain->base.image_count) {
+               result = x11_swapchain_read_status_atomic(chain);
+               return result < 0 ? result : VK_ERROR_OUT_OF_DATE_KHR;
+            }
             *image_index = next_idx;
             if (!chain->images[*image_index].needs_fence_wait) {
                wait_res = VK_SUCCESS;
@@ -2301,12 +2482,33 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
    }
 #ifdef HAVE_X11_DRM
    if (chain->images[*image_index].shm_fence &&
-       !chain->base.image_info.explicit_sync &&
-       !chain->no_present_idle_fence)
+       !chain->base.image_info.explicit_sync)
       xshmfence_await(chain->images[*image_index].shm_fence);
 #endif
 
    return result;
+}
+
+static bool
+x11_damage_is_valid(const VkPresentRegionKHR *damage, VkExtent2D extent)
+{
+   if (!damage || !damage->pRectangles || !damage->rectangleCount ||
+       damage->rectangleCount > MAX_DAMAGE_RECTS)
+      return false;
+
+   for (uint32_t i = 0; i < damage->rectangleCount; i++) {
+      const VkRectLayerKHR *rect = &damage->pRectangles[i];
+      if (rect->layer != 0 ||
+          rect->offset.x < 0 || rect->offset.x > INT16_MAX ||
+          rect->offset.y < 0 || rect->offset.y > INT16_MAX ||
+          !rect->extent.width || rect->extent.width > UINT16_MAX ||
+          !rect->extent.height || rect->extent.height > UINT16_MAX ||
+          rect->offset.x + rect->extent.width > extent.width ||
+          rect->offset.y + rect->extent.height > extent.height)
+         return false;
+   }
+
+   return true;
 }
 
 /**
@@ -2323,37 +2525,33 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
                   const VkPresentRegionKHR *damage)
 {
    struct x11_swapchain *chain = (struct x11_swapchain *)wsi_chain;
-   xcb_xfixes_region_t update_area = 0;
 
    /* If the swapchain is in an error state, don't go any further. */
    VkResult status = x11_swapchain_read_status_atomic(chain);
    if (status < 0)
       return status;
 
-   if (chain->images[image_index].update_region != None &&
-       damage && damage->pRectangles && damage->rectangleCount > 0 &&
-       damage->rectangleCount <= MAX_DAMAGE_RECTS) {
-      xcb_rectangle_t *rects = chain->images[image_index].rects;
-
-      update_area = chain->images[image_index].update_region;
-      for (unsigned i = 0; i < damage->rectangleCount; i++) {
+   struct x11_image *image = &chain->images[image_index];
+   image->update_area = None;
+   image->rectangle_count = 0;
+   if (image->update_region != None &&
+       x11_damage_is_valid(damage, chain->extent)) {
+      image->update_area = image->update_region;
+      image->rectangle_count = damage->rectangleCount;
+      for (uint32_t i = 0; i < damage->rectangleCount; i++) {
          const VkRectLayerKHR *rect = &damage->pRectangles[i];
-         assert(rect->layer == 0);
-         rects[i].x = rect->offset.x;
-         rects[i].y = rect->offset.y;
-         rects[i].width = rect->extent.width;
-         rects[i].height = rect->extent.height;
+         image->rects[i].x = rect->offset.x;
+         image->rects[i].y = rect->offset.y;
+         image->rects[i].width = rect->extent.width;
+         image->rects[i].height = rect->extent.height;
       }
-      xcb_xfixes_set_region(chain->conn, update_area, damage->rectangleCount, rects);
-      chain->images[image_index].rectangle_count = damage->rectangleCount;
-   } else {
-      chain->images[image_index].rectangle_count = 0;
+      xcb_xfixes_set_region(chain->conn, image->update_area,
+                            damage->rectangleCount, image->rects);
    }
-   chain->images[image_index].update_area = update_area;
-   chain->images[image_index].present_id = present_id;
+   image->present_id = present_id;
    /* With KHR_swapchain_maintenance1, the present mode can change per present. */
-   chain->images[image_index].present_mode = chain->base.present_mode;
-   chain->images[image_index].timing_request = chain->timing_request;
+   image->present_mode = chain->base.present_mode;
+   image->timing_request = chain->timing_request;
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
    const bool can_replace_pending =
@@ -2362,7 +2560,7 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
       !chain->base.image_info.explicit_sync &&
       !chain->base.present_timing.active &&
       present_id == 0 &&
-      chain->images[image_index].timing_request.serial == 0;
+      image->timing_request.serial == 0;
 
    if (can_replace_pending) {
       bool did_replace = false;
@@ -2377,6 +2575,8 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
               x11_use_composited_immediate(chain, chain->images[prev].present_mode)) &&
              chain->images[prev].present_id == 0 &&
              chain->images[prev].timing_request.serial == 0) {
+            image->rectangle_count = 0;
+            image->update_area = None;
             *last = image_index;
             replaced = prev;
             did_replace = true;
@@ -2436,6 +2636,7 @@ x11_manage_event_queue(void *state)
     * In BLIT modes, we expect that all images will eventually be driver owned,
     * but we don't know which mode is being used. */
    unsigned forward_progress_guaranteed_acquired_images = chain->base.image_count - 1;
+   uint64_t last_stats_report = 0;
 
    mtx_lock(&chain->thread_state_lock);
 
@@ -2487,6 +2688,14 @@ x11_manage_event_queue(void *state)
          /* Updates chain->status and wakes up threads as necessary on error. */
          x11_swapchain_result(chain, result);
          free(event);
+         if (chain->sync_stats_enabled &&
+             chain->sync_stats.complete_count - last_stats_report >= 120) {
+            struct x11_sync_stats snapshot = chain->sync_stats;
+            last_stats_report = snapshot.complete_count;
+            mtx_unlock(&chain->thread_state_lock);
+            x11_swapchain_print_stats(&snapshot);
+            mtx_lock(&chain->thread_state_lock);
+         }
       } else {
          /* Nothing important to do, go to sleep until queue thread wakes us up. */
          u_cnd_monotonic_wait(&chain->thread_state_cond, &chain->thread_state_lock);
@@ -2659,7 +2868,8 @@ x11_manage_present_queue(void *state)
       {
          MESA_TRACE_SCOPE("pull present queue");
          result = wsi_queue_pull(&chain->present_queue, &image_index, INT64_MAX);
-         assert(result != VK_TIMEOUT);
+         if (result == VK_TIMEOUT)
+            continue;
       }
 
       /* The status can change underneath us if the swapchain is destroyed
@@ -2668,20 +2878,25 @@ x11_manage_present_queue(void *state)
          result = x11_swapchain_read_status_atomic(chain);
       if (result < 0)
          break;
+      if (image_index >= chain->base.image_count) {
+         result = VK_ERROR_OUT_OF_DATE_KHR;
+         break;
+      }
 
-      VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
+      struct x11_image *image = &chain->images[image_index];
+      VkPresentModeKHR present_mode = image->present_mode;
 
       /* Not necessary to block when we have explicit sync */
-      bool need_fence_wait =
-            (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) ||
-             chain->no_present_idle_fence ||
-             chain->base.async_present_fence_wait) &&
-            !chain->base.image_info.explicit_sync;
+      const bool need_fence_wait =
+         (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) ||
+          chain->no_present_idle_fence || chain->base.async_present_fence_wait) &&
+         !chain->base.image_info.explicit_sync;
 
-      bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
-            chain, wsi_conn, &chain->images[image_index].timing_request);
+      const bool wait_for_render = need_fence_wait ||
+         x11_swapchain_present_timing_is_out_of_order_completion(
+            chain, wsi_conn, &image->timing_request);
 
-      if (need_fence_wait || need_timing_fence_wait) {
+      if (wait_for_render) {
          MESA_TRACE_SCOPE("wait fence");
          result = chain->base.wsi->WaitForFences(chain->base.device, 1,
                                                  &chain->base.fences[image_index],
@@ -2692,7 +2907,9 @@ x11_manage_present_queue(void *state)
          }
       }
 
-#ifdef __linux__
+      bool partial_sync = false;
+      bool full_sync = false;
+#if defined(HAVE_X11_DRM) && defined(__linux__)
       /* Perform CPU cache invalidation on exported non-IO-coherent dma-heap
        * swapchain buffers BEFORE acquiring thread_state_lock so the event
        * thread is never blocked from handling PresentComplete/Idle events
@@ -2700,15 +2917,29 @@ x11_manage_present_queue(void *state)
       if (!chain->base.wsi->sw &&
           chain->base.wsi->wait_present_before_queue &&
           !chain->base.wsi->x11.skip_dmabuf_sync &&
-          chain->images[image_index].base.dma_buf_fd >= 0) {
-         struct dma_buf_sync sync = {
-            .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
-         };
-         int sync_ret;
-         do {
-            sync_ret = ioctl(chain->images[image_index].base.dma_buf_fd,
-                             DMA_BUF_IOCTL_SYNC, &sync);
-         } while (sync_ret == -1 && errno == EINTR);
+          image->base.dma_buf_fd >= 0) {
+#ifdef __aarch64__
+         if (chain->partial_sync_enabled && wait_for_render &&
+             image->rectangle_count > 0)
+            partial_sync = x11_kbase_partial_civac_sync(chain, image);
+#endif
+         if (!partial_sync) {
+            struct dma_buf_sync sync = {
+               .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            };
+            int sync_ret;
+            unsigned attempts = 0;
+            do {
+               attempts++;
+               sync_ret = ioctl(image->base.dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+            } while (sync_ret == -1 && (errno == EINTR || errno == EAGAIN) &&
+                     attempts < 8);
+            if (sync_ret == -1) {
+               result = VK_ERROR_OUT_OF_DATE_KHR;
+               break;
+            }
+            full_sync = true;
+         }
       }
 #endif
 
@@ -2717,16 +2948,27 @@ x11_manage_present_queue(void *state)
       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
        * since IDLE could return multiple times before observing a COMPLETE. */
       while (chain->status >= 0 &&
-             chain->images[image_index].present_queued_count ==
-             ARRAY_SIZE(chain->images[image_index].pending_completions)) {
+             image->present_queued_count == ARRAY_SIZE(image->pending_completions)) {
          u_cnd_monotonic_wait(&chain->thread_state_cond, &chain->thread_state_lock);
       }
 
-      target_msc = x11_present_compute_target_msc(chain, &chain->images[image_index].timing_request, target_msc);
+      target_msc = x11_present_compute_target_msc(chain, &image->timing_request,
+                                                 target_msc);
 
       if (chain->status < 0) {
          mtx_unlock(&chain->thread_state_lock);
          break;
+      }
+
+      if (chain->sync_stats_enabled) {
+         struct x11_sync_stats *stats = &chain->sync_stats;
+         stats->last_mode = present_mode;
+         if (image->rectangle_count > 0)
+            stats->valid_dmg++;
+         else
+            stats->zero_dmg++;
+         stats->partial_sync += partial_sync;
+         stats->full_sync += full_sync;
       }
 
       result = x11_present_to_x11(chain, image_index, target_msc, present_mode);
@@ -2740,7 +2982,7 @@ x11_manage_present_queue(void *state)
           present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
          MESA_TRACE_SCOPE("wait present");
 
-         while (chain->status >= 0 && chain->images[image_index].present_queued_count != 0) {
+         while (chain->status >= 0 && image->present_queued_count != 0) {
             /* In FIFO mode, we need to make sure we observe a COMPLETE before queueing up
              * another present. */
             u_cnd_monotonic_wait(&chain->thread_state_cond, &chain->thread_state_lock);
@@ -2753,14 +2995,13 @@ x11_manage_present_queue(void *state)
                   x11_use_composited_immediate(chain, present_mode)) &&
                  !chain->base.image_info.explicit_sync &&
                  chain->base.image_count >= 3 &&
-                 chain->images[image_index].present_id == 0 &&
-                 chain->images[image_index].timing_request.serial == 0) {
+                 image->present_id == 0 &&
+                 image->timing_request.serial == 0) {
          /* Keep at most one in-flight PresentPixmap in the X server so the
           * remaining swapchain images stay available for latest-frame
           * replacement instead of all piling up behind the X server's
           * PresentIdleNotify. */
-         while (chain->status >= 0 &&
-                chain->images[image_index].present_queued_count != 0) {
+         while (chain->status >= 0 && image->present_queued_count != 0) {
             u_cnd_monotonic_wait(&chain->thread_state_cond,
                                  &chain->thread_state_lock);
          }
@@ -2815,6 +3056,7 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
       return result;
 
    image->update_region = None;
+   image->sync_fence = XCB_NONE;
    if (chain->base.wsi->sw && !chain->has_mit_shm)
       return VK_SUCCESS;
 
@@ -2955,6 +3197,9 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
 #endif
 
 out_fence:
+   if (chain->no_present_idle_fence)
+      return VK_SUCCESS;
+
    fence_fd = xshmfence_alloc_shm();
    if (fence_fd < 0)
       goto fail_pixmap;
@@ -3001,11 +3246,15 @@ x11_image_finish(struct x11_swapchain *chain,
                  struct x11_image *image)
 {
    xcb_void_cookie_t cookie;
+   if (image->kbase_sync_map != NULL && image->kbase_sync_map != MAP_FAILED)
+      munmap(image->kbase_sync_map, image->kbase_sync_map_size);
    if (!chain->base.wsi->sw || chain->has_mit_shm) {
 #ifdef HAVE_X11_DRM
-      cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
-      xcb_discard_reply(chain->conn, cookie.sequence);
-      xshmfence_unmap_shm(image->shm_fence);
+      if (image->shm_fence) {
+         cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+         xcb_discard_reply(chain->conn, cookie.sequence);
+         xshmfence_unmap_shm(image->shm_fence);
+      }
 #endif
 
       cookie = xcb_free_pixmap(chain->conn, image->pixmap);
@@ -3213,6 +3462,9 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    if (!chain->base.image_info.explicit_sync)
       wsi_queue_destroy(&chain->acquire_queue);
    wsi_queue_destroy(&chain->present_queue);
+
+   if (chain->sync_stats_enabled && chain->send_sbc > 0)
+      x11_swapchain_print_stats(&chain->sync_stats);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       x11_image_finish(chain, pAllocator, &chain->images[i]);
@@ -3517,11 +3769,18 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->send_sbc = 0;
    chain->sent_image_count = 0;
    chain->last_present_msc = 0;
+   atomic_init(&chain->last_complete_is_flip, false);
    chain->status = VK_SUCCESS;
    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
    chain->has_mit_shm = wsi_conn->has_mit_shm;
    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
    chain->has_reliable_msc = !wsi_conn->is_xwayland;
+
+   const char *partial_sync = getenv("PANVK_KBASE_X11_PARTIAL_SYNC");
+   const char *sync_stats = getenv("PANVK_KBASE_X11_SYNC_STATS");
+   chain->partial_sync_enabled = partial_sync && !strcmp(partial_sync, "1");
+   chain->sync_stats_enabled = sync_stats && !strcmp(sync_stats, "1");
+
    /* Termux:X11 stops delivering Present events entirely when PresentPixmap
     * carries a DRI3 idle fence, which leaves images stuck in the present
     * queue.  Opt in to passing no idle fence to that server. */
@@ -3656,6 +3915,10 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    return VK_SUCCESS;
 
 fail_init_event_queue:
+   mtx_lock(&chain->thread_state_lock);
+   x11_swapchain_result(chain, result);
+   mtx_unlock(&chain->thread_state_lock);
+
    /* Push a UINT32_MAX to wake up the manager */
    wsi_queue_push(&chain->present_queue, UINT32_MAX);
    thrd_join(chain->queue_manager, NULL);

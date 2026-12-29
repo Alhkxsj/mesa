@@ -243,12 +243,35 @@ zink_bo_usage_try_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_r
       zink_batch_usage_try_wait(ctx, bo->writes.u, bo->writes.submit_count);
 }
 
+static ALWAYS_INLINE bool
+zink_bo_gpu_written(struct zink_bo *bo)
+{
+#if defined(PIPE_ATOMIC_GCC_INTRINSIC) && defined(USE_GCC_ATOMIC_BUILTINS)
+   return p_atomic_read_relaxed(&bo->gpu_written);
+#else
+   return p_atomic_cmpxchg(&bo->gpu_written, 0, 0);
+#endif
+}
+
+static ALWAYS_INLINE void
+zink_bo_mark_gpu_written(struct zink_bo *bo)
+{
+#if defined(PIPE_ATOMIC_GCC_INTRINSIC) && defined(USE_GCC_ATOMIC_BUILTINS)
+   p_atomic_set(&bo->gpu_written, true);
+#else
+   (void)p_atomic_cmpxchg(&bo->gpu_written, 0, 1);
+#endif
+}
+
 static ALWAYS_INLINE void
 zink_bo_usage_set(struct zink_bo *bo, struct zink_batch_state *bs, bool write)
 {
    if (write) {
       zink_batch_usage_set(&bo->writes.u, bs);
       bo->writes.submit_count = bs->usage.submit_count;
+      zink_bo_mark_gpu_written(bo);
+      if (!bo->mem && bo->type == ZINK_BO_SLAB && bo->u.slab.real)
+         zink_bo_mark_gpu_written(bo->u.slab.real);
    } else {
       zink_batch_usage_set(&bo->reads.u, bs);
       bo->reads.submit_count = bs->usage.submit_count;

@@ -50,9 +50,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <syslog.h>
 #include <time.h>
@@ -65,9 +68,12 @@
 
 #define GED_BRIDGE_BOOST_GPU_FREQ  0xC0286703u
 #define GED_BRIDGE_GPU_HINT_TO_CPU 0xC028670Du
-#define GED_FALLBACK_IDLE_OPP      42u
 
 #define MAX_OPPS             64u
+#define MAX_OPP_TABLE_BYTES  (64u * 1024u)
+#define MAX_GPU_KHZ          5000000u
+#define MAX_GPU_VOLT         2000000u
+#define MAX_DDR_HZ           100000000000ull
 #define MAX_DDR_FREQS        32u
 #define MAX_CLIENTS          64u
 #define MAX_PER_PID          8u
@@ -89,6 +95,23 @@ struct opp_entry {
    uint32_t freq_khz;
    uint32_t volt_uv;
    double rel_power; /* normalized f * V^2 / (f_max * V_max^2) */
+};
+
+struct hw_vote {
+   const char *dir;
+   const char *name;
+   uint64_t original;
+   uint64_t applied;
+   uint64_t pending;
+   bool writing;
+   bool owned;
+};
+
+struct hw_state {
+   struct hw_vote ged;
+   struct hw_vote dcs;
+   struct hw_vote ddr;
+   bool ged_ioctl_boosted;
 };
 
 struct client {
@@ -133,7 +156,9 @@ static struct {
    uint32_t min_khz;
    uint32_t max_khz;
    uint32_t dcs_off_khz;      /* energy-model core-first knee (enable 12 cores) */
+   uint32_t desktop_cap_khz;
    uint32_t balanced_cap_khz; /* energy-model efficiency knee (~55% peak dyn power) */
+   const char *opp_source;
 
    /* Full sorted ascending DVFSRC DDR OPP table. */
    uint64_t ddr_freqs[MAX_DDR_FREQS];
@@ -143,7 +168,7 @@ static struct {
 
    bool have_ddr;
    bool have_ged_hal;
-   char dcs_enable_str[16];
+   uint32_t dcs_enable_code;
    char thermal_zone_dir[128];
 
    /* ARM IPA continuous thermal PID state. */
@@ -153,13 +178,15 @@ static struct {
 
    /* Currently applied hardware state. */
    bool applied_active;
+   bool retry_ged;
    uint32_t cur_opp;
    uint32_t cur_khz;
    bool cur_dcs_enable;
    uint64_t cur_ddr_hz;
    uint32_t cur_pid;
    int cur_util_pct;
-   bool ged_ioctl_boosted;
+   int hw_lock_fd;
+   struct hw_state *hw;
 
    struct sockaddr_un sock_addr;
    socklen_t sock_alen;
@@ -169,7 +196,7 @@ static struct {
 
    int guardian_fd;
    bool verbose;
-} g = { .guardian_fd = -1 };
+} g = { .guardian_fd = -1, .hw_lock_fd = -1 };
 
 static volatile sig_atomic_t g_stop;
 
@@ -251,18 +278,18 @@ sysfs_read_u64(const char *dir, const char *name, uint64_t *out)
    char *end = NULL;
    errno = 0;
    unsigned long long v = strtoull(buf, &end, 10);
-   if (errno || end == buf)
+   if (errno || !isdigit((unsigned char)buf[0]) || *end)
       return false;
    *out = v;
    return true;
 }
 
-static void
+static bool
 write_u64(const char *dir, const char *name, uint64_t v)
 {
    char buf[32];
    snprintf(buf, sizeof(buf), "%" PRIu64 "\n", v);
-   sysfs_write(dir, name, buf);
+   return sysfs_write(dir, name, buf);
 }
 
 /* ---------------------------------------------------------- GED ioctl */
@@ -297,6 +324,9 @@ ged_ioctl(int fd, uint32_t req, const void *in, int32_t in_size, void *out,
 static void
 ged_set_boost(bool enable, uint32_t pid)
 {
+   if (g.hw_lock_fd < 0 || (enable && (!g.hw->ged.owned || g.hw->ged.applied)) ||
+       (!enable && !g.hw->ged_ioctl_boosted))
+      return;
    int fd = open("/proc/ged", O_RDONLY | O_CLOEXEC);
    if (fd < 0)
       return;
@@ -310,7 +340,7 @@ ged_set_boost(bool enable, uint32_t pid)
    int32_t err_out = -1;
    if (ged_ioctl(fd, GED_BRIDGE_BOOST_GPU_FREQ, &level, sizeof(level),
                  &err_out, sizeof(err_out)) && err_out == 0)
-      g.ged_ioctl_boosted = enable;
+      g.hw->ged_ioctl_boosted = enable;
    close(fd);
 }
 
@@ -325,41 +355,103 @@ cmp_u64_asc(const void *a, const void *b)
 }
 
 static bool
-load_opp_table_file(const char *path)
+consume_token(const char **cursor, const char *token)
 {
-   FILE *f = fopen(path, "re");
-   if (!f)
+   const char *s = *cursor + strspn(*cursor, " \t\r");
+   size_t len = strlen(token);
+   if (strncmp(s, token, len))
       return false;
+   *cursor = s + len;
+   return true;
+}
 
+static bool
+parse_u32(const char **cursor, uint32_t max, uint32_t *out)
+{
+   const char *s = *cursor + strspn(*cursor, " \t\r");
+   if (!isdigit((unsigned char)*s))
+      return false;
+   char *end;
+   errno = 0;
+   unsigned long value = strtoul(s, &end, 10);
+   if (errno || value > max)
+      return false;
+   *out = (uint32_t)value;
+   *cursor = end + strspn(end, " \t\r");
+   return true;
+}
+
+static bool
+parse_opp_table(char *data, uint32_t ged_count)
+{
+   struct opp_entry loaded[MAX_OPPS] = { 0 };
    uint32_t parsed = 0;
-   char line[256];
-   while (fgets(line, sizeof(line), f)) {
-      unsigned idx = 0, khz = 0, volt = 0;
-      if (sscanf(line, " [%u] freq: %u, volt: %u", &idx, &khz, &volt) >= 2 &&
-          idx < MAX_OPPS && khz > 0) {
-         g.opps[idx] = (struct opp_entry){
-            .opp_idx = idx,
-            .freq_khz = khz,
-            .volt_uv = volt ? volt : 65000u,
-         };
-         if (idx + 1 > parsed)
-            parsed = idx + 1;
+   char *line;
+   while ((line = strsep(&data, "\n"))) {
+      const char *s = line + strspn(line, " \t\r");
+      if (!*s)
+         continue;
+
+      uint32_t idx, khz, volt;
+      if (!consume_token(&s, "[") || !parse_u32(&s, MAX_OPPS - 1, &idx) ||
+          idx != parsed || !consume_token(&s, "]") ||
+          !consume_token(&s, "freq:") || !parse_u32(&s, MAX_GPU_KHZ, &khz) ||
+          !khz || (idx && khz > loaded[idx - 1].freq_khz) ||
+          !consume_token(&s, ",") || !consume_token(&s, "volt:") ||
+          !parse_u32(&s, MAX_GPU_VOLT, &volt) || !volt)
+         return false;
+
+      while (*s) {
+         uint32_t value;
+         if (!consume_token(&s, ",") ||
+             !(consume_token(&s, "vsram:") || consume_token(&s, "posdiv:") ||
+               consume_token(&s, "margin:") || consume_token(&s, "power:")) ||
+             !parse_u32(&s, UINT32_MAX, &value))
+            return false;
       }
+      loaded[parsed++] = (struct opp_entry){
+         .opp_idx = idx, .freq_khz = khz, .volt_uv = volt,
+      };
    }
-   fclose(f);
-   if (parsed < 2)
+   if (parsed < 2 || (ged_count && parsed != ged_count))
       return false;
 
-   /* Fill any sparse slots cleanly from nearest valid neighbor. */
-   for (uint32_t i = 0; i < parsed; i++) {
-      if (!g.opps[i].freq_khz) {
-         uint32_t src = i > 0 ? i - 1 : parsed - 1;
-         g.opps[i] = g.opps[src];
-         g.opps[i].opp_idx = i;
-      }
-   }
+   memcpy(g.opps, loaded, sizeof(loaded));
    g.opp_count = parsed;
    return true;
+}
+
+static bool
+load_opp_table_file(const char *path, uint32_t ged_count)
+{
+   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+   if (fd < 0)
+      return false;
+
+   struct stat st;
+   char data[MAX_OPP_TABLE_BYTES + 1];
+   size_t len = 0;
+   bool ok = false;
+   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > MAX_OPP_TABLE_BYTES)
+      goto out;
+
+   while (len < sizeof(data)) {
+      ssize_t n = read(fd, data + len, sizeof(data) - len);
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n < 0 || memchr(data + len, '\0', n))
+         goto out;
+      if (!n) {
+         data[len] = '\0';
+         ok = parse_opp_table(data, ged_count);
+         break;
+      }
+      len += n;
+   }
+
+out:
+   close(fd);
+   return ok;
 }
 
 static uint32_t
@@ -367,10 +459,10 @@ freq_to_opp(uint32_t target_khz)
 {
    if (g.opp_count == 0)
       return target_khz ? 0u : g.idle_opp;
-   if (target_khz >= g.max_khz)
-      return g.opps[0].opp_idx;
    if (target_khz <= g.min_khz)
       return g.opps[g.opp_count - 1].opp_idx;
+   if (target_khz >= g.max_khz)
+      return g.opps[0].opp_idx;
 
    /* Pick the lowest-power (largest opp_idx) entry whose freq >= target_khz. */
    uint32_t best = 0;
@@ -384,11 +476,33 @@ freq_to_opp(uint32_t target_khz)
 }
 
 static uint32_t
+freq_to_opp_floor(uint32_t ceiling_khz)
+{
+   for (uint32_t i = 0; i < g.opp_count; i++) {
+      if (g.opps[i].freq_khz <= ceiling_khz) {
+         while (i + 1 < g.opp_count &&
+                g.opps[i + 1].freq_khz == g.opps[i].freq_khz)
+            i++;
+         return g.opps[i].opp_idx;
+      }
+   }
+   return g.idle_opp;
+}
+
+static uint32_t
 opp_to_freq(uint32_t opp_idx)
 {
    if (opp_idx < g.opp_count && g.opps[opp_idx].freq_khz)
       return g.opps[opp_idx].freq_khz;
    return g.min_khz;
+}
+
+static uint32_t
+limit_khz(double khz, uint32_t ceiling)
+{
+   if (!(khz > g.min_khz))
+      return g.min_khz;
+   return khz >= ceiling ? ceiling : (uint32_t)khz;
 }
 
 static uint64_t
@@ -405,34 +519,35 @@ quantize_ddr_hz(uint64_t desired_hz)
    return g.ddr_max_hz;
 }
 
-static void
+static bool
 init_platform(void)
 {
    uint64_t count = 0;
    g.have_ged_hal = access(GED_HAL "/custom_boost_gpu_freq", W_OK) == 0;
-   snprintf(g.dcs_enable_str, sizeof(g.dcs_enable_str), "1\n");
-   {
-      char dcs_buf[512];
-      if (sysfs_read(GED_HAL, "dcs_mode", dcs_buf, sizeof(dcs_buf))) {
-         const char *arrow = strstr(dcs_buf, "-->");
-         if (arrow) {
-            unsigned code = 0;
-            if (sscanf(arrow + 3, "%u", &code) == 1 && code >= 1 && code <= 1024)
-               snprintf(g.dcs_enable_str, sizeof(g.dcs_enable_str), "%u\n", code);
-         }
+   g.dcs_enable_code = 1;
+   if (sysfs_read_u64(GED_HAL, "total_gpu_freq_level_count", &count) &&
+       (count < 2 || count > MAX_OPPS))
+      return false;
+
+   const char *tables[] = {
+      getenv("PANVK_KBASE_OPP_TABLE"),
+      "/proc/gpufreqv2/stack_working_opp_table",
+      "/proc/gpufreqv2/gpu_working_opp_table",
+      "/run/panvk-opp-table",
+   };
+   for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+      if (tables[i] && tables[i][0] &&
+          load_opp_table_file(tables[i], (uint32_t)count)) {
+         g.opp_source = tables[i];
+         break;
       }
    }
-   g.idle_opp = GED_FALLBACK_IDLE_OPP;
-   if (sysfs_read_u64(GED_HAL, "total_gpu_freq_level_count", &count) &&
-       count >= 2 && count <= MAX_OPPS)
-      g.idle_opp = (uint32_t)(count - 1);
-
-   if (!load_opp_table_file("/proc/gpufreqv2/stack_working_opp_table"))
-      load_opp_table_file("/proc/gpufreqv2/gpu_working_opp_table");
 
    if (g.opp_count < 2) {
+      if (!count)
+         return false;
       /* Synthetic fallback OPP table when gpufreqv2 procfs is unavailable. */
-      g.opp_count = clamp_u32(g.idle_opp + 1, 2, MAX_OPPS);
+      g.opp_count = (uint32_t)count;
       for (uint32_t i = 0; i < g.opp_count; i++) {
          double frac = 1.0 - (double)i / (double)(g.opp_count - 1);
          g.opps[i] = (struct opp_entry){
@@ -441,34 +556,40 @@ init_platform(void)
             .volt_uv = (uint32_t)(50000.0 + frac * 30000.0),
          };
       }
+      g.opp_source = "synthetic";
    }
 
    g.max_khz = g.opps[0].freq_khz;
    g.min_khz = g.opps[g.opp_count - 1].freq_khz;
-   if (g.idle_opp >= g.opp_count)
-      g.idle_opp = g.opp_count - 1;
+   g.idle_opp = g.opp_count - 1;
 
    /* Compute normalized dynamic power P(f) ~ f * V^2 per OPP (Linux Energy Model). */
    uint32_t min_volt = g.opps[g.opp_count - 1].volt_uv;
    uint32_t max_volt = g.opps[0].volt_uv;
    double peak_p = (double)g.max_khz * (double)max_volt * (double)max_volt;
-   if (peak_p <= 0.0)
-      peak_p = 1.0;
+   bool have_voltages = min_volt && max_volt >= min_volt;
+   for (uint32_t i = 0; i < g.opp_count; i++)
+      have_voltages &= g.opps[i].volt_uv > 0;
 
    for (uint32_t i = 0; i < g.opp_count; i++) {
       double p = (double)g.opps[i].freq_khz * (double)g.opps[i].volt_uv *
                  (double)g.opps[i].volt_uv;
-      g.opps[i].rel_power = p / peak_p;
+      g.opps[i].rel_power = have_voltages
+                               ? p / peak_p
+                               : (double)g.opps[i].freq_khz / g.max_khz;
    }
 
    /* Core-first DCS knee: bring all 12 cores online once voltage rises ~18%
     * above minimum voltage (avoids running 6 cores at steep high voltage). */
-   uint32_t dcs_volt_thr = min_volt + (max_volt - min_volt) * 18u / 100u;
    g.dcs_off_khz = g.min_khz + (g.max_khz - g.min_khz) * 25u / 100u;
-   for (uint32_t i = g.opp_count; i-- > 0;) {
-      if (g.opps[i].volt_uv >= dcs_volt_thr) {
-         g.dcs_off_khz = g.opps[i].freq_khz;
-         break;
+   if (have_voltages && max_volt > min_volt) {
+      uint32_t dcs_volt_thr = min_volt + (max_volt - min_volt) * 18u / 100u;
+      for (uint32_t i = g.opp_count; i-- > 0;) {
+         if (g.opps[i].volt_uv >= dcs_volt_thr) {
+            if (g.opps[i].freq_khz < g.max_khz)
+               g.dcs_off_khz = g.opps[i].freq_khz;
+            break;
+         }
       }
    }
 
@@ -482,6 +603,16 @@ init_platform(void)
       }
    }
    g.balanced_cap_khz = clamp_u32(g.balanced_cap_khz, g.dcs_off_khz, g.max_khz);
+   g.balanced_cap_khz = opp_to_freq(freq_to_opp_floor(g.balanced_cap_khz));
+   g.desktop_cap_khz = g.min_khz;
+   for (uint32_t i = 0; i < g.opp_count; i++) {
+      if (g.opps[i].rel_power <= 0.30) {
+         g.desktop_cap_khz = g.opps[i].freq_khz;
+         break;
+      }
+   }
+   g.desktop_cap_khz = opp_to_freq(freq_to_opp_floor(
+      clamp_u32(g.desktop_cap_khz, g.min_khz, g.balanced_cap_khz)));
    g.thermal_cap_khz = g.max_khz;
    g.prev_temp_mc = -1;
    g.last_temp_mc = -1;
@@ -495,15 +626,18 @@ init_platform(void)
          for (char *tok = strtok_r(buf, " \t\r\n", &save);
               tok && g.ddr_count < MAX_DDR_FREQS;
               tok = strtok_r(NULL, " \t\r\n", &save)) {
-            unsigned long long v = strtoull(tok, NULL, 10);
-            if (v)
+            char *end;
+            errno = 0;
+            unsigned long long v = strtoull(tok, &end, 10);
+            if (!errno && isdigit((unsigned char)*tok) && !*end && v &&
+                v <= MAX_DDR_HZ)
                g.ddr_freqs[g.ddr_count++] = v;
          }
       }
       if (g.ddr_count > 1)
          qsort(g.ddr_freqs, g.ddr_count, sizeof(g.ddr_freqs[0]), cmp_u64_asc);
       uint64_t mx = 0;
-      if (sysfs_read_u64(DVFSRC, "max_freq", &mx) && mx)
+      if (sysfs_read_u64(DVFSRC, "max_freq", &mx) && mx <= MAX_DDR_HZ)
          g.ddr_max_hz = mx;
       if (g.ddr_count > 0) {
          g.ddr_min_hz = g.ddr_freqs[0];
@@ -534,6 +668,7 @@ init_platform(void)
       }
       closedir(td);
    }
+   return g.have_ged_hal || g.have_ddr;
 }
 
 /* ----------------------------------------------------------- telemetry */
@@ -549,7 +684,7 @@ read_soc_temp_mc(void)
    char *end = NULL;
    errno = 0;
    long v = strtol(buf, &end, 10);
-   if (errno || end == buf || v <= 0 || v > 150000)
+   if (errno || end == buf || *end || v <= 0 || v > 150000)
       return -1;
    return (int)v;
 }
@@ -584,11 +719,9 @@ read_ged_telemetry(int *loading_out, int *block_out)
 static void
 thermal_pid_tick(int temp_mc)
 {
-   g.last_temp_mc = temp_mc;
-   if (temp_mc <= 0) {
-      g.thermal_cap_khz = g.max_khz;
+   if (temp_mc <= 0)
       return;
-   }
+   g.last_temp_mc = temp_mc;
 
    if (temp_mc < THERM_SWITCH_ON_MC) {
       /* Cool: release ceiling smoothly back to full max_khz. */
@@ -624,25 +757,142 @@ thermal_pid_tick(int temp_mc)
    double next = (double)g.thermal_cap_khz + delta_khz;
    if (next < (double)g.dcs_off_khz)
       next = (double)g.dcs_off_khz;
-   if (next > (double)g.max_khz)
-      next = (double)g.max_khz;
-   g.thermal_cap_khz = (uint32_t)next;
+   g.thermal_cap_khz = limit_khz(next, g.max_khz);
 }
 
 /* ----------------------------------------------------- hardware apply */
 
+static int
+open_hw_lock_path(const char *path)
+{
+   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+   if (fd >= 0 || errno != ENOENT)
+      return fd;
+   fd = open(path, O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+   if (fd >= 0 || errno != EEXIST)
+      return fd;
+   return open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+}
+
+static bool
+acquire_hardware(void)
+{
+   int fd = open_hw_lock_path("/run/panvk-kbase-powerd-hw.lock");
+   if (fd < 0)
+      fd = open_hw_lock_path("/tmp/panvk-kbase-powerd-hw.lock");
+   if (fd < 0)
+      return false;
+   struct stat st;
+   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+       flock(fd, LOCK_EX | LOCK_NB)) {
+      close(fd);
+      return false;
+   }
+
+   struct hw_state *hw = mmap(NULL, sizeof(*hw), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+   if (hw == MAP_FAILED) {
+      close(fd);
+      return false;
+   }
+   *hw = (struct hw_state){
+      .ged = { .dir = GED_HAL, .name = "custom_boost_gpu_freq" },
+      .dcs = { .dir = GED_HAL, .name = "dcs_mode" },
+      .ddr = { .dir = DVFSRC_USER, .name = "set_freq" },
+   };
+   g.hw_lock_fd = fd;
+   g.hw = hw;
+   return true;
+}
+
+static bool
+read_vote(const struct hw_vote *vote, uint64_t *value)
+{
+   if (vote != &g.hw->dcs)
+      return sysfs_read_u64(vote->dir, vote->name, value);
+
+   char buf[1024];
+   if (!sysfs_read(vote->dir, vote->name, buf, sizeof(buf)))
+      return false;
+   const char *s = buf;
+   uint32_t code;
+   if (parse_u32(&s, 1024, &code) && !*s) {
+      *value = code;
+   } else {
+      const char *arrow = strstr(buf, "-->");
+      char *nl = strchr(buf, '\n');
+      if (nl)
+         *nl = '\0';
+      if (arrow) {
+         s = arrow + 3;
+         if (!parse_u32(&s, 1024, &code) || !code || (*s && *s != '\n'))
+            return false;
+         g.dcs_enable_code = code;
+      }
+      if (strstr(buf, "disable"))
+         *value = 0;
+      else if (strstr(buf, "enable") && arrow)
+         *value = code;
+      else
+         return false;
+   }
+   if (*value)
+      g.dcs_enable_code = (uint32_t)*value;
+   return true;
+}
+
+static bool
+set_vote(struct hw_vote *vote, uint64_t value)
+{
+   uint64_t current;
+   if (g.hw_lock_fd < 0 || !read_vote(vote, &current))
+      return false;
+   if (vote == &g.hw->dcs && value)
+      value = g.dcs_enable_code;
+   if (vote->owned && current != vote->applied)
+      vote->owned = false;
+   if (current == value)
+      return true;
+   if (!vote->owned)
+      vote->original = current;
+   vote->pending = value;
+   vote->writing = true;
+   bool written = write_u64(vote->dir, vote->name, value);
+   if (written) {
+      vote->applied = value;
+      vote->owned = value != vote->original;
+   }
+   vote->writing = false;
+   return written;
+}
+
+static void
+restore_vote(struct hw_vote *vote)
+{
+   uint64_t current;
+   if (g.hw_lock_fd < 0 || (!vote->owned && !vote->writing) ||
+       !read_vote(vote, &current))
+      return;
+   bool ours = (vote->owned && current == vote->applied) ||
+               (vote->writing && current == vote->pending);
+   if (ours && current != vote->original &&
+       !write_u64(vote->dir, vote->name, vote->original))
+      return;
+   vote->owned = false;
+   vote->writing = false;
+}
+
 static void
 restore_baseline(void)
 {
-   if (g.have_ddr)
-      sysfs_write(DVFSRC_USER, "set_freq", "0\n");
-   if (g.have_ged_hal) {
-      write_u64(GED_HAL, "custom_boost_gpu_freq", g.idle_opp);
-      sysfs_write(GED_HAL, "dcs_mode", g.dcs_enable_str);
-   }
+   if (g.hw_lock_fd < 0)
+      return;
    ged_set_boost(false, 0);
-   g.ged_ioctl_boosted = false;
+   restore_vote(&g.hw->ddr);
+   restore_vote(&g.hw->ged);
+   restore_vote(&g.hw->dcs);
    g.applied_active = false;
+   g.retry_ged = false;
    g.cur_opp = g.idle_opp;
    g.cur_khz = g.min_khz;
    g.cur_dcs_enable = true;
@@ -654,6 +904,8 @@ static void
 apply_state(bool active, uint32_t opp_idx, bool dcs_enable, uint64_t ddr_hz,
             uint32_t pid)
 {
+   if (g.hw_lock_fd < 0)
+      return;
    if (!active) {
       if (g.applied_active)
          logmsg(LOG_INFO, "idle -> baseline (opp %u)", g.idle_opp);
@@ -665,21 +917,24 @@ apply_state(bool active, uint32_t opp_idx, bool dcs_enable, uint64_t ddr_hz,
       opp_idx = g.idle_opp;
    uint32_t khz = opp_to_freq(opp_idx);
 
-   bool need_ioctl = (opp_idx == 0);
-   if (need_ioctl && !g.ged_ioctl_boosted)
-      ged_set_boost(true, pid);
-   else if (!need_ioctl && g.ged_ioctl_boosted)
+   if (opp_idx != 0)
       ged_set_boost(false, pid);
 
    if (g.have_ged_hal) {
       if (!g.applied_active || dcs_enable != g.cur_dcs_enable)
-         sysfs_write(GED_HAL, "dcs_mode", dcs_enable ? g.dcs_enable_str : "0\n");
-      if (!g.applied_active || opp_idx != g.cur_opp)
-         write_u64(GED_HAL, "custom_boost_gpu_freq", opp_idx);
+         set_vote(&g.hw->dcs, dcs_enable);
+      if (!g.applied_active || opp_idx != g.cur_opp || g.retry_ged)
+         g.retry_ged = !set_vote(&g.hw->ged, opp_idx);
+      if (!opp_idx && !g.retry_ged && !g.hw->ged_ioctl_boosted)
+         ged_set_boost(true, pid);
+      if (opp_idx && g.hw->ged_ioctl_boosted)
+         g.retry_ged = true;
    }
-   if (g.have_ddr) {
-      if (!g.applied_active || ddr_hz != g.cur_ddr_hz)
-         write_u64(DVFSRC_USER, "set_freq", ddr_hz);
+   if (g.have_ddr && (!g.applied_active || ddr_hz != g.cur_ddr_hz)) {
+      if (ddr_hz)
+         set_vote(&g.hw->ddr, ddr_hz);
+      else
+         restore_vote(&g.hw->ddr);
    }
 
    if (!g.applied_active || opp_idx != g.cur_opp ||
@@ -702,27 +957,21 @@ apply_state(bool active, uint32_t opp_idx, bool dcs_enable, uint64_t ddr_hz,
 static void
 refresh_if_clobbered(void)
 {
-   if (!g.applied_active)
+   if (g.hw_lock_fd < 0 || !g.applied_active)
       return;
    if (g.last_temp_mc >= THERM_TARGET_MC)
       return;
    uint64_t v = 0;
-   if (g.cur_opp == 0)
-      ged_set_boost(true, g.cur_pid);
    if (g.have_ddr && g.cur_ddr_hz > 0 &&
-       sysfs_read_u64(DVFSRC_USER, "set_freq", &v) && v < g.cur_ddr_hz)
-      write_u64(DVFSRC_USER, "set_freq", g.cur_ddr_hz);
+       read_vote(&g.hw->ddr, &v) && v < g.cur_ddr_hz)
+      set_vote(&g.hw->ddr, g.cur_ddr_hz);
    if (g.have_ged_hal) {
-      if (sysfs_read_u64(GED_HAL, "custom_boost_gpu_freq", &v) && v > g.cur_opp)
-         write_u64(GED_HAL, "custom_boost_gpu_freq", g.cur_opp);
-      char buf[128];
-      if (!g.cur_dcs_enable && sysfs_read(GED_HAL, "dcs_mode", buf, sizeof(buf))) {
-         char *nl = strchr(buf, '\n');
-         if (nl)
-            *nl = '\0';
-         if (!strstr(buf, "disable"))
-            sysfs_write(GED_HAL, "dcs_mode", "0\n");
-      }
+      if (read_vote(&g.hw->ged, &v) && v > g.cur_opp)
+         set_vote(&g.hw->ged, g.cur_opp);
+      if (g.cur_opp == 0)
+         ged_set_boost(true, g.cur_pid);
+      if (!g.cur_dcs_enable)
+         set_vote(&g.hw->dcs, 0);
    }
 }
 
@@ -732,10 +981,16 @@ static uint64_t
 compute_client_ddr_hz(struct client *c, uint32_t req_khz, int loading,
                       int block_pct, bool paced_steady)
 {
+   if (c->profile == PANVK_POWER_PROFILE_DESKTOP)
+      return 0;
    if (!g.have_ddr || !(c->flags & PANVK_POWER_FLAG_DDR))
       return 0;
    if (c->profile == PANVK_POWER_PROFILE_MAX)
       return g.ddr_max_hz;
+   if (c->has_client_loading && loading == 0) {
+      c->ddr_cool_ticks = 0;
+      return 0;
+   }
 
    /* Steady frame-paced workload running in the low-voltage GPU band with low
     * memory-stall pressure: release the userspace DVFSRC floor (0) so kernel
@@ -795,8 +1050,7 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
 
    uint64_t silence_us =
       (now > c->last_sample_ms) ? ((now - c->last_sample_ms) * 1000ull) : 0;
-   uint64_t eff_idle_us = s->idle_us + silence_us;
-   if (eff_idle_us >= IDLE_DECAY_US) {
+   if (silence_us >= IDLE_DECAY_US || s->idle_us >= IDLE_DECAY_US - silence_us) {
       c->active = false;
       c->req_khz = 0;
       c->req_ddr_hz = 0;
@@ -805,22 +1059,25 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
       c->block_ema = 0.0;
       c->client_loading = 0;
       c->has_client_loading = false;
+      c->prev_frame_us = 0;
+      c->last_present_ms = 0;
       c->paced_streak = 0;
       c->hold_ticks = 0;
+      c->ddr_cool_ticks = 0;
       return;
    }
 
-   int loading = -1;
-   if (c->has_client_loading) {
-      loading = eff_idle_us >= 80000ull ? 0 : c->client_loading;
-      if (ged_loading > loading)
-         loading = ged_loading;
-   } else if (ged_loading >= 0) {
-      loading = ged_loading;
+   int loading = g.nclients > 1 ? -1 : ged_loading;
+   if (c->has_client_loading)
+      loading = s->idle_us + silence_us >= 80000ull ? 0 : c->client_loading;
+   if (g.nclients > 1 || (c->has_client_loading && !loading)) {
+      block_pct = -1;
+      c->block_ema = 0.0;
    }
 
-   uint32_t profile_cap =
-      c->profile == PANVK_POWER_PROFILE_BALANCED ? g.balanced_cap_khz : g.max_khz;
+   bool desktop = c->profile == PANVK_POWER_PROFILE_DESKTOP;
+   uint32_t profile_cap = desktop ? g.desktop_cap_khz :
+      (c->profile == PANVK_POWER_PROFILE_BALANCED ? g.balanced_cap_khz : g.max_khz);
 
    if (c->profile == PANVK_POWER_PROFILE_MAX) {
       c->active = true;
@@ -840,8 +1097,9 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
       c->util_ema = loading >= 0 ? (double)loading : 65.0;
       c->block_ema = block_pct >= 0 ? (double)block_pct : 0.0;
       c->prev_frame_us = s->frame_us_ema;
-      c->hold_ticks = 8; /* ~200 ms startup hold */
-      c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct, false);
+      c->hold_ticks = desktop ? 0 : 8;
+      c->req_ddr_hz = desktop ? 0 :
+         compute_client_ddr_hz(c, c->req_khz, loading, block_pct, false);
       return;
    }
 
@@ -862,8 +1120,11 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
    uint64_t ema = s->frame_us_ema;
    bool presenting = c->last_present_ms != 0 && now >= c->last_present_ms &&
                      (now - c->last_present_ms) <= 250ull && ema >= 5500ull;
-   bool frame_stable = false;
-   if (presenting && c->prev_frame_us > 0) {
+   bool frame_spike = false;
+   if (!presenting) {
+      c->paced_streak = 0;
+      c->prev_frame_us = 0;
+   } else if (pres_delta && c->prev_frame_us) {
       uint64_t diff = ema > c->prev_frame_us ? ema - c->prev_frame_us
                                              : c->prev_frame_us - ema;
       /* < 7% inter-tick EMA drift indicates a locked/paced refresh cadence. */
@@ -873,13 +1134,11 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
       } else {
          c->paced_streak = 0;
       }
-      frame_stable = c->paced_streak >= 4;
-   } else if (!presenting) {
-      c->paced_streak = 0;
+      frame_spike = ema > c->prev_frame_us + c->prev_frame_us / 10ull;
    }
-   bool frame_spike = presenting && c->prev_frame_us > 0 &&
-                      ema > c->prev_frame_us + c->prev_frame_us / 10ull;
-   c->prev_frame_us = ema;
+   if (presenting && pres_delta)
+      c->prev_frame_us = ema;
+   bool frame_stable = c->paced_streak >= 4;
 
    /* Target utilization:
     * - Frame-paced steady app (FPSGO/GED-style): U_target = 84% so locked
@@ -888,7 +1147,7 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
     *   (schedutil-style 1.4x headroom for maximum throughput). */
    bool paced_steady = presenting && frame_stable && !frame_spike;
    double u_target = paced_steady ? 84.0 : 70.0;
-   double cur_f = (double)(g.cur_khz ? g.cur_khz : c->req_khz);
+   double cur_f = (double)c->req_khz;
    double next_f = (double)c->req_khz;
 
    if (loading >= 0) {
@@ -896,7 +1155,7 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
        * bumping off floor OPP on benign 85-90% steady load), 90% otherwise. */
       int sat_thr = paced_steady ? 94 : 90;
       bool gpu_bound_spike =
-         frame_spike && (loading >= 60 || c->util_ema >= 60.0);
+         frame_spike && loading > 0 && (loading >= 60 || c->util_ema >= 60.0);
       if (loading >= sat_thr || gpu_bound_spike) {
          if (paced_steady && c->req_khz <= g.min_khz && !c->req_all_cores &&
              !gpu_bound_spike) {
@@ -913,7 +1172,7 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
          }
       } else {
          double eff_u = (double)loading > c->util_ema ? (double)loading : c->util_ema;
-         if (eff_u > u_target + 4.0) {
+         if (loading > 0 && eff_u > u_target + 4.0) {
             if (paced_steady && c->req_khz <= g.min_khz && !c->req_all_cores) {
                /* Core-first: double shader cores at floor voltage before
                 * raising clock frequency (higher FPS/W at minimum MHz). */
@@ -954,7 +1213,17 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
          next_f *= 0.96;
    }
 
-   c->req_khz = clamp_u32((uint32_t)next_f, g.min_khz, profile_cap);
+   uint32_t target_khz = limit_khz(next_f, profile_cap);
+   if (desktop && target_khz > c->req_khz) {
+      uint32_t ramp_cap = c->req_khz + c->req_khz / 10u;
+      if (ramp_cap > profile_cap)
+         ramp_cap = profile_cap;
+      uint32_t ramp_khz = opp_to_freq(freq_to_opp_floor(ramp_cap));
+      uint32_t step_khz = opp_to_freq(freq_to_opp(target_khz));
+      target_khz = step_khz < ramp_khz ? step_khz : ramp_khz;
+   }
+   c->req_khz = target_khz;
+   uint32_t selected_khz = opp_to_freq(freq_to_opp(c->req_khz));
 
    /* Core-first DCS policy with floor-OPP steady-frame exception:
     * - At floor OPP (min_khz, minimum voltage) with rock-solid frame pacing,
@@ -962,9 +1231,9 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
     *   for lowest static leakage, matching MTK Android GED behavior.
     * - Above floor OPP or when uncapped/spiking, bring all 12 cores online
     *   first before climbing the steeper voltage curve. */
-   if (!presenting || c->req_khz >= g.dcs_off_khz) {
+   if (selected_khz >= g.dcs_off_khz || (!desktop && !presenting)) {
       c->req_all_cores = true;
-   } else if (paced_steady && c->req_khz <= g.min_khz) {
+   } else if (paced_steady && selected_khz <= g.min_khz) {
       if (c->util_ema >= 88.0 || loading >= 90)
          c->req_all_cores = true;
       else if (c->req_all_cores && c->hold_ticks == 0 && c->util_ema < 40.0)
@@ -972,11 +1241,12 @@ client_tick(struct client *c, int ged_loading, int block_pct, uint64_t now)
    } else {
       if (c->util_ema >= 55.0)
          c->req_all_cores = true;
-      else if (c->req_khz < g.dcs_off_khz * 85u / 100u && c->util_ema < 35.0)
+      else if ((selected_khz < g.dcs_off_khz * 85u / 100u ||
+                (desktop && !presenting)) && c->util_ema < 35.0)
          c->req_all_cores = false;
    }
 
-   c->req_ddr_hz = compute_client_ddr_hz(c, c->req_khz, loading, block_pct,
+   c->req_ddr_hz = compute_client_ddr_hz(c, selected_khz, loading, block_pct,
                                          paced_steady);
 }
 
@@ -1017,15 +1287,14 @@ aggregate_and_apply(bool force)
       return;
    }
 
-   /* Apply smooth ARM IPA thermal PID ceiling (except explicit MAX probe). */
-   if (!any_max && agg_khz > g.thermal_cap_khz)
-      agg_khz = g.thermal_cap_khz;
-
    uint32_t opp_idx = freq_to_opp(agg_khz);
-   bool dcs_enable = !all_cores && (agg_khz < g.dcs_off_khz);
+   if ((!any_max || g.last_temp_mc >= THERM_CRITICAL_MC) &&
+       opp_to_freq(opp_idx) > g.thermal_cap_khz)
+      opp_idx = freq_to_opp_floor(g.thermal_cap_khz);
+   bool dcs_enable = !all_cores && opp_to_freq(opp_idx) < g.dcs_off_khz;
    uint64_t ddr_hz = g.have_ddr ? agg_ddr_hz : 0;
 
-   if (force || !g.applied_active || opp_idx != g.cur_opp ||
+   if (force || !g.applied_active || g.retry_ged || opp_idx != g.cur_opp ||
        dcs_enable != g.cur_dcs_enable || ddr_hz != g.cur_ddr_hz) {
       apply_state(true, opp_idx, dcs_enable, ddr_hz, pid);
    }
@@ -1033,17 +1302,17 @@ aggregate_and_apply(bool force)
 
 /* ------------------------------------------------------------ guardian */
 
-static void
+static bool
 start_guardian(int listen_fd)
 {
    int p[2];
    if (pipe2(p, O_CLOEXEC) < 0)
-      return;
+      return false;
    pid_t pid = fork();
    if (pid < 0) {
       close(p[0]);
       close(p[1]);
-      return;
+      return false;
    }
    if (pid == 0) {
       close(listen_fd);
@@ -1058,24 +1327,14 @@ start_guardian(int listen_fd)
          n = read(p[0], &c, 1);
       } while (n < 0 && errno == EINTR);
       if (n <= 0 || c != 'q') {
-         /* Claim the abstract socket name before touching hardware so we never
-          * clobber a freshly respawned arbiter that already took ownership. */
-         int probe = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-         if (probe >= 0 &&
-             bind(probe, (struct sockaddr *)&g.sock_addr, g.sock_alen) < 0 &&
-             errno == EADDRINUSE) {
-            close(probe);
-            _exit(0);
-         }
          logmsg(LOG_WARNING, "arbiter died unexpectedly, restoring baseline");
          restore_baseline();
-         if (probe >= 0)
-            close(probe);
       }
       _exit(0);
    }
    close(p[0]);
    g.guardian_fd = p[1];
+   return true;
 }
 
 static void
@@ -1120,11 +1379,16 @@ read_client(struct client *c, uint64_t now)
          return false;
       if (n < 0)
          return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
-      bool ok_v2 = (size_t)n == sizeof(s) && s.size == sizeof(s) &&
-                   s.version == PANVK_POWER_VERSION;
+      bool has_busy = (size_t)n == sizeof(s) && s.size == sizeof(s) &&
+                      (s.version == 2u || s.version == PANVK_POWER_VERSION);
       bool ok_v1 = (size_t)n == v1_size && s.size == v1_size && s.version == 1u;
-      if (s.magic != PANVK_POWER_MAGIC || (!ok_v2 && !ok_v1))
+      if (s.magic != PANVK_POWER_MAGIC || (!has_busy && !ok_v1) ||
+          s.profile > PANVK_POWER_PROFILE_DESKTOP ||
+          (s.profile == PANVK_POWER_PROFILE_DESKTOP &&
+           s.version != PANVK_POWER_VERSION))
          return false;
+      if (s.frame_us_ema > 250000ull)
+         s.frame_us_ema = 0;
 
       if (!c->have_sample) {
          c->prev_submits = s.submits;
@@ -1139,7 +1403,7 @@ read_client(struct client *c, uint64_t now)
       } else {
          if (s.presents > c->last.presents)
             c->last_present_ms = now;
-         if (ok_v2 && s.gpu_wall_us > c->prev_gpu_wall_us) {
+         if (has_busy && s.gpu_wall_us > c->prev_gpu_wall_us) {
             uint64_t dw = s.gpu_wall_us - c->prev_gpu_wall_us;
             uint64_t db = s.gpu_busy_us >= c->prev_gpu_busy_us
                              ? (s.gpu_busy_us - c->prev_gpu_busy_us)
@@ -1147,16 +1411,15 @@ read_client(struct client *c, uint64_t now)
             if (db > dw)
                db = dw;
             if (dw >= 2000ull) {
-               c->client_loading = (int)((db * 100ull + dw / 2ull) / dw);
+               c->client_loading = (int)(100.0 * (double)db / (double)dw + 0.5);
                c->has_client_loading = true;
             }
             c->prev_gpu_busy_us = s.gpu_busy_us;
             c->prev_gpu_wall_us = s.gpu_wall_us;
          }
       }
-      c->profile = s.profile <= PANVK_POWER_PROFILE_MAX ? s.profile
-                                                         : PANVK_POWER_PROFILE_AUTO;
-      c->flags = s.flags;
+      c->profile = s.profile;
+      c->flags = s.profile == PANVK_POWER_PROFILE_DESKTOP ? 0 : s.flags;
       c->last = s;
       c->have_sample = true;
       c->fresh = true;
@@ -1217,8 +1480,19 @@ main(int argc, char **argv)
          close(fd);
    }
 
-   init_platform();
-   if (!g.have_ged_hal && !g.have_ddr)
+   if (!foreground) {
+      int devnull = open("/dev/null", O_RDWR);
+      if (devnull < 0)
+         return 1;
+      for (int i = 0; i < 3; i++) {
+         if (dup2(devnull, i) < 0)
+            return 1;
+      }
+      if (devnull > 2)
+         close(devnull);
+   }
+
+   if (!init_platform())
       return 1;
 
    int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -1236,7 +1510,7 @@ main(int argc, char **argv)
       (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
    if (bind(lfd, (struct sockaddr *)&g.sock_addr, g.sock_alen) < 0)
       return errno == EADDRINUSE ? 0 : 1;
-   if (listen(lfd, 16) < 0)
+   if (!acquire_hardware() || listen(lfd, 16) < 0)
       return 1;
 
    if (!foreground) {
@@ -1246,14 +1520,6 @@ main(int argc, char **argv)
       if (pid > 0)
          _exit(0);
       setsid();
-      int devnull = open("/dev/null", O_RDWR);
-      if (devnull >= 0) {
-         dup2(devnull, 0);
-         dup2(devnull, 1);
-         dup2(devnull, 2);
-         if (devnull > 2)
-            close(devnull);
-      }
    }
 
    openlog("panvk-kbase-powerd", LOG_PID | (foreground ? LOG_PERROR : 0),
@@ -1265,12 +1531,13 @@ main(int argc, char **argv)
    sigaction(SIGTERM, &sa, NULL);
    sigaction(SIGINT, &sa, NULL);
 
-   restore_baseline();
-   start_guardian(lfd);
+   if (!start_guardian(lfd))
+      return 1;
    logmsg(LOG_INFO,
-          "ready (opps=%u %u..%u MHz dcs_knee=%u MHz bal_cap=%u MHz ddr=%u pts max=%" PRIu64 " MHz)",
-          g.opp_count, g.min_khz / 1000u, g.max_khz / 1000u,
-          g.dcs_off_khz / 1000u, g.balanced_cap_khz / 1000u, g.ddr_count,
+          "ready (opp_source=%s opp_count=%u max_khz=%u min_khz=%u dcs_off_khz=%u desktop_cap_khz=%u balanced_cap_khz=%u ddr=%u pts max=%" PRIu64 " MHz)",
+          g.opp_source ? g.opp_source : "unknown", g.opp_count, g.max_khz,
+          g.min_khz, g.dcs_off_khz, g.desktop_cap_khz, g.balanced_cap_khz,
+          g.ddr_count,
           g.ddr_max_hz / 1000000ull);
 
    uint64_t last_tick = now_ms();
@@ -1330,7 +1597,8 @@ main(int argc, char **argv)
             accept_client(lfd);
       }
 
-      if (g.nclients > 0 && now - last_thermal >= THERMAL_TICK_MS) {
+      if (g.nclients > 0 &&
+          (!was_active || now - last_thermal >= THERMAL_TICK_MS)) {
          last_thermal = now;
          thermal_pid_tick(read_soc_temp_mc());
          changed = true;
@@ -1367,6 +1635,8 @@ main(int argc, char **argv)
 
    restore_baseline();
    stop_guardian();
+   close(g.hw_lock_fd);
+   g.hw_lock_fd = -1;
    logmsg(LOG_INFO, "exit");
    return 0;
 }

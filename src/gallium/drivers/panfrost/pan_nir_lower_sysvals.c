@@ -5,6 +5,7 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "pan_context.h"
+#include "pan_gs.h"
 
 struct ctx {
    unsigned arch;
@@ -39,6 +40,20 @@ static unsigned
 sysval_for_intrinsic(unsigned arch, nir_intrinsic_instr *intr, unsigned *offset)
 {
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_tess_level_outer_default:
+      return PAN_SYSVAL_TESS_OUTER_DEFAULT;
+   case nir_intrinsic_load_tess_level_inner_default:
+      return PAN_SYSVAL_TESS_INNER_DEFAULT;
+   case nir_intrinsic_load_push_constant:
+      switch (nir_intrinsic_base(intr)) {
+      case PAN_GS_SYSVAL_PARAMS_BASE:
+         return PAN_SYSVAL_GS_PARAMS;
+      case PAN_GS_SYSVAL_OUT_BUF_BASE:
+         return PAN_SYSVAL_GS_OUT_BUF;
+      default:
+         return ~0;
+      }
+
    case nir_intrinsic_load_ssbo_address:
       if (arch >= 9)
          return ~0;
@@ -176,6 +191,62 @@ remap_load_ubo(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
+struct fs_viewport_ctx {
+   bool lowered;
+   bool other_reader;
+};
+
+static bool
+lower_fs_viewport(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct fs_viewport_ctx *ctx = data;
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      return remap_load_ubo(b, intr);
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_VIEWPORT)
+         return false;
+      break;
+#ifdef nir_load_viewport_index
+   case nir_intrinsic_load_viewport_index:
+      break;
+#endif
+   default:
+      if (nir_is_input_load(intr) && nir_intrinsic_has_io_semantics(intr) &&
+          nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_VIEWPORT)
+         ctx->other_reader = true;
+      return false;
+   }
+
+   nir_def *vp = nir_load_ubo(b, 1, 32, nir_imm_int(b, PAN_UBO_SYSVALS),
+                              nir_imm_int(b, 16), .align_mul = 16,
+                              .range_base = 16, .range = 4);
+   nir_def_replace(&intr->def, nir_u2uN(b, vp, intr->def.bit_size));
+   ctx->lowered = true;
+   return true;
+}
+
+bool
+panfrost_nir_lower_fs_viewport(nir_shader *shader,
+                               struct panfrost_sysvals *sysvals)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+   struct fs_viewport_ctx ctx = {0};
+   bool progress = nir_shader_intrinsics_pass(
+      shader, lower_fs_viewport, nir_metadata_control_flow, &ctx);
+   if (!ctx.other_reader)
+      shader->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
+
+   sysvals->sysvals[0] = PAN_SYSVAL_BLEND_CONSTANTS;
+   sysvals->sysval_count = 1;
+   if (ctx.lowered)
+      sysvals->sysvals[sysvals->sysval_count++] = PAN_SYSVAL_ACTIVE_VIEWPORT;
+   return progress;
+}
+
 static bool
 lower(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -188,7 +259,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 
       if (intr->intrinsic == nir_intrinsic_load_ubo) {
-         return remap_load_ubo(b, intr);
+         return b->shader->info.stage != MESA_SHADER_FRAGMENT &&
+                remap_load_ubo(b, intr);
       }
 
       old = &intr->def;
@@ -217,11 +289,12 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    unsigned ubo_offset = (vec4_index * 16) + offset;
 
    b->cursor = nir_after_instr(instr);
+   unsigned size = old->num_components * old->bit_size / 8;
    nir_def *val = nir_load_ubo(
       b, old->num_components, old->bit_size, nir_imm_int(b, PAN_UBO_SYSVALS),
       nir_imm_int(b, ubo_offset), .align_mul = old->bit_size / 8,
-      .align_offset = 0, .range_base = offset, .range = old->bit_size / 8);
-   nir_def_rewrite_uses(old, val);
+      .align_offset = 0, .range_base = ubo_offset, .range = size);
+   nir_def_replace(old, val);
    return true;
 }
 
@@ -249,7 +322,8 @@ panfrost_nir_lower_sysvals(nir_shader *shader, unsigned arch,
       .sysval_to_id = _mesa_hash_table_u64_create(NULL),
    };
 
-   memset(sysvals, 0, sizeof(*sysvals));
+   if (shader->info.stage == MESA_SHADER_FRAGMENT && !sysvals->sysval_count)
+      panfrost_nir_lower_fs_viewport(shader, sysvals);
 
    /* If we don't have any UBOs, we need to insert an empty UBO0 to put the
     * sysval at UBO1 */
@@ -257,8 +331,14 @@ panfrost_nir_lower_sysvals(nir_shader *shader, unsigned arch,
 
    /* Reserve the first slot for blend constants, so that they can be accessed
     * from a fixed offset in the blend shader */
-   if (shader->info.stage == MESA_SHADER_FRAGMENT)
-      lookup_sysval(ctx.sysval_to_id, ctx.sysvals, PAN_SYSVAL_BLEND_CONSTANTS);
+   if (shader->info.stage == MESA_SHADER_FRAGMENT) {
+      assert(sysvals->sysvals[0] == PAN_SYSVAL_BLEND_CONSTANTS);
+      for (unsigned i = 0; i < sysvals->sysval_count; ++i)
+         _mesa_hash_table_u64_insert(ctx.sysval_to_id, sysvals->sysvals[i],
+                                     (void *)((uintptr_t)i + 1));
+   } else {
+      memset(sysvals, 0, sizeof(*sysvals));
+   }
 
    nir_shader_instructions_pass(
       shader, lower, nir_metadata_control_flow, &ctx);

@@ -134,6 +134,8 @@ int kbase_csf_queue_prepare(struct kbase_csf_queue *queue, const void *commands,
                             uint32_t size, uint64_t target);
 int kbase_csf_publish(struct kbase_csf_queue *const *queues, uint32_t count);
 int kbase_csf_submit(const struct kbase_csf_submit_entry *entries, uint32_t count);
+int kbase_csf_rekick_queues(struct kbase_csf_queue *const *queues, uint32_t count,
+                            const uint64_t *targets);
 int kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                    const uint64_t *targets, uint64_t abs_timeout_ns);
 

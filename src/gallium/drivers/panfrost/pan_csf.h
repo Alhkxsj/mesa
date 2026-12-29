@@ -99,6 +99,7 @@ struct panfrost_csf_batch {
    bool has_indirect;
    bool ir_fbds_emitted;
    bool has_lsc_writes;
+   bool compute_sb_active;
 };
 
 struct panfrost_csf_context {
@@ -155,6 +156,11 @@ int GENX(csf_init_batch)(struct panfrost_batch *batch);
 void GENX(csf_cleanup_batch)(struct panfrost_batch *batch);
 int GENX(csf_submit_batch)(struct panfrost_batch *batch);
 
+void GENX(csf_select_endpoint_sb)(struct panfrost_batch *batch,
+                                  enum panfrost_scoreboard_slot slot);
+void GENX(csf_emit_compute_to_compute_barrier)(struct panfrost_batch *batch);
+void GENX(csf_emit_compute_to_render_barrier)(struct panfrost_batch *batch);
+
 void GENX(csf_prepare_tiler)(struct panfrost_batch *batch,
                              struct pan_fb_info *fb);
 void GENX(csf_preload_fb)(struct panfrost_batch *batch, struct pan_fb_info *fb);
@@ -176,6 +182,11 @@ void GENX(csf_launch_draw_indirect)(struct panfrost_batch *batch,
                                     const struct pipe_draw_info *info,
                                     unsigned drawid_offset,
                                     const struct pipe_draw_indirect_info *indirect);
+void GENX(csf_launch_draw_indirect_addr)(struct panfrost_batch *batch,
+                                         const struct pipe_draw_info *info,
+                                         uint64_t indirect_gpu_addr,
+                                         uint64_t index_gpu_addr,
+                                         unsigned index_size);
 void GENX(csf_launch_draw_fullscreen)(struct panfrost_batch *batch,
                                       enum blitter_attrib_type type,
                                       const struct blitter_attrib *attrib);

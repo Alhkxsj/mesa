@@ -2016,6 +2016,9 @@ impl LabelAllocator {
 pub struct BasicBlock {
     pub label: Label,
     pub instrs: Vec<Instr>,
+
+    /// Loop depth gathered right after NIR translation to avoid CFG rewrites
+    pub loop_depth: u32,
 }
 
 impl BasicBlock {

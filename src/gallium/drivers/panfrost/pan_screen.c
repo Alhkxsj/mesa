@@ -32,6 +32,7 @@
 #include "pan_afrc.h"
 #include "pan_bo.h"
 #include "pan_fence.h"
+#include "pan_gs.h"
 #include "pan_public.h"
 #include "pan_resource.h"
 #include "pan_screen.h"
@@ -52,6 +53,7 @@ static const struct debug_named_value panfrost_debug_options[] = {
    {"sync",       PAN_DBG_SYNC,       "Wait for each job's completion and abort on GPU faults"},
    {"nofp16",     PAN_DBG_NOFP16,     "Disable 16-bit support"},
    {"gl3",        PAN_DBG_GL3,        "Enable experimental GL 3.x implementation, up to 3.3"},
+   {"nogl3",      PAN_DBG_NO_GL3,     "Disable default GL 3.x on Valhall kbase CSF"},
    {"noafbc",     PAN_DBG_NO_AFBC,    "Disable AFBC support"},
    {"nocrc",      PAN_DBG_NO_CRC,     "Disable transaction elimination"},
    {"linear",     PAN_DBG_LINEAR,     "Force linear textures"},
@@ -553,6 +555,14 @@ panfrost_get_dmabuf_modifier_planes(struct pipe_screen *pscreen, uint64_t modifi
    return planes;
 }
 
+static bool
+panfrost_has_gl3(struct panfrost_device *dev)
+{
+   return ((dev->arch >= 10 && panfrost_is_kbase(dev)) ||
+           (dev->debug & PAN_DBG_GL3)) &&
+          !(dev->debug & PAN_DBG_NO_GL3);
+}
+
 static void
 panfrost_init_shader_caps(struct panfrost_screen *screen)
 {
@@ -567,6 +577,12 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       case MESA_SHADER_VERTEX:
       case MESA_SHADER_FRAGMENT:
       case MESA_SHADER_COMPUTE:
+         break;
+      case MESA_SHADER_TESS_CTRL:
+      case MESA_SHADER_TESS_EVAL:
+      case MESA_SHADER_GEOMETRY:
+         if (dev->arch < 10 || !panfrost_has_gl3(dev))
+            continue;
          break;
       default:
          continue;
@@ -693,7 +709,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
 
    /* Our GL 3.x implementation is WIP */
-   bool is_gl3 = dev->debug & PAN_DBG_GL3;
+   bool is_gl3 = panfrost_has_gl3(dev);
 
    unsigned max_tib_size =
       pan_query_tib_size(dev->model);
@@ -788,7 +804,8 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->max_texture_array_layers = 2048;
 
    caps->glsl_feature_level =
-   caps->glsl_feature_level_compatibility = is_gl3 ? 330 : 140;
+   caps->glsl_feature_level_compatibility =
+      (dev->arch >= 10 && is_gl3) ? 460 : (is_gl3 ? 330 : 140);
    caps->essl_feature_level = dev->arch >= 6 ? 320 : 310;
 
    caps->constant_buffer_offset_alignment = 16;
@@ -927,6 +944,20 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
       modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
    }
 
+   if (dev->arch >= 10 && is_gl3) {
+      caps->max_shader_patch_varyings = 32;
+      modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+      caps->max_gs_invocations = 32;
+      caps->max_geometry_output_vertices = 256;
+      caps->max_geometry_total_output_components = 1024;
+      caps->max_vertex_streams = PAN_GS_MAX_XFB_STREAMS;
+      caps->max_viewports = PIPE_MAX_VIEWPORTS;
+      modes |= BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+   }
+
    caps->supported_prim_modes =
    caps->supported_prim_modes_with_restart = modes;
 
@@ -967,12 +998,33 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->prefer_persp = true;
 }
 
+void
+panfrost_gs_destroy_screen_helpers(struct panfrost_screen *screen)
+{
+   struct panfrost_gs_internal_cs *helpers[] = {
+      screen->gs_prep, screen->tess_gs_link,
+      screen->gs_compact, screen->gs_compact_flat,
+      screen->gs_xfb_prep, screen->gs_xfb_copy,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(helpers); ++i) {
+      if (!helpers[i])
+         continue;
+
+      panfrost_bo_unreference(helpers[i]->bin_bo);
+      panfrost_bo_unreference(helpers[i]->spd_bo);
+      FREE(helpers[i]);
+   }
+}
+
 static void
 panfrost_destroy_screen(struct pipe_screen *pscreen)
 {
    struct panfrost_device *dev = pan_device(pscreen);
    struct panfrost_screen *screen = pan_screen(pscreen);
 
+   panfrost_gs_destroy_screen_helpers(screen);
+   simple_mtx_destroy(&screen->gs_helper_lock);
    panfrost_resource_screen_destroy(pscreen);
    panfrost_pool_cleanup(&screen->mempools.bin);
    panfrost_pool_cleanup(&screen->mempools.desc);
@@ -1072,6 +1124,8 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
       ralloc_free(screen);
       return NULL;
    }
+
+   simple_mtx_init(&screen->gs_helper_lock, mtx_plain);
 
    if (dev->debug & PAN_DBG_NO_AFBC)
       dev->has_afbc = false;

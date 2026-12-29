@@ -163,9 +163,9 @@ struct panfrost_context {
    struct panfrost_streamout streamout;
 
    bool active_queries;
-   uint64_t prims_generated;
-   uint64_t tf_prims_generated;
-   uint64_t tf_overflow_count;
+   uint64_t prims_generated[4];
+   uint64_t tf_prims_generated[4];
+   uint64_t tf_overflow_count[4];
    uint64_t draw_calls;
    struct panfrost_query *occlusion_query;
 
@@ -177,6 +177,12 @@ struct panfrost_context {
    unsigned base_vertex;
    unsigned base_instance;
    enum mesa_prim active_prim;
+   struct {
+      struct panfrost_bo *buffer, *state;
+   } poly_heap;
+   uint8_t patch_vertices;
+   float default_outer_level[4];
+   float default_inner_level[2];
 
    /* If instancing is enabled, vertex count padded for instance; if
     * it is disabled, just equal to plain vertex count */
@@ -188,6 +194,13 @@ struct panfrost_context {
 
    struct panfrost_uncompiled_shader *uncompiled[MESA_SHADER_STAGES];
    struct panfrost_compiled_shader *prog[MESA_SHADER_STAGES];
+
+   uint64_t gs_params_gpu;
+   uint64_t gs_out_buf_gpu;
+   struct panfrost_compiled_shader *active_rast_vs;
+   struct panfrost_bo *gs_xfb_counters_bo;
+   struct panfrost_bo *gs_query_counters_bo;
+   bool gs_query_dirty;
 
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    uint32_t vb_mask;
@@ -225,8 +238,9 @@ struct panfrost_context {
     */
    bool valhall_has_blend_shader;
 
-   struct pipe_viewport_state pipe_viewport;
-   struct pipe_scissor_state scissor;
+   unsigned active_viewport;
+   struct pipe_viewport_state pipe_viewport[PIPE_MAX_VIEWPORTS];
+   struct pipe_scissor_state scissor[PIPE_MAX_VIEWPORTS];
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -313,7 +327,7 @@ struct pan_linkage {
 /* Define some common types. We start at one for easy indexing of hash
  * tables internal to the compiler */
 
-enum {
+enum pan_sysval_type {
    PAN_SYSVAL_VIEWPORT_SCALE = 1,
    PAN_SYSVAL_VIEWPORT_OFFSET = 2,
    PAN_SYSVAL_TEXTURE_SIZE = 3,
@@ -333,6 +347,11 @@ enum {
    PAN_SYSVAL_NUM_VERTICES = 18,
    PAN_SYSVAL_PRINTF_BUFFER = 19,
    PAN_SYSVAL_IMAGE_SAMPLES = 20,
+   PAN_SYSVAL_GS_PARAMS = 21,
+   PAN_SYSVAL_GS_OUT_BUF = 22,
+   PAN_SYSVAL_ACTIVE_VIEWPORT = 23,
+   PAN_SYSVAL_TESS_OUTER_DEFAULT,
+   PAN_SYSVAL_TESS_INNER_DEFAULT,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
@@ -414,9 +433,16 @@ struct panfrost_vs_key {
    uint32_t noperspective_varyings;
 };
 
+struct panfrost_gs_key {
+   uint64_t vs_outputs_mask;
+   uint32_t rast_stream;
+   bool multiview;
+};
+
 struct panfrost_shader_key {
    union {
       struct panfrost_vs_key vs;
+      struct panfrost_gs_key gs;
       struct panfrost_fs_key fs;
    };
 };
@@ -469,6 +495,11 @@ struct panfrost_uncompiled_shader {
 
    /* Compiled transform feedback program, if one is required */
    struct panfrost_compiled_shader *xfb;
+
+   struct panfrost_compiled_shader *vs_gs_in;
+   uint64_t vs_gs_outputs_mask;
+   struct panfrost_gs_compiled *gs_compiled;
+   struct panfrost_tcs_compiled *tcs_compiled;
 
    /* On fragments shaders, bit mask of varyings using noprespective
     * interpolation, starting at VARYING_SLOT_VAR0 */
@@ -533,6 +564,9 @@ void panfrost_disk_cache_init(struct panfrost_screen *screen);
 
 bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
 
+bool panfrost_nir_lower_fs_viewport(nir_shader *s,
+                                    struct panfrost_sysvals *sysvals);
+
 bool panfrost_nir_lower_sysvals(nir_shader *s, unsigned arch,
                                 struct panfrost_sysvals *sysvals);
 
@@ -566,6 +600,16 @@ static inline struct panfrost_context *
 pan_context(struct pipe_context *pcontext)
 {
    return (struct panfrost_context *)pcontext;
+}
+
+static inline enum mesa_shader_stage
+panfrost_last_geom_stage(const struct panfrost_context *ctx)
+{
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY])
+      return MESA_SHADER_GEOMETRY;
+   if (ctx->uncompiled[MESA_SHADER_TESS_EVAL])
+      return MESA_SHADER_TESS_EVAL;
+   return MESA_SHADER_VERTEX;
 }
 
 static inline struct panfrost_streamout_target *
@@ -609,6 +653,16 @@ uint64_t panfrost_vertex_buffer_address(struct panfrost_context *ctx,
                                         unsigned i);
 
 void panfrost_shader_context_init(struct pipe_context *pctx);
+
+static inline void
+panfrost_set_active_viewport(struct panfrost_context *ctx, unsigned slot)
+{
+   if (slot >= PIPE_MAX_VIEWPORTS || ctx->active_viewport == slot)
+      return;
+
+   ctx->active_viewport = slot;
+   ctx->dirty |= PAN_DIRTY_VIEWPORT | PAN_DIRTY_SCISSOR;
+}
 
 static inline void
 panfrost_dirty_state_all(struct panfrost_context *ctx)

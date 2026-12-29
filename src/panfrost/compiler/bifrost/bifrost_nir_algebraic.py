@@ -32,7 +32,7 @@ algebraic_late = [
 
     # Fuse Mali-specific clamps
     (('fmin', ('fmax', a, -1.0), 1.0), ('fsat_signed', a)),
-    (('fmax', ('fmin', a, 1.0), -1.0), ('fsat_signed', a)),
+    (('fmax', ('fmin(nnan)', a, 1.0), -1.0), ('fsat_signed', a)),
     (('fmax', a, 0.0), ('fclamp_pos', a)),
 
     (('bcsel_pan', 'b@32', ('iadd', 'a@32', 1), a), ('iadd', a, ('b2i32', b))),
@@ -150,6 +150,8 @@ SHIFTS = [
     ('ishl', 'lshift'),
     ('ushr', 'rshift'),
     ('ishr', 'arshift'),
+    ('urol', 'lrot'),
+    ('uror', 'rrot'),
 ]
 
 for (ns, ps), lop in itertools.product(SHIFTS, LOPS):
@@ -213,19 +215,6 @@ algebraic_late += [
     (('~fpow', a, 5.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
     (('~fpow', a, 6.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
 ]
-
-# Returns fmul chain tuple for k-th power of 2.
-def expand_fpow(x, k):
-    if k == 0:
-        return x
-    inner = expand_fpow(x, k - 1)
-    return ('fmul', inner, inner)
-
-# Lowers fpows when the exponent is a power of 2 between 8 and 64.
-for k in range(3, 7):
-    algebraic_late += [
-        (('~fpow', a, float(1 << k)), expand_fpow('a', k))
-    ]
 
 # We don't have hardware fpow so we need to lower it.  However, the way we
 # implement 32-bit fexp makes it so we can do better than this for 32-bit

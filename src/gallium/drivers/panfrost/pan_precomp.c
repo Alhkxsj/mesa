@@ -188,30 +188,45 @@ panfrost_precomp_cache_get(struct panfrost_precomp_cache *cache,
 static uint64_t
 emit_tls(struct panfrost_batch *batch,
          const struct panfrost_precomp_shader *shader,
-         const struct pan_compute_dim *dim)
+         const struct pan_compute_dim *dim, bool dynamic_count)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_device *dev = pan_device(ctx->base.screen);
    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, LOCAL_STORAGE);
+   if (!t.cpu)
+      return 0;
 
    struct pan_tls_info info = {
       .tls.size = shader->info.tls_size,
       .wls.size = shader->info.wls_size,
-      .wls.instances = pan_calc_wls_instances(&shader->local_size,
-                                              &dev->kmod.dev->props, dim),
    };
 
    if (info.tls.size) {
       struct panfrost_bo *bo = panfrost_batch_get_scratchpad(
          batch, info.tls.size, dev->thread_tls_alloc, dev->core_id_range);
+      if (!bo)
+         return 0;
+
       info.tls.ptr = bo->ptr.gpu;
    }
 
    if (info.wls.size) {
+      info.wls.instances = pan_calc_wls_instances(
+         &shader->local_size, &dev->kmod.dev->props,
+         dynamic_count ? NULL : dim);
       unsigned size = pan_calc_total_wls_size(info.wls.size, info.wls.instances,
                                               dev->core_id_range);
 
-      struct panfrost_bo *bo = panfrost_batch_get_shared_memory(batch, size, 1);
+      struct panfrost_bo *bo;
+      if (dynamic_count)
+         bo = panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
+                                        MESA_SHADER_COMPUTE,
+                                        "Workgroup shared memory");
+      else
+         bo = panfrost_batch_get_shared_memory(batch, size, 1);
+
+      if (!bo)
+         return 0;
 
       info.wls.ptr = bo->ptr.gpu;
    }
@@ -221,6 +236,31 @@ emit_tls(struct panfrost_batch *batch,
    return t.gpu;
 }
 
+#if PAN_ARCH >= 10
+static void
+emit_num_workgroups(struct cs_builder *b, uint64_t push_uniforms, uint8_t mask)
+{
+   if (!mask)
+      return;
+
+   const unsigned offsets[] = {
+      offsetof(struct bifrost_precompiled_kernel_sysvals, num_workgroups.x),
+      offsetof(struct bifrost_precompiled_kernel_sysvals, num_workgroups.y),
+      offsetof(struct bifrost_precompiled_kernel_sysvals, num_workgroups.z),
+   };
+   struct cs_index grid_xyz = cs_sr_reg_tuple(b, COMPUTE, JOB_SIZE_X, 3);
+   struct cs_index fau_addr = cs_reg64(b, 64);
+
+   cs_move64_to(b, fau_addr,
+                push_uniforms + BIFROST_PRECOMPILED_KERNEL_SYSVALS_OFFSET);
+   for (unsigned i = 0; i < ARRAY_SIZE(offsets); ++i) {
+      if (mask & BITFIELD_BIT(i))
+         cs_store32(b, cs_extract32(b, grid_xyz, i), fau_addr, offsets[i]);
+   }
+   cs_flush_stores(b);
+}
+#endif
+
 void
 GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
                               struct panlib_precomp_grid grid,
@@ -229,6 +269,10 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
                               size_t data_size)
 {
    assert(PAN_ARCH >= 6 && "Midgard isn't supported on launch_precomp");
+#if PAN_ARCH >= 10
+   assert(!(barrier & PANLIB_BARRIER_CSF_SYNC) &&
+          "Gallium does not signal a syncobj per dispatch");
+#endif
 
    struct panfrost_context *ctx = batch->ctx;
    struct pipe_context *gallium = (struct pipe_context *)ctx;
@@ -246,8 +290,11 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
    struct pan_compute_dim dim = {.x = grid.count[0],
                                  .y = grid.count[1],
                                  .z = grid.count[2]};
-   uint64_t tsd = emit_tls(batch, shader, &dim);
+   const bool dynamic_count = PAN_ARCH >= 10 && grid.csf.dynamic_count;
+   uint64_t tsd = emit_tls(batch, shader, &dim, dynamic_count);
    assert(tsd);
+   if (!tsd)
+      return;
 
    struct bifrost_precompiled_kernel_sysvals sysvals;
    sysvals.num_workgroups.x = grid.count[0];
@@ -316,6 +363,7 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
                   &job, false);
 #else
    struct cs_builder *b = batch->csf.cs.builder;
+   batch->csf.has_lsc_writes = true;
 
    /* No resource table */
    cs_move64_to(b, cs_sr_reg64(b, COMPUTE, SRT_0), 0);
@@ -346,44 +394,56 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Y), 0);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Z), 0);
 
-   /* Job size */
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), grid.count[0]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), grid.count[1]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), grid.count[2]);
-
-   unsigned threads_per_wg =
-      shader->local_size.x * shader->local_size.y * shader->local_size.z;
-   unsigned max_thread_cnt = pan_compute_max_threads_per_core(
-      &dev->kmod.dev->props, shader->info.work_reg_count);
-
-   /* Pick the task_axis and task_increment to maximize thread utilization. */
    unsigned task_axis = MALI_TASK_AXIS_X;
-   unsigned threads_per_task = threads_per_wg;
    unsigned task_increment = 0;
 
-   for (unsigned i = 0; i < 3; i++) {
-      if (threads_per_task * grid.count[i] >= max_thread_cnt) {
-         /* We reached out thread limit, stop at the current axis and
-          * calculate the increment so it doesn't exceed the per-core
-          * thread capacity.
-          */
-         task_increment = max_thread_cnt / threads_per_task;
-         break;
-      } else if (task_axis == MALI_TASK_AXIS_Z) {
-         /* We reached the Z axis, and there's still room to stuff more
-          * threads. Pick the current axis grid size as our increment
-          * as there's no point using something bigger.
-          */
-         task_increment = grid.count[i];
-         break;
-      }
+   if (dynamic_count) {
+      emit_num_workgroups(b, push_uniforms.gpu,
+                          shader->info.cs.precomp_num_workgroups_mask);
+      task_increment = pan_calc_workgroups_per_task(&shader->local_size,
+                                                    &dev->kmod.dev->props);
+   } else {
+      /* Job size */
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), grid.count[0]);
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), grid.count[1]);
+      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), grid.count[2]);
 
-      threads_per_task *= grid.count[i];
-      task_axis++;
+      unsigned threads_per_wg =
+         shader->local_size.x * shader->local_size.y * shader->local_size.z;
+      unsigned max_thread_cnt = pan_compute_max_threads_per_core(
+         &dev->kmod.dev->props, shader->info.work_reg_count);
+
+      /* Pick the task_axis and task_increment to maximize thread utilization. */
+      unsigned threads_per_task = threads_per_wg;
+
+      for (unsigned i = 0; i < 3; i++) {
+         if (threads_per_task * grid.count[i] >= max_thread_cnt) {
+            /* We reached out thread limit, stop at the current axis and
+             * calculate the increment so it doesn't exceed the per-core
+             * thread capacity.
+             */
+            task_increment = max_thread_cnt / threads_per_task;
+            break;
+         } else if (task_axis == MALI_TASK_AXIS_Z) {
+            /* We reached the Z axis, and there's still room to stuff more
+             * threads. Pick the current axis grid size as our increment
+             * as there's no point using something bigger.
+             */
+            task_increment = grid.count[i];
+            break;
+         }
+
+         threads_per_task *= grid.count[i];
+         task_axis++;
+      }
    }
 
    assert(task_axis <= MALI_TASK_AXIS_Z);
    assert(task_increment > 0);
+   GENX(csf_select_endpoint_sb)(batch, PANFROST_SB_COMPUTE);
    cs_run_compute(b, task_increment, task_axis, cs_shader_res_sel(0, 0, 0, 0));
+
+   if (barrier & PANLIB_BARRIER_CSF_WAIT)
+      cs_wait_slot(b, PANFROST_SB_COMPUTE);
 #endif
 }

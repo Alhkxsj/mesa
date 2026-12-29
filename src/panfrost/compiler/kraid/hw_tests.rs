@@ -359,6 +359,7 @@ impl<'a> TestShaderBuilder<'a> {
         let start_block = BasicBlock {
             label: label_alloc.alloc(),
             instrs: b.into_vec(),
+            loop_depth: 0,
         };
 
         TestShaderBuilder {
@@ -533,6 +534,7 @@ impl<'a> RawTestShaderBuilder<'a> {
         let start_block = BasicBlock {
             label: label_alloc.alloc(),
             instrs: b.into_vec(),
+            loop_depth: 0,
         };
 
         // Some high defaults, shaders will override this if necessary

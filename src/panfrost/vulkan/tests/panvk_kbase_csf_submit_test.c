@@ -155,6 +155,8 @@ check_unsubmitted(struct vk_sync *const *signals, uint32_t count,
 int
 main(void)
 {
+   /* Disable completion pooling so calloc() fault injection hits every site. */
+   setenv("PANVK_KBASE_COMPLETION_POOL", "0", 1);
    struct kbase_csf_queue a = {
       .refs = 1, .seqno_va = 0x1000, .published = 3,
    };

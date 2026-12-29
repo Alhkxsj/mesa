@@ -22,12 +22,13 @@
 #define PANVK_POWER_SOCKET_NAME "panvk-kbase-powerd"
 
 #define PANVK_POWER_MAGIC   0x50574b50u /* "PKWP" */
-#define PANVK_POWER_VERSION 2u
+#define PANVK_POWER_VERSION 3u
 
 enum panvk_power_profile {
    PANVK_POWER_PROFILE_AUTO = 0,     /* continuous adaptive full OPP range */
    PANVK_POWER_PROFILE_BALANCED = 1, /* continuous adaptive, Energy-Model knee cap */
    PANVK_POWER_PROFILE_MAX = 2,      /* lock peak OPP + max DDR while active */
+   PANVK_POWER_PROFILE_DESKTOP = 3,
 };
 
 enum panvk_power_flags {

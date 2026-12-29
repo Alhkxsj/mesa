@@ -4,6 +4,7 @@
 pub extern crate mesa_util;
 
 mod builder;
+mod census;
 mod compile;
 mod data_type;
 #[cfg(kraid_disasm)]
@@ -61,6 +62,11 @@ mod debug {
             const PRINT_RAW_CONST = 1 << 4;
             const STATS = 1 << 5;
             const NO_VAR_TEX = 1 << 6;
+            const CENSUS = 1 << 7;
+            const PRESSURE = 1 << 8;
+            const SCHEDULE_STATS = 1 << 9;
+            const NO_CMP_FUSE = 1 << 10;
+            const NO_LITERAL_REUSE = 1 << 11;
         }
     }
 
@@ -80,6 +86,12 @@ mod debug {
                 "print-raw-constants" => flags |= DebugFlags::PRINT_RAW_CONST,
                 "stats" => flags |= DebugFlags::STATS,
                 "no-var-tex" => flags |= DebugFlags::NO_VAR_TEX,
+                "census" => flags |= DebugFlags::CENSUS,
+                "pressure" => flags |= DebugFlags::PRESSURE,
+                "schedule-stats" => flags |= DebugFlags::SCHEDULE_STATS,
+                "no-cmp-fuse" => flags |= DebugFlags::NO_CMP_FUSE,
+                "no-literal-reuse" => flags |= DebugFlags::NO_LITERAL_REUSE,
+                "" => {}
                 unk => eprintln!("Unknown {debug_var} flag \"{}\"", unk),
             }
         }

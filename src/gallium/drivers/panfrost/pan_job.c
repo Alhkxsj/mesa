@@ -442,6 +442,17 @@ panfrost_batch_create_bo(struct panfrost_batch *batch, size_t size,
 }
 
 struct panfrost_bo *
+panfrost_batch_alloc_transient_bo(struct panfrost_batch *batch, size_t size,
+                                  uint32_t flags, const char *label)
+{
+   if (!batch || !size || size > SIZE_MAX / 2)
+      return NULL;
+
+   return panfrost_batch_create_bo(batch, size, flags, MESA_SHADER_GEOMETRY,
+                                   label);
+}
+
+struct panfrost_bo *
 panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
                               unsigned size_per_thread,
                               unsigned thread_tls_alloc, unsigned core_id_range)
@@ -449,9 +460,7 @@ panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
    unsigned size = pan_get_total_stack_size(size_per_thread, thread_tls_alloc,
                                             core_id_range);
 
-   if (batch->scratchpad) {
-      assert(panfrost_bo_size(batch->scratchpad) >= size);
-   } else {
+   if (!batch->scratchpad || panfrost_bo_size(batch->scratchpad) < size) {
       batch->scratchpad =
          panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
                                   MESA_SHADER_VERTEX, "Thread local storage");
@@ -467,9 +476,7 @@ struct panfrost_bo *
 panfrost_batch_get_shared_memory(struct panfrost_batch *batch, unsigned size,
                                  unsigned workgroup_count)
 {
-   if (batch->shared_memory) {
-      assert(panfrost_bo_size(batch->shared_memory) >= size);
-   } else {
+   if (!batch->shared_memory || panfrost_bo_size(batch->shared_memory) < size) {
       batch->shared_memory = panfrost_batch_create_bo(
          batch, size, PAN_BO_INVISIBLE, MESA_SHADER_VERTEX,
          "Workgroup shared memory");
@@ -969,6 +976,12 @@ panfrost_batch_skip_rasterization(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
+
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY]) {
+      return (rast->rasterizer_discard || batch->scissor_culls_everything ||
+              (!batch->rsd[MESA_SHADER_VERTEX] &&
+               !batch->rsd[MESA_SHADER_GEOMETRY]));
+   }
 
    return (rast->rasterizer_discard || batch->scissor_culls_everything ||
            !batch->rsd[MESA_SHADER_VERTEX]);
