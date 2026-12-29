@@ -27,6 +27,19 @@ panlib_align16(uint32_t v)
    return (v + 15u) & ~15u;
 }
 
+static inline bool
+panlib_tess_heap_fits(global const struct poly_heap *heap, uint64_t bytes)
+{
+   return (uint64_t)heap->bottom + bytes < heap->size;
+}
+
+static inline void
+panlib_tess_zero_dispatch(uint64_t addr)
+{
+   global uint32_t *grid = (global uint32_t *)(uintptr_t)addr;
+   grid[0] = grid[1] = grid[2] = 0;
+}
+
 KERNEL(1)
 panlib_tess_prep(uint64_t args_addr)
 {
@@ -85,6 +98,8 @@ panlib_tess_prep(uint64_t args_addr)
    if (a->restart_enable && a->is_indexed && vcnt > 0u && orig_ib_addr && orig_idx_sz) {
       uint32_t restart_val =
          orig_idx_sz == 1u ? 0xffu : (orig_idx_sz == 2u ? 0xffffu : 0xffffffffu);
+      if (!panlib_tess_heap_fits(p->poly.heap, (uint64_t)vcnt * 4u + 31u))
+         goto overflow;
       uint32_t ib_bytes = panlib_align16(max(vcnt * 4u, 16u));
       global uint32_t *dst_ib =
          (global uint32_t *)poly_heap_alloc(p->poly.heap, ib_bytes, 16);
@@ -121,8 +136,15 @@ panlib_tess_prep(uint64_t args_addr)
       vsp32[7] = max(eff_vcnt * 4u, 4u);
    }
 
-   uint32_t unrolled_patches = in_patches * icnt;
-   uint32_t total_vs_verts = eff_vcnt * icnt;
+   uint64_t patches = (uint64_t)in_patches * icnt;
+   uint64_t vertices = (uint64_t)eff_vcnt * icnt;
+   if (patches > (1u << 19) || vertices > p->poly.heap->size / 16u ||
+       !panlib_tess_heap_fits(p->poly.heap,
+          vertices * p->vs_out_stride_B +
+          patches * (p->poly.tcs_stride_el * 4u + 8u) + 80u))
+      goto overflow;
+   uint32_t unrolled_patches = patches;
+   uint32_t total_vs_verts = vertices;
 
    uint32_t vs_out_bytes =
       panlib_align16(max(total_vs_verts * p->vs_out_stride_B, 16u));
@@ -187,6 +209,14 @@ panlib_tess_prep(uint64_t args_addr)
    panlib_tess_stat_add64(a->stat_ia_prims_addr, (uint64_t)unrolled_patches);
    panlib_tess_stat_add64(a->stat_vs_inv_addr, (uint64_t)total_vs_verts);
    panlib_tess_stat_add64(a->stat_tcs_patches_addr, (uint64_t)unrolled_patches);
+   return;
+
+overflow:
+   p->poly.nr_patches = 0;
+   p->total_indices = 0;
+   panlib_tess_zero_dispatch(a->out_vs_disp_addr);
+   panlib_tess_zero_dispatch(a->out_tcs_disp_addr);
+   panlib_tess_zero_dispatch(a->out_tess_disp_addr);
 }
 
 static inline void
@@ -282,19 +312,31 @@ panlib_tess_prefix_sum(uint64_t args_addr)
       uint val = buf[i];
       uint2 sums = panlib_wg_scan_inclusive_add16(val, scratch);
       buf[i] = count + sums.x;
-      count += sums.y;
+      count = min(count + sums.y, p->poly.heap->size);
    }
 
    uint val = (tid < rem) ? buf[i] : 0u;
-   uint scan = panlib_wg_scan_inclusive_add16(val, scratch).x;
+   uint2 tail = panlib_wg_scan_inclusive_add16(val, scratch);
    if (tid < rem)
-      buf[i] = count + scan;
+      buf[i] = count + tail.x;
 
-   barrier(CLK_LOCAL_MEM_FENCE);
    if (tid != 0u)
       return;
 
-   uint total = len > 0u ? buf[len - 1u] : 0u;
+   uint total = count + tail.y;
+   uint64_t point_bytes = (uint64_t)total * sizeof(struct poly_tess_point) +
+                          (uint64_t)len * 16u;
+   uint64_t output_bytes = (uint64_t)total * (4u + p->tes_out_stride_B);
+   if (!total || !panlib_tess_heap_fits(p->poly.heap,
+                                         point_bytes + output_bytes + 64u)) {
+      p->poly.nr_patches = 0;
+      p->total_indices = 0;
+      global uint32_t *draw = p->poly.out_draws;
+      draw[0] = draw[1] = draw[2] = draw[3] = draw[4] = 0;
+      if (a->out_tes_disp_addr)
+         panlib_tess_zero_dispatch(a->out_tes_disp_addr);
+      return;
+   }
    p->total_indices = total;
 
    uint size_B = panlib_align16(max(total * 4u, 16u));
@@ -382,6 +424,10 @@ panlib_tess_xfb_prep(uint64_t args_addr)
 
    /* Allocate trivial identity index buffer [0..total_verts-1] from poly_heap */
    uint32_t vidx_bytes = panlib_align16(max(total_verts * 4u, 16u));
+   if (!panlib_tess_heap_fits(p->poly.heap, vidx_bytes + 16u)) {
+      panlib_tess_zero_dispatch(a->out_dispatch_addr);
+      return;
+   }
    global uint32_t *vidx =
       (global uint32_t *)poly_heap_alloc(p->poly.heap, vidx_bytes, 16u);
    for (uint32_t i = 0; i < total_verts; i++)
@@ -427,6 +473,11 @@ panlib_tess_compact(uint64_t args_addr)
    uint32_t final_vpp = (a->poly_mode == 1u) ? 6u : out_vpp;
    uint32_t max_indices = num_prims * final_vpp;
    uint32_t ib_bytes = panlib_align16(max(max_indices * 4u, 16u));
+   if (!panlib_tess_heap_fits(p->poly.heap, ib_bytes + 16u)) {
+      global uint32_t *draw = (global uint32_t *)(uintptr_t)a->out_indirect_addr;
+      draw[0] = draw[1] = draw[2] = draw[3] = draw[4] = 0;
+      return;
+   }
    uint32_t alloc_B = poly_heap_alloc_offs(p->poly.heap, ib_bytes, 16u);
    global uint32_t *out_ib =
       (global uint32_t *)(((uintptr_t)p->poly.heap->base) + alloc_B);
@@ -488,9 +539,9 @@ panlib_tess_compact(uint64_t args_addr)
       }
 
       if (keep) {
-         uint32_t r0 = src_ib[i0];
-         uint32_t r1 = (out_vpp >= 2u) ? src_ib[i1] : r0;
-         uint32_t r2 = (out_vpp >= 3u) ? src_ib[i2] : r0;
+         uint32_t r0 = a->dense_indices ? i0 : src_ib[i0];
+         uint32_t r1 = a->dense_indices ? i1 : src_ib[i1];
+         uint32_t r2 = a->dense_indices ? i2 : src_ib[i2];
          if (a->poly_mode == 1u) {
             out_ib[oc++] = r0; out_ib[oc++] = r1;
             out_ib[oc++] = r1; out_ib[oc++] = r2;
