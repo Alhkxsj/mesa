@@ -174,6 +174,9 @@ struct panfrost_context {
    unsigned xfb_max_verts;
    unsigned instance_count;
    unsigned offset_start;
+   uint64_t xfb_index_buf;
+   uint32_t xfb_index_size;
+   int32_t xfb_index_bias;
    unsigned base_vertex;
    unsigned base_instance;
    enum mesa_prim active_prim;
@@ -352,6 +355,7 @@ enum pan_sysval_type {
    PAN_SYSVAL_ACTIVE_VIEWPORT = 23,
    PAN_SYSVAL_TESS_OUTER_DEFAULT,
    PAN_SYSVAL_TESS_INNER_DEFAULT,
+   PAN_SYSVAL_XFB_INDEX,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \

@@ -233,6 +233,102 @@ panfrost_nir_lower_cull_distance_fs(nir_shader *s, uint8_t nr_distances)
 }
 
 static bool
+panfrost_nir_lower_xfb_indexed_inputs(nir_shader *s, struct panfrost_sysvals *sv)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   bool has_load_attr = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_attr_pan) {
+            has_load_attr = true;
+            break;
+         }
+      }
+      if (has_load_attr)
+         break;
+   }
+   if (!has_load_attr)
+      return false;
+
+   int id = -1;
+   for (unsigned i = 0; i < sv->sysval_count; i++) {
+      if (sv->sysvals[i] == PAN_SYSVAL_XFB_INDEX) {
+         id = (int)i;
+         break;
+      }
+   }
+   if (id < 0) {
+      assert(sv->sysval_count < MAX_SYSVAL_COUNT);
+      id = (int)sv->sysval_count++;
+      sv->sysvals[id] = PAN_SYSVAL_XFB_INDEX;
+   }
+
+   unsigned ubo_off = (unsigned)id * 16u;
+   s->info.num_ubos = MAX2(s->info.num_ubos, PAN_UBO_SYSVALS + 1);
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *ib_addr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, PAN_UBO_SYSVALS),
+                                   nir_imm_int(&b, ubo_off),
+                                   .align_mul = 16, .align_offset = 0,
+                                   .range_base = ubo_off, .range = 8);
+   nir_def *idx_size = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PAN_UBO_SYSVALS),
+                                    nir_imm_int(&b, ubo_off + 8),
+                                    .align_mul = 16, .align_offset = 8,
+                                    .range_base = ubo_off + 8, .range = 4);
+   nir_def *idx_bias = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PAN_UBO_SYSVALS),
+                                    nir_imm_int(&b, ubo_off + 12),
+                                    .align_mul = 16, .align_offset = 12,
+                                    .range_base = ubo_off + 12, .range = 4);
+   nir_def *raw_vid = nir_load_raw_vertex_id(&b);
+   nir_def *is_indexed = nir_ine_imm(&b, idx_size, 0);
+   nir_def *resolved_vid;
+   nir_push_if(&b, is_indexed);
+   {
+      nir_def *byte_off = nir_u2u64(&b, nir_imul(&b, raw_vid, idx_size));
+      nir_def *addr = nir_iadd(&b, ib_addr, byte_off);
+      nir_def *idx32, *idx_other, *fetched;
+      nir_push_if(&b, nir_ieq_imm(&b, idx_size, 4));
+      {
+         idx32 = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *idx16, *idx8;
+         nir_push_if(&b, nir_ieq_imm(&b, idx_size, 2));
+         {
+            idx16 = nir_u2u32(&b, nir_load_global(&b, 1, 16, addr, .align_mul = 2));
+         }
+         nir_push_else(&b, NULL);
+         {
+            idx8 = nir_u2u32(&b, nir_load_global(&b, 1, 8, addr, .align_mul = 1));
+         }
+         nir_pop_if(&b, NULL);
+         idx_other = nir_if_phi(&b, idx16, idx8);
+      }
+      nir_pop_if(&b, NULL);
+      fetched = nir_if_phi(&b, idx32, idx_other);
+      resolved_vid = nir_iadd(&b, fetched, idx_bias);
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *attr_vid = nir_if_phi(&b, resolved_vid, raw_vid);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_attr_pan)
+            nir_src_rewrite(&intr->src[0], attr_vid);
+      }
+   }
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+static bool
 panfrost_nir_guard_xfb_bounds(nir_shader *s, const struct panfrost_sysvals *sv)
 {
    int num_verts_id = -1;
@@ -384,6 +480,11 @@ panfrost_shader_compile(struct panfrost_screen *screen, nir_shader *s,
    }
 
    NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);
+
+   if (dev->arch >= 10 && s->info.stage == MESA_SHADER_VERTEX &&
+       s->info.has_transform_feedback_varyings) {
+      NIR_PASS(_, s, panfrost_nir_lower_xfb_indexed_inputs, &out->sysvals);
+   }
 
    if (s->info.stage == MESA_SHADER_VERTEX &&
        s->info.has_transform_feedback_varyings) {

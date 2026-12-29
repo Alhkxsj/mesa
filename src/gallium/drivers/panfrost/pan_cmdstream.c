@@ -398,8 +398,32 @@ panfrost_emit_blend(struct panfrost_batch *batch, void *rts,
              * num_comps must be set to 4
              */
             cfg.fixed_function.num_comps = 4;
+            enum pipe_format conv_format = format;
+#if PAN_ARCH >= 9
+            if (info.opaque && ctx->prog[MESA_SHADER_FRAGMENT]) {
+               nir_alu_type out_type =
+                  ctx->prog[MESA_SHADER_FRAGMENT]->info.bifrost.blend[i].type;
+               if (out_type == nir_type_int32) {
+                  switch (format) {
+                  case PIPE_FORMAT_R32_UINT: conv_format = PIPE_FORMAT_R32_SINT; break;
+                  case PIPE_FORMAT_R32G32_UINT: conv_format = PIPE_FORMAT_R32G32_SINT; break;
+                  case PIPE_FORMAT_R32G32B32_UINT: conv_format = PIPE_FORMAT_R32G32B32_SINT; break;
+                  case PIPE_FORMAT_R32G32B32A32_UINT: conv_format = PIPE_FORMAT_R32G32B32A32_SINT; break;
+                  default: break;
+                  }
+               } else if (out_type == nir_type_uint32) {
+                  switch (format) {
+                  case PIPE_FORMAT_R32_SINT: conv_format = PIPE_FORMAT_R32_UINT; break;
+                  case PIPE_FORMAT_R32G32_SINT: conv_format = PIPE_FORMAT_R32G32_UINT; break;
+                  case PIPE_FORMAT_R32G32B32_SINT: conv_format = PIPE_FORMAT_R32G32B32_UINT; break;
+                  case PIPE_FORMAT_R32G32B32A32_SINT: conv_format = PIPE_FORMAT_R32G32B32A32_UINT; break;
+                  default: break;
+                  }
+               }
+            }
+#endif
             cfg.fixed_function.conversion.memory_format =
-               GENX(pan_dithered_format_from_pipe_format)(format, dithered);
+               GENX(pan_dithered_format_from_pipe_format)(conv_format, dithered);
             cfg.fixed_function.rt = i;
 
 #if PAN_ARCH >= 7
@@ -1416,6 +1440,12 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
       case PAN_SYSVAL_NUM_VERTICES:
          uniforms[i].u[0] = batch->ctx->vertex_count;
          uniforms[i].u[1] = batch->ctx->xfb_max_verts;
+         break;
+
+      case PAN_SYSVAL_XFB_INDEX:
+         uniforms[i].du[0] = batch->ctx->xfb_index_buf;
+         uniforms[i].u[2] = batch->ctx->xfb_index_size;
+         uniforms[i].i[3] = batch->ctx->xfb_index_bias;
          break;
 
       case PAN_SYSVAL_NUM_WORK_GROUPS:
@@ -3364,7 +3394,8 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
        (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
       batch->depth_stencil = panfrost_emit_depth_stencil(batch);
 
-   if (dirty & PAN_DIRTY_BLEND)
+   if ((dirty & PAN_DIRTY_BLEND) ||
+       (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
       batch->blend = panfrost_emit_blend_valhall(batch);
 
    if (dirty & PAN_DIRTY_VERTEX) {
@@ -3421,6 +3452,13 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
    batch->rsd[MESA_SHADER_VERTEX] =
       panfrost_emit_compute_shader_meta(batch, MESA_SHADER_VERTEX);
 
+   uint32_t saved_offset_start = ctx->offset_start;
+   ctx->xfb_index_buf = info->index_size ? batch->indices : 0;
+   ctx->xfb_index_size = info->index_size;
+   ctx->xfb_index_bias = info->index_size ? ctx->base_vertex : 0;
+   if (info->index_size)
+      ctx->offset_start = 0;
+
    batch->uniform_buffers[MESA_SHADER_VERTEX] =
       panfrost_emit_const_buf(batch, MESA_SHADER_VERTEX,
                               &batch->nr_uniform_buffers[MESA_SHADER_VERTEX],
@@ -3429,6 +3467,11 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
 
    JOBX(launch_xfb)(batch, info, count);
    batch->compute_count++;
+
+   ctx->offset_start = saved_offset_start;
+   ctx->xfb_index_buf = 0;
+   ctx->xfb_index_size = 0;
+   ctx->xfb_index_bias = 0;
 
    ctx->uncompiled[MESA_SHADER_VERTEX] = vs_uncompiled;
    ctx->prog[MESA_SHADER_VERTEX] = vs;
@@ -4042,6 +4085,27 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       else
          GENX(panfrost_draw_gs)(batch, info, drawid_offset, indirect, draws,
                                  num_draws);
+      return;
+   }
+
+   if (ctx->streamout.num_targets && !(indirect && indirect->buffer) &&
+       info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
+       info->mode != MESA_PRIM_TRIANGLES) {
+      uint32_t modes = BITFIELD_BIT(MESA_PRIM_POINTS) |
+                       BITFIELD_BIT(MESA_PRIM_LINES) |
+                       BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+      struct primconvert_config cfg = {
+         .primtypes_mask = modes,
+         .restart_primtypes_mask = modes,
+         .fixed_prim_restart = true,
+      };
+      struct primconvert_context *pc = util_primconvert_create_config(pipe, &cfg);
+      if (!pc)
+         return;
+      util_primconvert_save_rasterizer_state(pc, &ctx->rasterizer->base);
+      util_primconvert_draw_vbo(pc, info, drawid_offset, indirect, draws,
+                                num_draws);
+      util_primconvert_destroy(pc);
       return;
    }
 
