@@ -502,6 +502,10 @@ pan_nir_lower_mediump_io(nir_shader *nir)
    case MESA_SHADER_FRAGMENT:
       modes = nir_var_shader_in;
       break;
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+      return;
    default:
       assert(!"Unsupported shader");
       return;

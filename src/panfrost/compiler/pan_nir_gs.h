@@ -149,8 +149,11 @@ struct pan_gs_compact_args {
    uint32_t vp_flip_sign;        /* 148 */
    uint32_t provoking_last;      /* 152 */
    uint32_t write_stats;         /* 156 */
+   uint64_t flat_slot_mask;
+   uint32_t extra_vtx_base;
+   uint32_t extra_vtx_limit;
 };
-static_assert(sizeof(struct pan_gs_compact_args) == 160,
+static_assert(sizeof(struct pan_gs_compact_args) == 176,
               "struct pan_gs_compact_args layout mismatch");
 
 struct pan_gs_xfb_prep_args {
@@ -275,6 +278,11 @@ pan_nir_build_gs_prep_shader(
 
 nir_shader *
 pan_nir_build_gs_compact_shader(
+   const struct nir_shader_compiler_options *options,
+   const struct pan_nir_gs_callbacks *callbacks, const char *name);
+
+nir_shader *
+pan_nir_build_gs_compact_flat_shader(
    const struct nir_shader_compiler_options *options,
    const struct pan_nir_gs_callbacks *callbacks, const char *name);
 

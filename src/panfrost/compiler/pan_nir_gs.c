@@ -1853,10 +1853,41 @@ pan_nir_build_gs_prep_shader(
    return b.shader;
 }
 
-nir_shader *
-pan_nir_build_gs_compact_shader(
+static void
+gs_copy_flat_vertex(nir_builder *b, nir_def *vtx_buf, nir_def *stride_B,
+                    nir_def *flat_mask, nir_def *pv, nir_def *src, nir_def *dst)
+{
+   nir_def *pv_off = nir_imul(b, pv, stride_B);
+   nir_def *src_off = nir_imul(b, src, stride_B);
+   nir_def *dst_off = nir_imul(b, dst, stride_B);
+   nir_variable *slot = nir_local_variable_create(b->impl, glsl_uint_type(), "slot");
+   nir_store_var(b, slot, nir_imm_int(b, 0), 1);
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, slot);
+      nir_def *off = nir_ishl_imm(b, i, 4);
+      nir_push_if(b, nir_uge(b, off, stride_B));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *bit = nir_ishl(b, nir_imm_int64(b, 1), i);
+      nir_def *flat = nir_ine_imm(b, nir_iand(b, flat_mask, bit), 0);
+      nir_def *from = nir_iadd(b, nir_bcsel(b, flat, pv_off, src_off), off);
+      nir_def *to = nir_iadd(b, dst_off, off);
+      nir_def *val = nir_load_global(b, 4, 32,
+                                     nir_iadd(b, vtx_buf, nir_u2u64(b, from)),
+                                     .align_mul = 16);
+      nir_store_global(b, val, nir_iadd(b, vtx_buf, nir_u2u64(b, to)),
+                       .align_mul = 16);
+      nir_store_var(b, slot, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, loop);
+}
+
+static nir_shader *
+build_gs_compact_shader(
    const struct nir_shader_compiler_options *options,
-   const struct pan_nir_gs_callbacks *callbacks, const char *name)
+   const struct pan_nir_gs_callbacks *callbacks, const char *name, bool flat)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
                                                   "%s", name);
@@ -1897,6 +1928,16 @@ pan_nir_build_gs_compact_shader(
    nir_def *vp_flip = xfb_load_u32(&b, args, offsetof(struct pan_gs_compact_args, vp_flip_sign));
    nir_def *prov_last = xfb_load_u32(&b, args, offsetof(struct pan_gs_compact_args, provoking_last));
    nir_def *wr_stats = xfb_load_u32(&b, args, offsetof(struct pan_gs_compact_args, write_stats));
+
+   nir_variable *var_extra = NULL;
+   nir_def *flat_mask = NULL, *extra_limit = NULL;
+   if (flat) {
+      flat_mask = xfb_load_u64(&b, args, offsetof(struct pan_gs_compact_args, flat_slot_mask));
+      extra_limit = xfb_load_u32(&b, args, offsetof(struct pan_gs_compact_args, extra_vtx_limit));
+      nir_def *base = xfb_load_u32(&b, args, offsetof(struct pan_gs_compact_args, extra_vtx_base));
+      var_extra = nir_local_variable_create(b.impl, glsl_uint_type(), "extra");
+      nir_store_var(&b, var_extra, base, 1);
+   }
 
    nir_def *total_inv = xfb_load_u32(&b, gs_p, offsetof(struct pan_gs_exec_params, total_invocations));
 
@@ -2077,18 +2118,34 @@ pan_nir_build_gs_compact_shader(
          nir_pop_if(&b, NULL);
 
          /* Emit surviving primitive indices */
-         nir_push_if(&b, nir_load_var(&b, var_keep));
+         nir_def *keep = nir_load_var(&b, var_keep);
+         nir_def *extra = NULL, *next_extra = NULL;
+         if (flat) {
+            extra = nir_load_var(&b, var_extra);
+            next_extra = nir_iadd(&b, extra, poly_mode);
+            keep = nir_iand(&b, keep, nir_uge(&b, extra_limit, next_extra));
+         }
+         nir_push_if(&b, keep);
          {
             nir_def *oc = nir_load_var(&b, var_oc);
+            nir_def *last = nir_ine_imm(&b, prov_last, 0);
+            nir_def *pv = nir_bcsel(&b, last, v2, v0);
+            if (flat) {
+               gs_copy_flat_vertex(&b, vtx_buf, stride_B, flat_mask, pv, v1, extra);
+               nir_store_var(&b, var_extra, next_extra, 1);
+            }
             nir_push_if(&b, nir_ieq_imm(&b, poly_mode, 1));
             {
                /* LINE mode for triangles: 3 edges = 6 indices */
                nir_push_if(&b, nir_uge(&b, max_oix, nir_iadd_imm(&b, oc, 6)));
                {
                   nir_def *dst = nir_iadd(&b, out_ib, nir_u2u64(&b, nir_ishl_imm(&b, oc, 2)));
-                  nir_store_global(&b, nir_vec2(&b, v0, v1), dst, .align_mul = 4);
-                  nir_store_global(&b, nir_vec2(&b, v1, v2), nir_iadd_imm(&b, dst, 8), .align_mul = 4);
-                  nir_store_global(&b, nir_vec2(&b, v2, v0), nir_iadd_imm(&b, dst, 16), .align_mul = 4);
+                  nir_def *end = flat ? nir_bcsel(&b, last, extra, v1) : v1;
+                  nir_def *start = flat ? nir_bcsel(&b, last, v1, extra) : v1;
+                  nir_def *closing = flat ? nir_vec2(&b, v0, v2) : nir_vec2(&b, v2, v0);
+                  nir_store_global(&b, nir_vec2(&b, v0, end), dst, .align_mul = 4);
+                  nir_store_global(&b, nir_vec2(&b, start, v2), nir_iadd_imm(&b, dst, 8), .align_mul = 4);
+                  nir_store_global(&b, closing, nir_iadd_imm(&b, dst, 16), .align_mul = 4);
                   nir_store_var(&b, var_oc, nir_iadd_imm(&b, oc, 6), 0x1);
                }
                nir_pop_if(&b, NULL);
@@ -2099,12 +2156,21 @@ pan_nir_build_gs_compact_shader(
                nir_push_if(&b, nir_uge(&b, max_oix, nir_iadd(&b, oc, out_vpp)));
                {
                   nir_def *dst = nir_iadd(&b, out_ib, nir_u2u64(&b, nir_ishl_imm(&b, oc, 2)));
-                  nir_store_global(&b, v0, dst, .align_mul = 4);
+                  nir_def *idx0 = v0, *idx1 = v1, *idx2 = v2;
+                  if (flat) {
+                     nir_def *other = nir_bcsel(&b, last, v0, v2);
+                     nir_def *copy = nir_iadd_imm(&b, extra, 1);
+                     gs_copy_flat_vertex(&b, vtx_buf, stride_B, flat_mask, pv, other, copy);
+                     idx0 = nir_bcsel(&b, last, copy, v0);
+                     idx1 = extra;
+                     idx2 = nir_bcsel(&b, last, v2, copy);
+                  }
+                  nir_store_global(&b, idx0, dst, .align_mul = 4);
                   nir_push_if(&b, nir_uge_imm(&b, out_vpp, 2));
-                  nir_store_global(&b, v1, nir_iadd_imm(&b, dst, 4), .align_mul = 4);
+                  nir_store_global(&b, idx1, nir_iadd_imm(&b, dst, 4), .align_mul = 4);
                   nir_pop_if(&b, NULL);
                   nir_push_if(&b, nir_uge_imm(&b, out_vpp, 3));
-                  nir_store_global(&b, v2, nir_iadd_imm(&b, dst, 8), .align_mul = 4);
+                  nir_store_global(&b, idx2, nir_iadd_imm(&b, dst, 8), .align_mul = 4);
                   nir_pop_if(&b, NULL);
                   nir_store_var(&b, var_oc, nir_iadd(&b, oc, out_vpp), 0x1);
                }
@@ -2156,6 +2222,22 @@ pan_nir_build_gs_compact_shader(
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    b.shader->info.writes_memory = true;
    return b.shader;
+}
+
+nir_shader *
+pan_nir_build_gs_compact_shader(
+   const struct nir_shader_compiler_options *options,
+   const struct pan_nir_gs_callbacks *callbacks, const char *name)
+{
+   return build_gs_compact_shader(options, callbacks, name, false);
+}
+
+nir_shader *
+pan_nir_build_gs_compact_flat_shader(
+   const struct nir_shader_compiler_options *options,
+   const struct pan_nir_gs_callbacks *callbacks, const char *name)
+{
+   return build_gs_compact_shader(options, callbacks, name, true);
 }
 
 nir_shader *
