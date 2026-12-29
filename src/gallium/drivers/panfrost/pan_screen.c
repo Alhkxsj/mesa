@@ -52,6 +52,7 @@ static const struct debug_named_value panfrost_debug_options[] = {
    {"sync",       PAN_DBG_SYNC,       "Wait for each job's completion and abort on GPU faults"},
    {"nofp16",     PAN_DBG_NOFP16,     "Disable 16-bit support"},
    {"gl3",        PAN_DBG_GL3,        "Enable experimental GL 3.x implementation, up to 3.3"},
+   {"nogl3",      PAN_DBG_NO_GL3,     "Disable default GL 3.x on Valhall kbase CSF"},
    {"noafbc",     PAN_DBG_NO_AFBC,    "Disable AFBC support"},
    {"nocrc",      PAN_DBG_NO_CRC,     "Disable transaction elimination"},
    {"linear",     PAN_DBG_LINEAR,     "Force linear textures"},
@@ -693,7 +694,9 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
 
    /* Our GL 3.x implementation is WIP */
-   bool is_gl3 = dev->debug & PAN_DBG_GL3;
+   bool is_gl3 = ((dev->arch >= 10 && panfrost_is_kbase(dev)) ||
+                  (dev->debug & PAN_DBG_GL3)) &&
+                 !(dev->debug & PAN_DBG_NO_GL3);
 
    unsigned max_tib_size =
       pan_query_tib_size(dev->model);

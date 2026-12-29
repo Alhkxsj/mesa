@@ -132,6 +132,7 @@ va_lower_tex(nir_builder *b, nir_tex_instr *tex)
    if (tex_offset != NULL) {
       tex_offset = pan_nir_res_handle(b, PAN_TABLE_TEXTURE,
                                       tex->texture_index, tex_offset);
+      tex->texture_index = 0;
       nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, tex_offset);
    } else {
       tex->texture_index =
@@ -146,6 +147,7 @@ va_lower_tex(nir_builder *b, nir_tex_instr *tex)
    } else if (samp_offset != NULL) {
       samp_offset = pan_nir_res_handle(b, PAN_TABLE_SAMPLER,
                                        tex->sampler_index, samp_offset);
+      tex->sampler_index = 0;
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset, samp_offset);
    } else {
       tex->sampler_index =
