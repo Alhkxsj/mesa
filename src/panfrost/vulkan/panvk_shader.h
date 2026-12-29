@@ -11,6 +11,7 @@
 #endif
 
 #include "compiler/pan_compiler.h"
+#include "compiler/pan_nir_gs.h"
 
 #include "pan_desc.h"
 #include "pan_earlyzs.h"
@@ -29,8 +30,8 @@ extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
 
 #define MAX_RTS 8
 #define MAX_VS_ATTRIBS 16
-#define PANVK_MAX_XFB_BUFFERS 4
-#define PANVK_MAX_XFB_STREAMS 4
+#define PANVK_MAX_XFB_BUFFERS PAN_GS_MAX_XFB_BUFFERS
+#define PANVK_MAX_XFB_STREAMS PAN_GS_MAX_XFB_STREAMS
 
 #if PAN_ARCH >= 10
 struct panvk_xfb_draw_params {
@@ -66,60 +67,6 @@ struct panvk_poly_pos_params {
 };
 static_assert(sizeof(struct panvk_poly_pos_params) == 56,
               "struct panvk_poly_pos_params layout mismatch");
-
-struct panvk_gs_vs_params {
-   uint64_t index_buf_addr;   /* offset 0 */
-   uint64_t out_vtx_buf_addr; /* offset 8: verts_per_inst * inst_count * vs_out_stride_B */
-   uint32_t verts_per_inst;   /* offset 16 */
-   uint32_t instance_count;   /* offset 20 */
-   uint32_t index_size;       /* offset 24: 0=direct, 1/2/4=indexed */
-   uint32_t index_buf_size;   /* offset 28 */
-   uint32_t first_index;      /* offset 32 */
-   int32_t vertex_offset;     /* offset 36 */
-   int32_t first_vertex;      /* offset 40 */
-   int32_t base_instance;     /* offset 44 */
-   uint32_t draw_id;          /* offset 48 */
-   uint32_t view_index;       /* offset 52 */
-   uint32_t restart_enable;   /* offset 56 */
-   uint32_t per_instance_attrib_mask; /* offset 60: bit i=1 if attrib i is per-instance */
-};
-static_assert(sizeof(struct panvk_gs_vs_params) == 64,
-              "struct panvk_gs_vs_params layout mismatch");
-
-struct panvk_gs_exec_params {
-   uint64_t vs_out_buf_addr;     /* offset 0 */
-   uint64_t vs_outputs_mask;     /* offset 8 */
-   uint64_t in_prim_idx_addr;    /* offset 16: restart-unrolled input prim vertex indices */
-   uint64_t gs_vtx_buf_addr;     /* offset 24: total_inv * max_verts * gs_out_stride_B */
-   uint64_t gs_prim_idx_addr;    /* offset 32: total_inv * max_out_prims * out_vpp * 4 */
-   uint64_t gs_prim_counts_addr; /* offset 40: total_inv uint32 emitted prim counts */
-   uint32_t vs_out_stride_B;     /* offset 48 */
-   uint32_t prims_per_inst;      /* offset 52 */
-   uint32_t total_invocations;   /* offset 56: total_in_prims * gs_invocations */
-   uint32_t topo_mode;           /* offset 60: enum mesa_prim input topology */
-   uint32_t has_restart_list;    /* offset 64: 1=read from in_prim_idx_addr */
-   uint32_t flatshade_first;     /* offset 68 */
-   uint32_t view_index;          /* offset 72 */
-   uint32_t in_verts_per_prim;   /* offset 76 */
-   uint32_t verts_per_inst;      /* offset 80 */
-   uint32_t tess_prim_id_mode;   /* offset 84: 1=in_prim_idx_addr points to panlib_tess_params */
-   uint64_t stream_vtx_stride_B; /* offset 88: byte stride between streams in gs_vtx_buf */
-   uint64_t stream_pidx_stride_B;/* offset 96: byte stride between streams in gs_prim_idx_buf */
-   uint64_t stream_pcnt_stride_B;/* offset 104: byte stride between streams in gs_prim_counts_buf */
-};
-static_assert(sizeof(struct panvk_gs_exec_params) == 112,
-              "struct panvk_gs_exec_params layout mismatch");
-
-struct panvk_gs_xfb_copy {
-   uint16_t src_off_B; /* byte offset in gs_vtx_buf vertex (0xffff = write 0) */
-   uint16_t dst_off_B; /* byte offset in XFB buffer vertex */
-   uint8_t buffer;     /* XFB buffer index 0..3 */
-   uint8_t size_B;     /* 2, 4, 8, 12, or 16 */
-   uint8_t stream;     /* XFB stream index 0..3 */
-   uint8_t _pad;
-};
-static_assert(sizeof(struct panvk_gs_xfb_copy) == 8,
-              "struct panvk_gs_xfb_copy layout mismatch");
 #endif
 
 #if PAN_ARCH < 9
@@ -706,7 +653,7 @@ struct panvk_shader {
       uint8_t _pad[3];
    } tes;
    uint32_t gs_xfb_copy_count;
-   struct panvk_gs_xfb_copy *gs_xfb_copies;
+   struct pan_gs_xfb_copy *gs_xfb_copies;
 #endif
 
    struct panvk_shader_variant variants[];
