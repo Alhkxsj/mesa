@@ -557,6 +557,14 @@ panfrost_build_key(struct panfrost_context *ctx,
    case MESA_SHADER_VERTEX:
       panfrost_build_vs_key(ctx, &key->vs, uncompiled);
       break;
+   case MESA_SHADER_GEOMETRY:
+      memset(&key->gs, 0, sizeof(key->gs));
+      if (ctx->uncompiled[MESA_SHADER_VERTEX] &&
+          ctx->uncompiled[MESA_SHADER_VERTEX]->nir) {
+         key->gs.vs_outputs_mask =
+            ctx->uncompiled[MESA_SHADER_VERTEX]->nir->info.outputs_written;
+      }
+      break;
    case MESA_SHADER_FRAGMENT:
       panfrost_build_fs_key(ctx, &key->fs, uncompiled);
       break;
@@ -618,6 +626,9 @@ panfrost_update_shader_variant(struct panfrost_context *ctx,
    if (!ctx->uncompiled[type])
       return;
 
+   if (type == MESA_SHADER_GEOMETRY && !ctx->uncompiled[MESA_SHADER_VERTEX])
+      return;
+
    /* Match the appropriate variant */
    struct panfrost_uncompiled_shader *uncompiled = ctx->uncompiled[type];
    struct panfrost_compiled_shader *compiled = NULL;
@@ -655,6 +666,26 @@ panfrost_bind_vs_state(struct pipe_context *pctx, void *hwcso)
    /* Fragment shaders are linked with vertex shaders */
    struct panfrost_context *ctx = pan_context(pctx);
    panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+}
+
+static void
+panfrost_bind_gs_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct panfrost_context *ctx = pan_context(pctx);
+
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY] == hwcso)
+      return;
+
+   ctx->uncompiled[MESA_SHADER_GEOMETRY] = hwcso;
+   ctx->prog[MESA_SHADER_GEOMETRY] = NULL;
+
+   ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+   ctx->dirty_shader[MESA_SHADER_GEOMETRY] |= PAN_DIRTY_STAGE_SHADER;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+
+   if (hwcso)
+      panfrost_update_shader_variant(ctx, MESA_SHADER_GEOMETRY);
 }
 
 static void
@@ -812,7 +843,7 @@ panfrost_create_shader_state(struct pipe_context *pctx,
     */
    struct panfrost_context *ctx = pan_context(pctx);
 
-   if (so->nir->xfb_info) {
+   if (so->nir->xfb_info && nir->info.stage == MESA_SHADER_VERTEX) {
       so->xfb = calloc(1, sizeof(struct panfrost_compiled_shader));
       so->xfb->key.vs.is_xfb = true;
 
@@ -824,6 +855,9 @@ panfrost_create_shader_state(struct pipe_context *pctx,
        */
       pan_nir_remove_xfb(nir);
    }
+
+   if (nir->info.stage == MESA_SHADER_GEOMETRY)
+      return so;
 
    /* If we're not using separate shaders, the FS can use VS varying_layout to
     * optimize loads (LD_VAR_BUF instead of LD_VAR).  Gallium won't provide us
@@ -888,14 +922,15 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
     * shaders present.
     */
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
-      if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_FRAGMENT)
+      if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_GEOMETRY &&
+          i != MESA_SHADER_FRAGMENT)
          assert(handles[i] == NULL);
    }
 
    /* Only copy the varying layout if we have a VS, sometimes we don't have one
     * (e.g. fixed-function VS), in those cases we just compile a default FS.
     */
-   if (vs)
+   if (vs && !handles[MESA_SHADER_GEOMETRY])
       fs->vs_varying_layout = vs->vs_varying_layout;
 
    simple_mtx_lock(&fs->lock);
@@ -972,6 +1007,10 @@ panfrost_shader_context_init(struct pipe_context *pctx)
    pctx->create_vs_state = panfrost_create_shader_state;
    pctx->delete_vs_state = panfrost_delete_shader_state;
    pctx->bind_vs_state = panfrost_bind_vs_state;
+
+   pctx->create_gs_state = panfrost_create_shader_state;
+   pctx->delete_gs_state = panfrost_delete_shader_state;
+   pctx->bind_gs_state = panfrost_bind_gs_state;
 
    pctx->create_fs_state = panfrost_create_shader_state;
    pctx->delete_fs_state = panfrost_delete_shader_state;

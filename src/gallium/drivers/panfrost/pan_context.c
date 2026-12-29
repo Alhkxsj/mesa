@@ -55,6 +55,10 @@
 bool
 panfrost_writes_point_size(struct panfrost_context *ctx)
 {
+   struct panfrost_compiled_shader *gs = ctx->prog[MESA_SHADER_GEOMETRY];
+   if (gs)
+      return gs->info.vs.writes_point_size && ctx->active_prim == MESA_PRIM_POINTS;
+
    struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
    assert(vs != NULL);
 
@@ -897,16 +901,20 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
        * shaders.. */
 
    case PIPE_QUERY_PRIMITIVES_GENERATED:
-      query->start = ctx->prims_generated;
+      query->start =
+         (query->index < 4) ? ctx->prims_generated[query->index] : 0;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
-      query->start = ctx->tf_prims_generated;
+      query->start =
+         (query->index < 4) ? ctx->tf_prims_generated[query->index] : 0;
       break;
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
-      query->start = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      query->start =
+         (query->index < 4) ? ctx->tf_overflow_count[query->index] : 0;
       break;
    case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
-      query->start = ctx->tf_overflow_count;
+      query->start = ctx->tf_overflow_count[0] + ctx->tf_overflow_count[1] +
+                     ctx->tf_overflow_count[2] + ctx->tf_overflow_count[3];
       break;
 
    case PAN_QUERY_DRAW_CALLS:
@@ -948,16 +956,20 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
       break;
    }
    case PIPE_QUERY_PRIMITIVES_GENERATED:
-      query->end = ctx->prims_generated;
+      query->end =
+         (query->index < 4) ? ctx->prims_generated[query->index] : 0;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
-      query->end = ctx->tf_prims_generated;
+      query->end =
+         (query->index < 4) ? ctx->tf_prims_generated[query->index] : 0;
       break;
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
-      query->end = (query->index == 0) ? ctx->tf_overflow_count : 0;
+      query->end =
+         (query->index < 4) ? ctx->tf_overflow_count[query->index] : 0;
       break;
    case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
-      query->end = ctx->tf_overflow_count;
+      query->end = ctx->tf_overflow_count[0] + ctx->tf_overflow_count[1] +
+                   ctx->tf_overflow_count[2] + ctx->tf_overflow_count[3];
       break;
    case PAN_QUERY_DRAW_CALLS:
       query->end = ctx->draw_calls;

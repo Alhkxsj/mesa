@@ -163,9 +163,9 @@ struct panfrost_context {
    struct panfrost_streamout streamout;
 
    bool active_queries;
-   uint64_t prims_generated;
-   uint64_t tf_prims_generated;
-   uint64_t tf_overflow_count;
+   uint64_t prims_generated[4];
+   uint64_t tf_prims_generated[4];
+   uint64_t tf_overflow_count[4];
    uint64_t draw_calls;
    struct panfrost_query *occlusion_query;
 
@@ -415,9 +415,16 @@ struct panfrost_vs_key {
    uint32_t noperspective_varyings;
 };
 
+struct panfrost_gs_key {
+   uint64_t vs_outputs_mask;
+   uint32_t rast_stream;
+   bool multiview;
+};
+
 struct panfrost_shader_key {
    union {
       struct panfrost_vs_key vs;
+      struct panfrost_gs_key gs;
       struct panfrost_fs_key fs;
    };
 };
@@ -567,6 +574,13 @@ static inline struct panfrost_context *
 pan_context(struct pipe_context *pcontext)
 {
    return (struct panfrost_context *)pcontext;
+}
+
+static inline enum mesa_shader_stage
+panfrost_last_geom_stage(const struct panfrost_context *ctx)
+{
+   return ctx->uncompiled[MESA_SHADER_GEOMETRY] ? MESA_SHADER_GEOMETRY
+                                                 : MESA_SHADER_VERTEX;
 }
 
 static inline struct panfrost_streamout_target *

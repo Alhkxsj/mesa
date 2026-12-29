@@ -442,6 +442,17 @@ panfrost_batch_create_bo(struct panfrost_batch *batch, size_t size,
 }
 
 struct panfrost_bo *
+panfrost_batch_alloc_transient_bo(struct panfrost_batch *batch, size_t size,
+                                  uint32_t flags, const char *label)
+{
+   if (!batch || !size || size > SIZE_MAX / 2)
+      return NULL;
+
+   return panfrost_batch_create_bo(batch, size, flags, MESA_SHADER_GEOMETRY,
+                                   label);
+}
+
+struct panfrost_bo *
 panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
                               unsigned size_per_thread,
                               unsigned thread_tls_alloc, unsigned core_id_range)
@@ -969,6 +980,12 @@ panfrost_batch_skip_rasterization(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
+
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY]) {
+      return (rast->rasterizer_discard || batch->scissor_culls_everything ||
+              (!batch->rsd[MESA_SHADER_VERTEX] &&
+               !batch->rsd[MESA_SHADER_GEOMETRY]));
+   }
 
    return (rast->rasterizer_discard || batch->scissor_culls_everything ||
            !batch->rsd[MESA_SHADER_VERTEX]);

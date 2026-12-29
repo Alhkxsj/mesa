@@ -3135,14 +3135,14 @@ panfrost_statistics_record(struct panfrost_context *ctx,
    if (!ctx->active_queries)
       return;
 
-   ctx->prims_generated += xfb->prims_needed;
+   ctx->prims_generated[0] += xfb->prims_needed;
 
    if (!ctx->streamout.num_targets)
       return;
 
-   ctx->tf_prims_generated += xfb->prims_written;
+   ctx->tf_prims_generated[0] += xfb->prims_written;
    if (xfb->overflow)
-      ctx->tf_overflow_count++;
+      ctx->tf_overflow_count[0]++;
    ctx->dirty |= PAN_DIRTY_SO;
 }
 
