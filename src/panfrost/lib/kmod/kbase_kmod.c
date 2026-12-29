@@ -935,6 +935,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    }
    size = ALIGN_POT(size, KBASE_PAGE_SIZE);
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+   if (dev->bo_pad_pages &&
+       size <= SIZE_MAX - (uint64_t)dev->bo_pad_pages * KBASE_PAGE_SIZE) {
+      size += (uint64_t)dev->bo_pad_pages * KBASE_PAGE_SIZE;
+   }
    if (!vm && !(flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
                         PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
                         PAN_KMOD_BO_FLAG_NO_MMAP |

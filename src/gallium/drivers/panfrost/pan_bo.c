@@ -23,6 +23,7 @@
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
+#include "util/cache_ops.h"
 #include "util/os_time.h"
 #endif
 
@@ -42,7 +43,7 @@
  */
 
 static uint32_t
-to_kmod_bo_flags(uint32_t flags)
+to_kmod_bo_flags(const struct panfrost_device *dev, uint32_t flags)
 {
    uint32_t kmod_bo_flags = 0;
 
@@ -52,6 +53,9 @@ to_kmod_bo_flags(uint32_t flags)
       kmod_bo_flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
    if (flags & PAN_BO_INVISIBLE)
       kmod_bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
+   if ((flags & PAN_BO_WB_MMAP) &&
+       (dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+      kmod_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
    return kmod_bo_flags;
 }
@@ -84,7 +88,7 @@ panfrost_bo_alloc(struct panfrost_device *dev, size_t size, uint32_t flags,
    struct panfrost_bo *bo;
 
    kmod_bo = pan_kmod_bo_alloc(dev->kmod.dev, exclusive_vm, size,
-                               to_kmod_bo_flags(flags));
+                               to_kmod_bo_flags(dev, flags));
 
    if (kmod_bo == NULL)
       goto err_alloc;
@@ -216,6 +220,8 @@ pan_bucket(struct panfrost_device *dev, unsigned size)
  * cache. If it fails, it returns NULL signaling the caller to allocate a new
  * BO. */
 
+static void panfrost_bo_munmap(struct panfrost_bo *bo);
+
 static struct panfrost_bo *
 panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
                         uint32_t flags, const char *label, bool dontwait)
@@ -247,6 +253,28 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
       break;
    }
    pthread_mutex_unlock(&dev->bo_cache.lock);
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (bo && panfrost_is_kbase(dev) &&
+       (bo->kmod_bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(bo->kmod_bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
+       bo->kbase_sync.gpu_written) {
+      /* GPU work has already retired (panfrost_bo_wait succeeded above).
+       * Invalidate any stale CPU lines once before handing the BO to a new
+       * owner so sticky gpu_written starts clean. */
+      if (!panfrost_bo_mmap(bo)) {
+         if (!(dev->kmod.dev->flags & PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL)) {
+            util_flush_inval_range(bo->ptr.cpu, panfrost_bo_size(bo));
+         } else {
+            kbase_kmod_bo_sync(bo->kmod_bo, 0, panfrost_bo_size(bo),
+                               PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+         }
+         bo->kbase_sync.gpu_written = false;
+         if (flags & PAN_BO_DELAY_MMAP)
+            panfrost_bo_munmap(bo);
+      }
+   }
+#endif
 
    return bo;
 }
@@ -621,6 +649,8 @@ panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
    uint64_t old_target = 0;
 
    simple_mtx_lock(&bo->lock);
+   if (is_write)
+      bo->kbase_sync.gpu_written = true;
    if (bo->kbase_sync.queue == queue) {
       bo->kbase_sync.read_target = MAX2(bo->kbase_sync.read_target, target);
       if (is_write)

@@ -38,6 +38,9 @@
  * PAN_BO_SHARED if the BO has not been exported yet */
 #define PAN_BO_SHAREABLE (1 << 5)
 
+/* Request CPU write-back cached mapping when supported by kmod (kbase) */
+#define PAN_BO_WB_MMAP (1 << 6)
+
 struct panfrost_device;
 #ifdef HAVE_PAN_KMOD_KBASE
 struct kbase_csf_queue;
@@ -88,6 +91,7 @@ struct panfrost_bo {
       struct kbase_csf_queue *queue;
       uint64_t read_target;
       uint64_t write_target;
+      bool gpu_written;
    } kbase_sync;
 #endif
 };

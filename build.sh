@@ -627,6 +627,7 @@ EOF
 set -e
 if [ "$1" = "configure" ]; then
     ldconfig
+    pkill -x panvk-kbase-powerd 2>/dev/null || true
 fi
 EOF
     chmod 0755 "$stage/DEBIAN/postinst"
@@ -773,6 +774,7 @@ EOF
 set -e
 if [ "$1" = "configure" ]; then
     ldconfig
+    pkill -x panvk-kbase-powerd 2>/dev/null || true
 fi
 EOF
     chmod 0755 "$stage/DEBIAN/postinst"

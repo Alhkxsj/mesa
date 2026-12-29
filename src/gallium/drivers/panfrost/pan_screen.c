@@ -196,6 +196,29 @@ panfrost_is_format_supported(struct pipe_screen *screen,
    if (format == PIPE_FORMAT_Z16_UNORM && dev->arch <= 4)
       return false;
 
+   /* Mesa maps GL_RGB16/GL_RGB16_SNORM to 64-bit RGBX16 and GL_RGB8/GL_SRGB8
+    * to 32-bit RGBX8 because packed 48-bit/24-bit RGB formats are not
+    * renderable; rejecting packed 48-bit RGB16 and 24-bit RGB8 for non-buffer
+    * textures keeps VIEW_CLASS_48_BITS and VIEW_CLASS_24_BITS textures on
+    * consistent strides so ARB_texture_view works across UNORM/SNORM/F/UI/I. */
+   if (target != PIPE_BUFFER) {
+      switch (format) {
+      case PIPE_FORMAT_R16G16B16_UNORM:
+      case PIPE_FORMAT_R16G16B16_SNORM:
+      case PIPE_FORMAT_R16G16B16_FLOAT:
+      case PIPE_FORMAT_R16G16B16_UINT:
+      case PIPE_FORMAT_R16G16B16_SINT:
+      case PIPE_FORMAT_R8G8B8_UNORM:
+      case PIPE_FORMAT_R8G8B8_SNORM:
+      case PIPE_FORMAT_R8G8B8_SRGB:
+      case PIPE_FORMAT_R8G8B8_UINT:
+      case PIPE_FORMAT_R8G8B8_SINT:
+         return false;
+      default:
+         break;
+      }
+   }
+
    /* Check we support the format with the given bind */
 
    unsigned pan_bind_flags = pipe_to_pan_bind_flags(bind);

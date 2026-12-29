@@ -275,8 +275,10 @@ kbase_kmod_heap_destroy(struct kbase_kmod_heap *heap)
       assert(cleanup_stop_calls == PANVK_SUBQUEUE_COUNT);
    if (heap == fail_destroy_heap)
       return -1;
-   if (heap == initial_heap)
+   if (heap == initial_heap) {
       assert(saw_rearm);
+      initial_heap = NULL;
+   }
    heap_destroy_calls++;
    free(heap);
    return 0;
@@ -465,13 +467,16 @@ check_submit_wrapper(const struct kbase_csf_submit_entry *entry, uint32_t subque
       saw_timeline_wait_before_call = true;
       return false;
    }
-   if (subqueue == PANVK_SUBQUEUE_COMPUTE)
+   if (subqueue == PANVK_SUBQUEUE_COMPUTE) {
       assert(heaps == 0);
-   else
-      assert(heaps == 1 && heap == 0x800000 + heap_create_calls * 4096);
-   if (rearm_stream && stream == rearm_stream) {
-      assert(subqueue != PANVK_SUBQUEUE_COMPUTE && stream_size == sizeof(uint64_t));
+   } else if (rearm_stream && stream == rearm_stream) {
+      /* Rearm drains prior work with the existing heap before switching to the
+       * newly allocated replacement heap. */
+      assert(heaps == 1 && heap == 0x800000 + (heap_create_calls - 1) * 4096);
+      assert(stream_size == sizeof(uint64_t));
       return true;
+   } else {
+      assert(heaps == 1 && heap == 0x800000 + heap_create_calls * 4096);
    }
    if (event_stream_log_active)
       event_decoded_stream = stream;
@@ -848,9 +853,11 @@ main(void)
    saw_rearm = false;
    fail_rearm_wait = true;
    assert(kbase_compute_submit(&queue, &submit) == VK_ERROR_DEVICE_LOST);
-   assert(lost_calls == 1 && queue.kbase.retired_heap == old_heap);
-   assert(queue.kbase.heap != old_heap);
-   assert(heap_destroy_calls == destroyed_before_failure && !saw_rearm);
+   /* Rearm failed before heap switch: old heap remains live and replacement
+    * was destroyed in the error path. */
+   assert(lost_calls == 1 && queue.kbase.retired_heap == NULL);
+   assert(queue.kbase.heap == old_heap);
+   assert(heap_destroy_calls == destroyed_before_failure + 1 && !saw_rearm);
    assert(transport_calls == 5 && completion_calls == 3);
    assert(queue.kbase.targets[0] == 3 && queue.kbase.targets[1] == 3);
    assert(vk_sync_wait(NULL, expected_signal, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
@@ -862,13 +869,14 @@ main(void)
    retire_queue.kbase.heap = kbase_kmod_heap_create(&kdev, NULL, 2 * 1024 * 1024, 1,
                                                   552, 65535, 0, false);
    fail_destroy_heap = retire_queue.kbase.heap;
+   unsigned destroyed_before_retirement = heap_destroy_calls;
    unsigned transports_before_retirement = transport_calls;
    unsigned completions_before_retirement = completion_calls;
    assert(kbase_compute_submit(&retire_queue, &submit) == VK_ERROR_DEVICE_LOST);
    assert(lost_calls == 2 && device.kbase.quarantined);
    assert(retire_queue.kbase.retired_heap == fail_destroy_heap);
    assert(retire_queue.kbase.heap != fail_destroy_heap && saw_rearm);
-   assert(heap_destroy_calls == destroyed_before_failure);
+   assert(heap_destroy_calls == destroyed_before_retirement);
    assert(transport_calls == transports_before_retirement + 1);
    assert(completion_calls == completions_before_retirement + 1);
    assert(vk_sync_wait(NULL, expected_signal, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
@@ -1139,6 +1147,8 @@ main(void)
       event_test_cmd_fini(&reset_b);
    }
 
+   queue.kbase.retired_heap = kbase_kmod_heap_create(&kdev, NULL, 2 * 1024 * 1024, 1,
+                                                     552, 65535, 0, false);
    queue.kbase.desc_alias = (void *)0x9000;
    struct pan_kmod_bo ring_bo = {.dev = &kdev};
    queue.render_desc_ringbuf.bo = &ring_bo;

@@ -452,11 +452,12 @@ loader_kbase_prefer_panfrost(void)
       return false;
 #endif
 
-   /* Default policy for unlisted apps: Zink (GL 4.6 / GLES 3.2),
-    * optionally flipped to native Panfrost via PANFROST_KBASE_GL_DEFAULT=panfrost.
+   /* Default policy for unlisted apps: native Gallium Panfrost (OpenGL 4.6 /
+    * GLES 3.2 on Valhall kbase CSF), optionally flipped back to Zink via
+    * PANFROST_KBASE_GL_DEFAULT=zink.
     */
    const char *def = getenv("PANFROST_KBASE_GL_DEFAULT");
-   return def && strcmp(def, "panfrost") == 0;
+   return !(def && strcmp(def, "zink") == 0);
 }
 
 static char *drm_construct_id_path_tag(drmDevicePtr device)

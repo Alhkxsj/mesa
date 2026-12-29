@@ -201,7 +201,9 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       *fence = f;
    }
 
-   if (dev->arch >= 10) {
+   if (dev->arch >= 10 &&
+       (u_trace_should_process(&ctx->trace_context) ||
+        util_dynarray_num_elements(&ctx->trace_context.flushed_traces, void *))) {
       u_trace_context_process(&ctx->trace_context,
                               !!(flags & PIPE_FLUSH_END_OF_FRAME));
    }
