@@ -1768,7 +1768,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
    int wait_spin_us = atomic_load_explicit(&wait_spin_us_state, memory_order_relaxed);
    if (wait_spin_us < 0) {
       const char *env = getenv("PANVK_KBASE_WAIT_SPIN_US");
-      long def_spin = (pan_arch(ctx->dev->props.gpu_id) == 12) ? 600 : 250;
+      long def_spin = (pan_arch(ctx->dev->props.gpu_id) == 12) ? 50 : 250;
       long v = (env && *env) ? strtol(env, NULL, 0) : def_spin;
       wait_spin_us = (v >= 0 && v <= 5000) ? (int)v : (int)def_spin;
       atomic_store_explicit(&wait_spin_us_state, wait_spin_us, memory_order_relaxed);
@@ -1788,7 +1788,7 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
       atomic_store_explicit(&wait_wfe_state, use_wfe, memory_order_relaxed);
    }
 
-   uint64_t poll_slice_ns = 500000ull;
+   uint64_t poll_slice_ns = 1000000ull;
    uint64_t trylock_backoff_ns = 25000ull;
    bool first_outer_iter = true;
 

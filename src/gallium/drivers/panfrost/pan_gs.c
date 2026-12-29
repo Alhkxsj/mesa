@@ -460,6 +460,7 @@ GENX(panfrost_prepare_xfb_stream)(
       addrs[i] = res->plane.base + target->buffer_offset;
       sizes[i] = size;
       strides[i] = copy->strides[i] = gs->xfb_strides[i];
+      pan_so_target(target)->stride = gs->xfb_strides[i];
       *buffers_written |= BITFIELD_BIT(i);
    }
 

@@ -3210,7 +3210,11 @@ panfrost_update_streamout_offsets(struct panfrost_context *ctx,
 
       unsigned stride =
          ctx->prog[MESA_SHADER_VERTEX]->stream_output.stride[i] * 4;
-      pan_so_target(ctx->streamout.targets[i])->offset += count * stride;
+      struct panfrost_streamout_target *so =
+         pan_so_target(ctx->streamout.targets[i]);
+      so->offset += count * stride;
+      if (stride)
+         so->stride = stride;
    }
 }
 
@@ -4032,6 +4036,23 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
 
    ctx->draw_calls++;
+
+   struct pipe_draw_start_count_bias so_draw;
+   if (unlikely(indirect && indirect->count_from_stream_output)) {
+      panfrost_gs_sync_queries(ctx);
+      struct panfrost_streamout_target *so =
+         pan_so_target(indirect->count_from_stream_output);
+      unsigned count = so->stride ? (so->offset / so->stride) : 0;
+      if (!count || !info->instance_count)
+         return;
+      so_draw = (struct pipe_draw_start_count_bias){
+         .start = 0,
+         .count = count,
+      };
+      draws = &so_draw;
+      num_draws = 1;
+      indirect = NULL;
+   }
 
 #if PAN_ARCH >= 10
    bool tess = ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;

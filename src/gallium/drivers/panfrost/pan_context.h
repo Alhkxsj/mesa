@@ -113,6 +113,7 @@ struct panfrost_query {
 struct panfrost_streamout_target {
    struct pipe_stream_output_target base;
    uint32_t offset;
+   uint32_t stride;
 };
 
 struct panfrost_streamout {
