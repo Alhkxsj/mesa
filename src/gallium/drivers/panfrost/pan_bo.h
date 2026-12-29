@@ -84,6 +84,7 @@ struct panfrost_bo {
    simple_mtx_t lock;
 
 #ifdef HAVE_PAN_KMOD_KBASE
+   bool kbase_gpu_written;
    struct {
       struct kbase_csf_queue *queue;
       uint64_t read_target;

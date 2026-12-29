@@ -1612,20 +1612,24 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
 
 static void
 panfrost_copy_bo_range(struct panfrost_bo *dst, struct panfrost_bo *src,
-                       size_t offset, size_t size)
+                       size_t offset, size_t size, bool flush_dst)
 {
    if (!size)
       return;
 
-   panfrost_bo_kbase_cache_sync(
-      src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (src->kbase_gpu_written || (src->flags & PAN_BO_SHARED))
+#endif
+      panfrost_bo_kbase_cache_sync(
+         src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
    if (src->kmod_bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP)
       memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset, size);
    else
       util_streaming_load_memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset,
                                  size);
-   panfrost_bo_kbase_cache_sync(dst, offset, size,
-                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   if (flush_dst)
+      panfrost_bo_kbase_cache_sync(dst, offset, size,
+                                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
 }
 
 static void
@@ -1642,10 +1646,15 @@ panfrost_shadow_buffer(struct panfrost_context *ctx,
       pan_minmax_cache_invalidate(rsrc->index_cache, 1, 0, size);
    } else if (usage & PIPE_MAP_DISCARD_RANGE) {
       unsigned end = (unsigned)box->x + box->width;
-      panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x);
-      panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end);
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x, true);
+      panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end, true);
+   } else if (!(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+      unsigned end = (unsigned)box->x + box->width;
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x, true);
+      panfrost_copy_bo_range(newbo, rsrc->bo, box->x, box->width, false);
+      panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end, true);
    } else {
-      panfrost_copy_bo_range(newbo, rsrc->bo, 0, size);
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, size, true);
    }
 }
 
@@ -1807,14 +1816,27 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
             if (is_buffer) {
                panfrost_shadow_buffer(ctx, rsrc, newbo, usage, box);
             } else if (!discard) {
-               panfrost_bo_kbase_cache_sync(
-                  bo, 0, panfrost_bo_size(bo),
-                  PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+#ifdef HAVE_PAN_KMOD_KBASE
+               if (bo->kbase_gpu_written || (bo->flags & PAN_BO_SHARED))
+#endif
+                  panfrost_bo_kbase_cache_sync(
+                     bo, 0, panfrost_bo_size(bo),
+                     PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
                memcpy(newbo->ptr.cpu, bo->ptr.cpu, panfrost_bo_size(bo));
             }
 
             /* Make sure we re-emit any descriptors using this resource */
-            panfrost_dirty_state_all(ctx);
+            if (is_buffer) {
+               ctx->dirty |= PAN_DIRTY_VERTEX | PAN_DIRTY_PARAMS;
+               for (unsigned st = 0; st < MESA_SHADER_STAGES; st++) {
+                  ctx->dirty_shader[st] |= PAN_DIRTY_STAGE_CONST |
+                                           PAN_DIRTY_STAGE_SSBO |
+                                           PAN_DIRTY_STAGE_TEXTURE |
+                                           PAN_DIRTY_STAGE_IMAGE;
+               }
+            } else {
+               panfrost_dirty_state_all(ctx);
+            }
 
             /* Swap the pointers, dropping a reference to
              * the old BO which is no long referenced from
@@ -1857,11 +1879,26 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
    if (!shadowed_newbo &&
        ((usage & PIPE_MAP_READ) ||
         ((usage & PIPE_MAP_WRITE) && !discard &&
-         (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE)))))
+         (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE))))) {
+#ifdef HAVE_PAN_KMOD_KBASE
+      if (bo->kbase_gpu_written || (bo->flags & PAN_BO_SHARED)) {
+         uint64_t sync_off =
+            is_buffer ? rsrc->plane.layout.slices[level].offset_B + box->x : 0;
+         uint64_t sync_size = is_buffer ? box->width : panfrost_bo_size(bo);
+         panfrost_bo_kbase_cache_sync(
+            bo, sync_off, sync_size,
+            PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+         if (sync_off == 0 && sync_size >= bo->kmod_bo->size &&
+             !(bo->flags & PAN_BO_SHARED))
+            bo->kbase_gpu_written = false;
+      }
+#else
       panfrost_bo_kbase_cache_sync(
          bo, is_buffer ? rsrc->plane.layout.slices[level].offset_B + box->x : 0,
          is_buffer ? box->width : panfrost_bo_size(bo),
          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+#endif
+   }
 
    /* For access to compressed textures, we want the (x, y, w, h)
     * region-of-interest in blocks, not pixels. Then we compute the stride

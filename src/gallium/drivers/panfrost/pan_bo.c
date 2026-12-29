@@ -11,6 +11,7 @@
 
 #include "pan_bo.h"
 #include "pan_device.h"
+#include "pan_resource.h"
 #include "pan_trace.h"
 #include "pan_util.h"
 #include "wrap.h"
@@ -116,6 +117,9 @@ panfrost_bo_alloc(struct panfrost_device *dev, size_t size, uint32_t flags,
    bo->ptr.gpu = vm_op.va.start;
    bo->flags = flags;
    bo->dev = dev;
+#ifdef HAVE_PAN_KMOD_KBASE
+   bo->kbase_gpu_written = (flags & PAN_BO_SHARED) != 0;
+#endif
    simple_mtx_init(&bo->lock, mtx_plain);
    return bo;
 
@@ -428,6 +432,15 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
          panfrost_bo_free(bo);
          return NULL;
       }
+#ifdef HAVE_PAN_KMOD_KBASE
+      if (bo->kbase_gpu_written && bo->ptr.cpu && panfrost_is_kbase(dev)) {
+         panfrost_bo_kbase_cache_sync(
+            bo, 0, panfrost_bo_size(bo),
+            PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+         if (!(bo->flags & PAN_BO_SHARED))
+            bo->kbase_gpu_written = false;
+      }
+#endif
    }
 
    p_atomic_set(&bo->refcnt, 1);
@@ -540,6 +553,9 @@ panfrost_bo_import(struct panfrost_device *dev, int fd)
 
       bo->ptr.gpu = vm_op.va.start;
       bo->flags = PAN_BO_SHARED;
+#ifdef HAVE_PAN_KMOD_KBASE
+      bo->kbase_gpu_written = true;
+#endif
       simple_mtx_init(&bo->lock, mtx_plain);
       p_atomic_set(&bo->refcnt, 1);
 
@@ -578,6 +594,9 @@ panfrost_bo_export(struct panfrost_bo *bo)
    if (ret >= 0) {
       simple_mtx_lock(&bo->lock);
       bo->flags |= PAN_BO_SHARED;
+#ifdef HAVE_PAN_KMOD_KBASE
+      bo->kbase_gpu_written = true;
+#endif
       simple_mtx_unlock(&bo->lock);
    }
 
@@ -621,6 +640,8 @@ panfrost_bo_record_kbase_sync(struct panfrost_bo *bo,
    uint64_t old_target = 0;
 
    simple_mtx_lock(&bo->lock);
+   if (is_write)
+      bo->kbase_gpu_written = true;
    if (bo->kbase_sync.queue == queue) {
       bo->kbase_sync.read_target = MAX2(bo->kbase_sync.read_target, target);
       if (is_write)

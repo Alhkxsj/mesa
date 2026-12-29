@@ -359,6 +359,10 @@ panfrost_batch_add_bo_old(struct panfrost_batch *batch, struct panfrost_bo *bo,
 
    flags |= old_flags;
    *entry = flags;
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (flags & PAN_BO_ACCESS_WRITE)
+      bo->kbase_gpu_written = true;
+#endif
 }
 
 void

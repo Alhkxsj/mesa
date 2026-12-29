@@ -893,7 +893,8 @@ panfrost_get_tes_compiled(struct panfrost_context *ctx)
         rast->fill_front != PIPE_POLYGON_MODE_FILL));
    bool use_tes_cs = ctx->uncompiled[MESA_SHADER_GEOMETRY] || compact ||
                      (ctx->streamout.num_targets && first->xfb_copy_count) ||
-                     (discard && info->writes_memory);
+                     ((discard || first->reduced_out_prim == MESA_PRIM_POINTS) &&
+                      info->writes_memory);
    enum tess_primitive_mode mode = info->tess._primitive_mode;
    if (use_tes_cs && !first->gs_cs) {
       nir_shader *nir = nir_shader_clone(NULL, so->nir);

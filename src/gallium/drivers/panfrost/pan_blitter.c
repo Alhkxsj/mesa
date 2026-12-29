@@ -274,6 +274,48 @@ panfrost_blitter_clear(struct pipe_context *pipe, unsigned buffers,
    if (!panfrost_render_condition_check(ctx))
       return;
 
+   unsigned num_layers = util_framebuffer_get_num_layers(&ctx->pipe_framebuffer);
+   if (num_layers > 1) {
+      struct pipe_framebuffer_state orig_fb = {0};
+      util_copy_framebuffer_state(&orig_fb, &ctx->pipe_framebuffer);
+      for (unsigned layer = 0; layer < num_layers; layer++) {
+         struct pipe_framebuffer_state layer_fb = {
+            .width = orig_fb.width,
+            .height = orig_fb.height,
+            .layers = 1,
+            .nr_cbufs = orig_fb.nr_cbufs,
+            .samples = orig_fb.samples,
+         };
+         unsigned layer_buffers = 0;
+         for (unsigned i = 0; i < orig_fb.nr_cbufs; i++) {
+            const struct pipe_surface *surf = &orig_fb.cbufs[i];
+            if (surf->texture && surf->first_layer + layer <= surf->last_layer) {
+               layer_fb.cbufs[i] = *surf;
+               layer_fb.cbufs[i].first_layer = surf->first_layer + layer;
+               layer_fb.cbufs[i].last_layer = surf->first_layer + layer;
+               if (buffers & (PIPE_CLEAR_COLOR0 << i))
+                  layer_buffers |= (PIPE_CLEAR_COLOR0 << i);
+            }
+         }
+         if (orig_fb.zsbuf.texture &&
+             orig_fb.zsbuf.first_layer + layer <= orig_fb.zsbuf.last_layer) {
+            layer_fb.zsbuf = orig_fb.zsbuf;
+            layer_fb.zsbuf.first_layer = orig_fb.zsbuf.first_layer + layer;
+            layer_fb.zsbuf.last_layer = orig_fb.zsbuf.first_layer + layer;
+            layer_buffers |= (buffers & PIPE_CLEAR_DEPTHSTENCIL);
+         }
+         if (!layer_buffers)
+            continue;
+         pipe->set_framebuffer_state(pipe, &layer_fb);
+         panfrost_blitter_clear(pipe, layer_buffers, color_clear_mask,
+                                stencil_clear_mask, scissor_state, color,
+                                depth, stencil);
+      }
+      pipe->set_framebuffer_state(pipe, &orig_fb);
+      util_unreference_framebuffer_state(&orig_fb);
+      return;
+   }
+
    if (panfrost_blitter_try_batch_clear(ctx, buffers, color, depth, stencil))
       return;
 

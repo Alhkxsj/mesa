@@ -213,6 +213,25 @@ panfrost_is_format_supported(struct pipe_screen *screen,
    if (!supported)
       return false;
 
+   if (target != PIPE_BUFFER && (bind & PIPE_BIND_SAMPLER_VIEW)) {
+      /* Back 3-component RGB8 int and RGB16 textures with 32/64-bit RGBX
+       * formats so ARB_copy_image and ARB_texture_view share identical texel
+       * layouts across all views of the same size class.
+       */
+      switch (format) {
+      case PIPE_FORMAT_R8G8B8_UINT:
+      case PIPE_FORMAT_R8G8B8_SINT:
+      case PIPE_FORMAT_R16G16B16_UNORM:
+      case PIPE_FORMAT_R16G16B16_SNORM:
+      case PIPE_FORMAT_R16G16B16_FLOAT:
+      case PIPE_FORMAT_R16G16B16_UINT:
+      case PIPE_FORMAT_R16G16B16_SINT:
+         return false;
+      default:
+         break;
+      }
+   }
+
    if (bind & PIPE_BIND_DEPTH_STENCIL) {
       /* On panfrost, S8_UINT is actually stored as X8S8_UINT, which
        * causes us headaches when we try to bind it as DEPTH_STENCIL;
