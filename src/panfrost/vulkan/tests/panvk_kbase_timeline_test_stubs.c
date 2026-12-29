@@ -74,6 +74,13 @@ unsigned panvk_kbase_timeline_test_wake_calls;
 int panvk_kbase_timeline_test_wait_result = -1;
 
 int
+kbase_csf_rekick_queues(struct kbase_csf_queue *const *queues, uint32_t count,
+                        const uint64_t *targets)
+{
+   return panvk_kbase_timeline_test_wait_result;
+}
+
+int
 kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
                const uint64_t *targets, uint64_t abs_timeout_ns)
 {
