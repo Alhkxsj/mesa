@@ -225,8 +225,9 @@ struct panfrost_context {
     */
    bool valhall_has_blend_shader;
 
-   struct pipe_viewport_state pipe_viewport;
-   struct pipe_scissor_state scissor;
+   unsigned active_viewport;
+   struct pipe_viewport_state pipe_viewport[PIPE_MAX_VIEWPORTS];
+   struct pipe_scissor_state scissor[PIPE_MAX_VIEWPORTS];
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -609,6 +610,16 @@ uint64_t panfrost_vertex_buffer_address(struct panfrost_context *ctx,
                                         unsigned i);
 
 void panfrost_shader_context_init(struct pipe_context *pctx);
+
+static inline void
+panfrost_set_active_viewport(struct panfrost_context *ctx, unsigned slot)
+{
+   if (slot >= PIPE_MAX_VIEWPORTS || ctx->active_viewport == slot)
+      return;
+
+   ctx->active_viewport = slot;
+   ctx->dirty |= PAN_DIRTY_VIEWPORT | PAN_DIRTY_SCISSOR;
+}
 
 static inline void
 panfrost_dirty_state_all(struct panfrost_context *ctx)

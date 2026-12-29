@@ -75,9 +75,13 @@ else
     gbm=$build_dir/src/gbm/backends/dri
 fi
 
+prefix=()
+if [[ -x /usr/local/bin/kbase-run && $(cat /proc/1/comm 2>/dev/null) != init ]]; then
+    prefix=(/usr/local/bin/kbase-run)
+fi
+
 run_mode() (
     local selected=$1
-    local -a prefix=()
     export __GLX_VENDOR_LIBRARY_NAME=mesa
     export MESA_SHADER_CACHE_DISABLE=true
     export PANVK_KBASE_MTK_PROFILE=desktop
@@ -104,9 +108,6 @@ run_mode() (
         export PANVK_KBASE_WSI_NATIVE="${PANVK_KBASE_WSI_NATIVE:-1}"
         export PANVK_KBASE_DRI3="${PANVK_KBASE_DRI3:-raw}"
         export PAN_MESA_DEBUG="${PAN_MESA_DEBUG-gl3}"
-        if [[ ! -e $PANVK_KBASE_DEVICE && -x /usr/local/bin/kbase-run ]]; then
-            prefix=(/usr/local/bin/kbase-run)
-        fi
     fi
     printf '\n=== %s (GLX %s, DRI %s) ===\n' "$selected" "$glx" "$dri"
     [[ -r $glx/libGLX_mesa.so.0 && -d $dri ]] || die "Missing GLX or DRI build for $selected."

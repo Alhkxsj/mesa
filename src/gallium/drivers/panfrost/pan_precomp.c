@@ -269,6 +269,10 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
                               size_t data_size)
 {
    assert(PAN_ARCH >= 6 && "Midgard isn't supported on launch_precomp");
+#if PAN_ARCH >= 10
+   assert(!(barrier & PANLIB_BARRIER_CSF_SYNC) &&
+          "Gallium does not signal a syncobj per dispatch");
+#endif
 
    struct panfrost_context *ctx = batch->ctx;
    struct pipe_context *gallium = (struct pipe_context *)ctx;
@@ -436,6 +440,10 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
 
    assert(task_axis <= MALI_TASK_AXIS_Z);
    assert(task_increment > 0);
+   GENX(csf_select_endpoint_sb)(batch, PANFROST_SB_COMPUTE);
    cs_run_compute(b, task_increment, task_axis, cs_shader_res_sel(0, 0, 0, 0));
+
+   if (barrier & PANLIB_BARRIER_CSF_WAIT)
+      cs_wait_slot(b, PANFROST_SB_COMPUTE);
 #endif
 }

@@ -715,8 +715,9 @@ static uint64_t
 panfrost_emit_viewport(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
-   const struct pipe_viewport_state *vp = &ctx->pipe_viewport;
-   const struct pipe_scissor_state *ss = &ctx->scissor;
+   const struct pipe_viewport_state *vp =
+      &ctx->pipe_viewport[ctx->active_viewport];
+   const struct pipe_scissor_state *ss = &ctx->scissor[ctx->active_viewport];
    const struct pipe_rasterizer_state *rast = &ctx->rasterizer->base;
 
    /* Derive min/max from translate/scale. Note since |x| >= 0 by
@@ -779,8 +780,9 @@ static uint64_t
 panfrost_emit_viewport(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
-   const struct pipe_viewport_state *vp = &ctx->pipe_viewport;
-   const struct pipe_scissor_state *ss = &ctx->scissor;
+   const struct pipe_viewport_state *vp =
+      &ctx->pipe_viewport[ctx->active_viewport];
+   const struct pipe_scissor_state *ss = &ctx->scissor[ctx->active_viewport];
    const struct pipe_rasterizer_state *rast = &ctx->rasterizer->base;
 
    /* Derive min/max from translate/scale. Note since |x| >= 0 by
@@ -1087,7 +1089,8 @@ panfrost_upload_viewport_scale_sysval(struct panfrost_batch *batch,
                                       struct sysval_uniform *uniform)
 {
    struct panfrost_context *ctx = batch->ctx;
-   const struct pipe_viewport_state *vp = &ctx->pipe_viewport;
+   const struct pipe_viewport_state *vp =
+      &ctx->pipe_viewport[ctx->active_viewport];
 
    uniform->f[0] = vp->scale[0];
    uniform->f[1] = vp->scale[1];
@@ -1099,7 +1102,8 @@ panfrost_upload_viewport_offset_sysval(struct panfrost_batch *batch,
                                        struct sysval_uniform *uniform)
 {
    struct panfrost_context *ctx = batch->ctx;
-   const struct pipe_viewport_state *vp = &ctx->pipe_viewport;
+   const struct pipe_viewport_state *vp =
+      &ctx->pipe_viewport[ctx->active_viewport];
 
    uniform->f[0] = vp->translate[0];
    uniform->f[1] = vp->translate[1];

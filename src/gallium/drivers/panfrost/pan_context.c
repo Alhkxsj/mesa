@@ -594,10 +594,12 @@ panfrost_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
 {
    struct panfrost_context *ctx = pan_context(pipe);
 
-   assert(start_slot == 0);
-   assert(num_viewports == 1);
+   if (!num_viewports || start_slot >= PIPE_MAX_VIEWPORTS ||
+       num_viewports > PIPE_MAX_VIEWPORTS - start_slot)
+      return;
 
-   ctx->pipe_viewport = *viewports;
+   memcpy(&ctx->pipe_viewport[start_slot], viewports,
+          num_viewports * sizeof(*viewports));
    ctx->dirty |= PAN_DIRTY_VIEWPORT;
 }
 
@@ -608,10 +610,11 @@ panfrost_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
 {
    struct panfrost_context *ctx = pan_context(pipe);
 
-   assert(start_slot == 0);
-   assert(num_scissors == 1);
+   if (!num_scissors || start_slot >= PIPE_MAX_VIEWPORTS ||
+       num_scissors > PIPE_MAX_VIEWPORTS - start_slot)
+      return;
 
-   ctx->scissor = *scissors;
+   memcpy(&ctx->scissor[start_slot], scissors, num_scissors * sizeof(*scissors));
    ctx->dirty |= PAN_DIRTY_SCISSOR;
 }
 
