@@ -472,14 +472,18 @@ dri3_create_screen(int screen, struct glx_display * priv, bool driver_name_is_in
 
    bool is_kbase_dri3 = false;
 
-   psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
-   if (psc->fd_render_gpu < 0) {
-      int kfd = loader_kbase_prefer_panfrost() ? x11_dri3_open_kbase_device(c) : -1;
+   if (loader_kbase_prefer_panfrost()) {
+      int kfd = x11_dri3_open_kbase_device(c);
       if (kfd >= 0) {
          psc->fd_render_gpu = kfd;
          psc->fd_display_gpu = kfd;
          is_kbase_dri3 = true;
-      } else {
+      }
+   }
+
+   if (!is_kbase_dri3) {
+      psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
+      if (psc->fd_render_gpu < 0) {
          int conn_error = xcb_connection_has_error(c);
 
          glx_screen_cleanup(&psc->base);

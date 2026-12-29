@@ -546,6 +546,10 @@ kbase_csf_queue_stop(struct kbase_csf_queue *queue)
       queue->group = NULL;
       group_unref_locked(group);
    }
+   atomic_store_explicit(&queue->cancelled, true, memory_order_release);
+   queue->insert = NULL;
+   queue->extract = NULL;
+   queue->active = NULL;
    if (queue->user_io &&
        munmap(queue->user_io, BASEP_QUEUE_NR_MMAP_USER_PAGES * CSF_PAGE_SIZE)) {
       int error = errno;
@@ -556,7 +560,6 @@ kbase_csf_queue_stop(struct kbase_csf_queue *queue)
       return -1;
    }
    queue->user_io = NULL;
-   atomic_store_explicit(&queue->cancelled, true, memory_order_release);
    mtx_unlock(&ctx->lock);
    return 0;
 }
@@ -959,13 +962,17 @@ kbase_csf_queue_published_target(struct kbase_csf_queue *queue)
 uint64_t
 kbase_csf_queue_extract(struct kbase_csf_queue *queue)
 {
-   return queue && queue->extract ? *queue->extract : 0;
+   if (!queue || atomic_load_explicit(&queue->cancelled, memory_order_acquire) ||
+       !queue->user_io || !queue->extract)
+      return 0;
+   return *queue->extract;
 }
 
 uint32_t
 kbase_csf_queue_active(struct kbase_csf_queue *queue)
 {
-   if (!queue || !queue->active)
+   if (!queue || atomic_load_explicit(&queue->cancelled, memory_order_acquire) ||
+       !queue->user_io || !queue->active)
       return 0;
    return *queue->active;
 }
@@ -1040,13 +1047,17 @@ csf_diag(void)
 static inline uint64_t
 diag_extract(const struct kbase_csf_queue *queue)
 {
-   return queue->extract ? *queue->extract : 0;
+   if (atomic_load_explicit(&queue->cancelled, memory_order_acquire) ||
+       !queue->user_io || !queue->extract)
+      return 0;
+   return *queue->extract;
 }
 
 static inline uint32_t
 diag_active(const struct kbase_csf_queue *queue)
 {
-   if (!queue->active)
+   if (atomic_load_explicit(&queue->cancelled, memory_order_acquire) ||
+       !queue->user_io || !queue->active)
       return 0;
    return *queue->active;
 }

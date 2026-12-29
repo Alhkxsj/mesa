@@ -580,6 +580,18 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
    mtx_destroy(&draw->mtx);
 }
 
+static bool
+dri3_detect_xwayland(xcb_connection_t *conn)
+{
+   xcb_query_extension_cookie_t cookie =
+      xcb_query_extension(conn, 8, "XWAYLAND");
+   xcb_query_extension_reply_t *reply =
+      xcb_query_extension_reply(conn, cookie, NULL);
+   bool present = reply && reply->present;
+   free(reply);
+   return present;
+}
+
 int
 loader_dri3_drawable_init(xcb_connection_t *conn,
                           xcb_drawable_t drawable,
@@ -617,6 +629,7 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->cur_blit_source = -1;
    draw->back_format = DRM_FORMAT_INVALID;
    draw->kbase_present = false;
+   draw->is_xwayland = false;
    draw->use_raw_fd_modifier = false;
    draw->no_present_idle_fence = false;
    draw->sync_present = false;
@@ -656,11 +669,14 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
             (!dri3_opt && termux_wsi && strcmp(termux_wsi, "0") != 0);
          const char *idle_fence_opt = getenv("PANFROST_KBASE_DRI3_IDLE_FENCE");
          const char *sync_present_opt = getenv("PANFROST_KBASE_SYNC_PRESENT");
+         const bool is_xwayland = dri3_detect_xwayland(conn);
 
          draw->kbase_present = true;
-         draw->use_raw_fd_modifier = raw_fd;
-         draw->no_present_idle_fence =
-            raw_fd || !(idle_fence_opt && strcmp(idle_fence_opt, "1") == 0);
+         draw->is_xwayland = is_xwayland;
+         draw->use_raw_fd_modifier = raw_fd && !is_xwayland;
+         draw->no_present_idle_fence = is_xwayland
+            ? (idle_fence_opt && strcmp(idle_fence_opt, "0") == 0)
+            : (raw_fd || !(idle_fence_opt && strcmp(idle_fence_opt, "1") == 0));
          draw->sync_present =
             sync_present_opt && strcmp(sync_present_opt, "0") != 0;
          pthread_mutex_init(&draw->present_mtx, NULL);
@@ -1616,6 +1632,7 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
                struct loader_dri3_buffer *sup_buf =
                   draw->buffers[kbase_superseded.buf_id];
                if (sup_buf && sup_buf->pixmap == kbase_superseded.pixmap) {
+                  dri3_fence_set(sup_buf);
                   sup_buf->busy = 0;
                   sup_buf->last_swap = 0;
                }
@@ -2135,6 +2152,7 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
          goto no_buffer_attrib;
 
       dri2_destroy_image(linear_buffer_display_gpu);
+      pixmap_buffer = buffer->linear_buffer;
    }
 
    if (draw->kbase_present && num_planes > 0 && buffer_fds[0] >= 0) {
@@ -2170,22 +2188,43 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
       if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffers(raw)"))
          goto no_buffer_attrib;
    } else if (draw->kbase_present) {
-      uint32_t size = (uint32_t)buffer->strides[0] * (uint32_t)height;
-      cookie_pix = xcb_dri3_pixmap_from_buffer_checked(draw->conn,
-                                                       pixmap,
-                                                       draw->drawable,
-                                                       size,
-                                                       width, height, buffer->strides[0],
-                                                       depth, buffer->cpp * 8,
-                                                       buffer_fds[0]);
-      buffer_fds[0] = -1;
-      for (int j = 1; j < num_planes; j++) {
-         if (buffer_fds[j] != -1) {
-            close(buffer_fds[j]);
+      const char *pixmap_request;
+      if (draw->is_xwayland && draw->multiplanes_available &&
+          buffer->modifier != DRM_FORMAT_MOD_INVALID) {
+         pixmap_request = "xcb_dri3_pixmap_from_buffers(kbase)";
+         cookie_pix = xcb_dri3_pixmap_from_buffers_checked(draw->conn,
+                                                           pixmap,
+                                                           draw->window,
+                                                           num_planes,
+                                                           width, height,
+                                                           buffer->strides[0], buffer->offsets[0],
+                                                           buffer->strides[1], buffer->offsets[1],
+                                                           buffer->strides[2], buffer->offsets[2],
+                                                           buffer->strides[3], buffer->offsets[3],
+                                                           depth, buffer->cpp * 8,
+                                                           buffer->modifier,
+                                                           buffer_fds);
+         for (int j = 0; j < num_planes; j++)
             buffer_fds[j] = -1;
+      } else {
+         pixmap_request = "xcb_dri3_pixmap_from_buffer(kbase)";
+         uint32_t size = (uint32_t)buffer->strides[0] * (uint32_t)height;
+         cookie_pix = xcb_dri3_pixmap_from_buffer_checked(draw->conn,
+                                                          pixmap,
+                                                          draw->drawable,
+                                                          size,
+                                                          width, height, buffer->strides[0],
+                                                          depth, buffer->cpp * 8,
+                                                          buffer_fds[0]);
+         buffer_fds[0] = -1;
+         for (int j = 1; j < num_planes; j++) {
+            if (buffer_fds[j] != -1) {
+               close(buffer_fds[j]);
+               buffer_fds[j] = -1;
+            }
          }
       }
-      if (!check_xcb_error(cookie_pix, "xcb_dri3_pixmap_from_buffer(kbase)"))
+      if (!check_xcb_error(cookie_pix, pixmap_request))
          goto no_buffer_attrib;
 
       cookie_fence = xcb_dri3_fence_from_fd_checked(draw->conn,

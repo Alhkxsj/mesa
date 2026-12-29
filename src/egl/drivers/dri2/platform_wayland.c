@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "util/libdrm.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -1257,6 +1258,28 @@ create_dri_image_from_formats(struct dri2_egl_surface *dri2_surf,
                     surf_modifiers_count, &dri2_dpy->formats);
 }
 
+static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
+
+static void
+select_free_buffer(struct dri2_egl_surface *dri2_surf)
+{
+   if (dri2_surf->back)
+      return;
+
+   for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+      /* Get an unlocked buffer, preferably one with a dri_buffer
+       * already allocated and with minimum age.
+       */
+      if (dri2_surf->color_buffers[i].locked)
+         continue;
+
+      if (!dri2_surf->back || !dri2_surf->back->dri_image ||
+          (dri2_surf->color_buffers[i].age > 0 &&
+           dri2_surf->color_buffers[i].age < dri2_surf->back->age))
+         dri2_surf->back = &dri2_surf->color_buffers[i];
+   }
+}
+
 static void
 wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
                      struct dri2_egl_surface *dri2_surf)
@@ -1265,24 +1288,19 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
 
    /* There might be a buffer release already queued that wasn't processed */
    wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
+   select_free_buffer(dri2_surf);
+
+   if (dri2_surf->back == NULL && dri2_surf->base.SwapInterval == 0 &&
+       dri2_dpy->wl_dmabuf && dri2_wl_has_kbase_panfrost(NULL)) {
+      const struct timespec timeout = {0, 0};
+      if (wl_display_dispatch_queue_timeout(dri2_dpy->wl_dpy,
+                                            dri2_surf->wl_queue, &timeout) < 0)
+         return;
+
+      select_free_buffer(dri2_surf);
+   }
 
    while (dri2_surf->back == NULL) {
-      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
-         /* Get an unlocked buffer, preferably one with a dri_buffer
-          * already allocated and with minimum age.
-          */
-         if (dri2_surf->color_buffers[i].locked)
-            continue;
-
-         if (!dri2_surf->back || !dri2_surf->back->dri_image ||
-             (dri2_surf->color_buffers[i].age > 0 &&
-              dri2_surf->color_buffers[i].age < dri2_surf->back->age))
-            dri2_surf->back = &dri2_surf->color_buffers[i];
-      }
-
-      if (dri2_surf->back)
-         break;
-
       /* If we don't have a buffer, then block on the server to release one for
        * us, and try again. wl_display_dispatch_queue will process any pending
        * events, however not all servers flush on issuing a buffer release
@@ -1291,6 +1309,8 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
        */
       if (wl_display_roundtrip_queue(dri2_dpy->wl_dpy, dri2_surf->wl_queue) < 0)
          return;
+
+      select_free_buffer(dri2_surf);
    }
 }
 
@@ -1789,8 +1809,6 @@ try_damage_buffer(struct dri2_egl_surface *dri2_surf, const EGLint *rects,
    return EGL_TRUE;
 }
 
-static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
-
 static int
 throttle(struct dri2_egl_display *dri2_dpy,
          struct dri2_egl_surface *dri2_surf)
@@ -1834,7 +1852,16 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
     *   - using any wl_* function because accessing them from this thread
     *     and glthread causes troubles (see #7624 and #8136)
     */
-   dri2_flush_drawable_for_swapbuffers(disp, draw);
+   const bool kbase_unthrottled =
+      draw->SwapInterval == 0 &&
+      dri2_dpy->wl_dmabuf &&
+      dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu &&
+      dri2_wl_has_kbase_panfrost(NULL);
+
+   dri2_flush_drawable_for_swapbuffers_flags(
+      disp, draw,
+      kbase_unthrottled ? __DRI2_NOTHROTTLE_SWAPBUFFER
+                        : __DRI2_THROTTLE_SWAPBUFFER);
    dri_invalidate_drawable(dri2_surf->dri_drawable);
 
    if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1)
@@ -2605,21 +2632,20 @@ dri2_wl_add_configs_for_visuals(_EGLDisplay *disp)
 }
 
 /* Native Panfrost over vendor mali_kbase (/dev/mali0): no renderD* node exists,
- * so neither dma-buf feedback nor wl_drm can supply a DRM fd.  When explicitly
- * requested via PANFROST_KBASE_DEVICE/PANVK_KBASE_DEVICE with
- * MESA_LOADER_DRIVER_OVERRIDE=panfrost, open the kbase node directly and
- * present zero-copy via zwp_linux_dmabuf_v1. */
+ * so neither dma-buf feedback nor wl_drm can supply a DRM fd.  When enabled
+ * via loader_kbase_prefer_panfrost() and PANFROST_KBASE_DEVICE /
+ * PANVK_KBASE_DEVICE, open the kbase node directly and present zero-copy via
+ * zwp_linux_dmabuf_v1. */
 static bool
 dri2_wl_has_kbase_panfrost(const char **out_dev)
 {
-   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
-   if (!kbase_dev)
-      kbase_dev = getenv("PANVK_KBASE_DEVICE");
-   if (!kbase_dev || !*kbase_dev)
+   if (!loader_kbase_prefer_panfrost())
       return false;
 
-   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
-   if (!override || strcmp(override, "panfrost") != 0)
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+   if (!kbase_dev || !*kbase_dev)
       return false;
 
    if (out_dev)

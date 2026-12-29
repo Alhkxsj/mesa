@@ -199,24 +199,20 @@ fail_kcpu:
 static bool
 panvk_wsi_kcpu_fences_enabled(struct panvk_physical_device *physical_device)
 {
-   /* Default on for native kbase WSI (uAPI >= 1.30): exports the submitted
-    * image fence via KCPU sync_file and attaches it to the dma-buf on WSI
-    * platforms without an async present thread (e.g. Wayland), falling back
+   /* Default on for native kbase WSI (uAPI >= 1.18, including MT6989 r44
+    * with uAPI 1.21 and r50+ drivers).  Wayland exports the submitted image
+    * fence via KCPU sync_file and attaches it to the dma-buf, falling back
     * to WaitForFences on the same fence if export/attach fails.  X11 sets
     * async_present_fence_wait and manages its own fence waits regardless of
     * PANVK_KBASE_DRI3=raw, so global Termux:X11 env vars do not disable
     * Wayland KCPU fences.  Set PANVK_KBASE_WSI_KCPU_FENCES=0 to force CPU
     * wait before present. */
    const char *option = getenv("PANVK_KBASE_WSI_KCPU_FENCES");
-   const bool force_on = option && !strcmp(option, "1");
-   return (!option || strcmp(option, "0")) &&
+   return (!option || strcmp(option, "0") != 0) &&
           panvk_physical_device_uses_kbase(physical_device) &&
           panvk_kbase_sync_type.export_sync_file &&
-          (pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
-                                            1, 30) ||
-           (force_on &&
-            pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
-                                             1, 18)));
+          pan_kmod_driver_version_at_least(&physical_device->kmod.dev->driver,
+                                           1, 18);
 }
 #else
 static bool

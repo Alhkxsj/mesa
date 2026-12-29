@@ -69,25 +69,33 @@ panfrost_writes_point_size(struct panfrost_context *ctx)
 /* The entire frame is in memory -- send it off to the kernel! */
 
 #ifdef HAVE_PAN_KMOD_KBASE
+DEBUG_GET_ONCE_BOOL_OPTION(kbase_no_swap_wait, "PANFROST_KBASE_NO_SWAP_WAIT",
+                           false)
+DEBUG_GET_ONCE_BOOL_OPTION(kbase_sync_wait, "PANFROST_KBASE_SYNC_WAIT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(kbase_log_sync, "PANFROST_KBASE_LOG_SYNC", false)
+
 static struct {
    uint64_t async_ok;
    uint64_t fallback_cpu_wait;
+   uint64_t already_done;
    bool reported;
 } kbase_sync_stats;
 
 static void
 panfrost_kbase_log_sync(void)
 {
-   if (!debug_get_bool_option("PANFROST_KBASE_LOG_SYNC", false))
+   if (!debug_get_option_kbase_log_sync())
       return;
 
    if (__atomic_exchange_n(&kbase_sync_stats.reported, true, __ATOMIC_RELAXED))
       return;
 
    mesa_logi("panfrost: kbase async sync_file: async_ok=%" PRIu64
-             " fallback_cpu_wait=%" PRIu64 "\n",
+             " fallback_cpu_wait=%" PRIu64 " already_done=%" PRIu64 "\n",
              __atomic_load_n(&kbase_sync_stats.async_ok, __ATOMIC_RELAXED),
              __atomic_load_n(&kbase_sync_stats.fallback_cpu_wait,
+                             __ATOMIC_RELAXED),
+             __atomic_load_n(&kbase_sync_stats.already_done,
                              __ATOMIC_RELAXED));
 }
 
@@ -174,14 +182,13 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME) &&
        ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
-       !debug_get_bool_option("PANFROST_KBASE_NO_SWAP_WAIT", false)) {
-      bool synced = false;
-
-      if (!debug_get_bool_option("PANFROST_KBASE_SYNC_WAIT", false) &&
-          ctx->kbase_present_bo)
-         synced = panfrost_kbase_async_sync(ctx, dev, ctx->kbase_present_bo);
-
-      if (synced) {
+       !debug_get_option_kbase_no_swap_wait()) {
+      if (kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                         &ctx->csf.kbase_last_target, 0) > 0) {
+         __atomic_fetch_add(&kbase_sync_stats.already_done, 1,
+                            __ATOMIC_RELAXED);
+      } else if (!debug_get_option_kbase_sync_wait() && ctx->kbase_present_bo &&
+                 panfrost_kbase_async_sync(ctx, dev, ctx->kbase_present_bo)) {
          __atomic_fetch_add(&kbase_sync_stats.async_ok, 1, __ATOMIC_RELAXED);
       } else {
          __atomic_fetch_add(&kbase_sync_stats.fallback_cpu_wait, 1,

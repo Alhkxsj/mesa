@@ -209,6 +209,7 @@ struct loader_dri3_drawable {
 
    /* Mali kbase DRM-less zero-copy DRI3 + async Present worker state */
    bool kbase_present;
+   bool is_xwayland;
    bool use_raw_fd_modifier;
    bool no_present_idle_fence;
    bool sync_present;
