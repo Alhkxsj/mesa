@@ -86,7 +86,7 @@ struct loader_dri3_buffer {
 };
 
 
-#define LOADER_DRI3_MAX_BACK   4
+#define LOADER_DRI3_MAX_BACK   6
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
 
@@ -100,6 +100,7 @@ struct loader_dri3_kbase_present_job {
    xcb_xfixes_region_t region;
    xcb_sync_fence_t idle_fence;
    uint32_t options;
+   bool xwl_mailbox;
    uint64_t target_msc;
    uint64_t divisor;
    uint64_t remainder;
@@ -216,6 +217,12 @@ struct loader_dri3_drawable {
    bool present_thread_running;
    bool present_thread_stop;
    bool present_in_flight;
+   bool xwl_complete_pending;
+   xcb_pixmap_t xwl_inflight_pixmaps[LOADER_DRI3_MAX_BACK];
+   unsigned xwl_inflight_count;
+   uint32_t xwl_complete_serial;
+   bool present_drain_requested;
+   bool present_cond_monotonic;
    pthread_t present_thread;
    pthread_mutex_t present_mtx;
    pthread_cond_t present_cond;

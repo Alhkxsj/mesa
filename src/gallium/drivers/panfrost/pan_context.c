@@ -180,30 +180,44 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    panfrost_flush_all_batches(ctx, "Gallium flush");
 
 #ifdef HAVE_PAN_KMOD_KBASE
-   if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME) &&
-       ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
-       !debug_get_option_kbase_no_swap_wait()) {
-      if (kbase_csf_wait(&ctx->csf.kbase_queue, 1,
-                         &ctx->csf.kbase_last_target, 0) > 0) {
-         __atomic_fetch_add(&kbase_sync_stats.already_done, 1,
-                            __ATOMIC_RELAXED);
-      } else if (!debug_get_option_kbase_sync_wait() && ctx->kbase_present_bo &&
-                 panfrost_kbase_async_sync(ctx, dev, ctx->kbase_present_bo)) {
-         __atomic_fetch_add(&kbase_sync_stats.async_ok, 1, __ATOMIC_RELAXED);
-      } else {
-         __atomic_fetch_add(&kbase_sync_stats.fallback_cpu_wait, 1,
-                            __ATOMIC_RELAXED);
-         panfrost_kbase_cpu_wait(ctx);
+   if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME)) {
+      if (ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
+          !debug_get_option_kbase_no_swap_wait() &&
+          !((flags & PIPE_FLUSH_NO_SWAP_WAIT) && fence != NULL)) {
+         if (kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                            &ctx->csf.kbase_last_target, 0) > 0) {
+            __atomic_fetch_add(&kbase_sync_stats.already_done, 1,
+                               __ATOMIC_RELAXED);
+         } else if (!debug_get_option_kbase_sync_wait() &&
+                    ctx->kbase_present_bo &&
+                    panfrost_kbase_async_sync(ctx, dev,
+                                              ctx->kbase_present_bo)) {
+            __atomic_fetch_add(&kbase_sync_stats.async_ok, 1,
+                               __ATOMIC_RELAXED);
+         } else {
+            __atomic_fetch_add(&kbase_sync_stats.fallback_cpu_wait, 1,
+                               __ATOMIC_RELAXED);
+            panfrost_kbase_cpu_wait(ctx);
+         }
+
+         panfrost_kbase_log_sync();
       }
 
-      panfrost_kbase_log_sync();
-      panfrost_bo_unreference(ctx->kbase_present_bo);
-      ctx->kbase_present_bo = NULL;
+      if (ctx->kbase_present_bo) {
+         panfrost_bo_unreference(ctx->kbase_present_bo);
+         ctx->kbase_present_bo = NULL;
+      }
    }
 #endif
 
    if (fence) {
       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
+#ifdef HAVE_PAN_KMOD_KBASE
+      if (!f && (flags & PIPE_FLUSH_NO_SWAP_WAIT) && panfrost_is_kbase(dev) &&
+          ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
+          !debug_get_option_kbase_no_swap_wait())
+         panfrost_kbase_cpu_wait(ctx);
+#endif
       pipe->screen->fence_reference(pipe->screen, fence, NULL);
       *fence = f;
    }

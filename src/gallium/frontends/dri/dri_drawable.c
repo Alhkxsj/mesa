@@ -686,6 +686,10 @@ dri_flush_with_fence(struct dri_context *ctx,
    if (reason == __DRI2_THROTTLE_SWAPBUFFER ||
        reason == __DRI2_NOTHROTTLE_SWAPBUFFER)
       flush_flags |= ST_FLUSH_END_OF_FRAME;
+   if (out_fence != NULL && (flags & __DRI2_FLUSH_DRAWABLE) &&
+       (reason == __DRI2_NOTHROTTLE_SWAPBUFFER ||
+        reason == __DRI2_THROTTLE_COPYSUBBUFFER))
+      flush_flags |= ST_FLUSH_NO_SWAP_WAIT;
 
    /* Flush the context and throttle if needed. */
    if (out_fence) {

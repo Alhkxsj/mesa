@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <string.h>
+#include <time.h>
 #ifdef __linux__
 #include <linux/dma-buf.h>
 #endif
@@ -48,6 +49,7 @@
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
+#include "util/timespec.h"
 #include "util/u_atomic.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "dri_screen.h"
@@ -346,7 +348,7 @@ dri3_kbase_execute_present_job(struct loader_dri3_drawable *draw,
       xcb_discard_reply(draw->conn, rcookie.sequence);
    }
 
-   if (job->options & XCB_PRESENT_OPTION_ASYNC) {
+   if ((job->options & XCB_PRESENT_OPTION_ASYNC) && !job->xwl_mailbox) {
       /* On SwapInterval=0 MAILBOX, pace the background worker to one in-flight
        * PresentPixmap at a time so Termux:X11 releases the previous front
        * buffer before the worker pops the next frame.  This prevents flooding
@@ -362,6 +364,32 @@ dri3_kbase_execute_present_job(struct loader_dri3_drawable *draw,
    p_atomic_inc(&draw->kbase_presents_sent);
 }
 
+static unsigned
+dri3_kbase_find_inflight_pixmap_locked(struct loader_dri3_drawable *draw,
+                                       xcb_pixmap_t pixmap)
+{
+   for (unsigned i = 0; i < draw->xwl_inflight_count; i++) {
+      if (draw->xwl_inflight_pixmaps[i] == pixmap)
+         return i;
+   }
+   return draw->xwl_inflight_count;
+}
+
+static void
+dri3_kbase_release_inflight_pixmap(struct loader_dri3_drawable *draw,
+                                   xcb_pixmap_t pixmap)
+{
+   pthread_mutex_lock(&draw->present_mtx);
+   unsigned i = dri3_kbase_find_inflight_pixmap_locked(draw, pixmap);
+   if (i < draw->xwl_inflight_count) {
+      draw->xwl_inflight_count--;
+      draw->xwl_inflight_pixmaps[i] =
+         draw->xwl_inflight_pixmaps[draw->xwl_inflight_count];
+   }
+   pthread_cond_broadcast(&draw->present_cond);
+   pthread_mutex_unlock(&draw->present_mtx);
+}
+
 static void *
 dri3_kbase_present_worker(void *arg)
 {
@@ -369,17 +397,51 @@ dri3_kbase_present_worker(void *arg)
 
    pthread_mutex_lock(&draw->present_mtx);
    for (;;) {
-      while (draw->present_count == 0 && !draw->present_thread_stop)
-         pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+      struct timespec deadline;
+      bool deadline_set = false;
 
-      if (draw->present_count == 0 && draw->present_thread_stop)
-         break;
+      while (draw->present_count > 0 &&
+             draw->present_queue[draw->present_head].xwl_mailbox &&
+             !draw->present_thread_stop && !draw->present_drain_requested) {
+         if (draw->xwl_inflight_count >= 2) {
+            pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+            continue;
+         }
+
+         if (!draw->xwl_complete_pending)
+            break;
+
+         if (!deadline_set) {
+            clock_gettime(draw->present_cond_monotonic ? CLOCK_MONOTONIC
+                                                       : CLOCK_REALTIME,
+                          &deadline);
+            timespec_add_msec(&deadline, &deadline, 16);
+            deadline_set = true;
+         }
+         if (pthread_cond_timedwait(&draw->present_cond, &draw->present_mtx,
+                                    &deadline) == ETIMEDOUT)
+            draw->xwl_complete_pending = false;
+      }
+
+      if (draw->present_count == 0) {
+         if (draw->present_thread_stop)
+            break;
+         pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+         continue;
+      }
 
       struct loader_dri3_kbase_present_job job =
          draw->present_queue[draw->present_head];
       draw->present_head = (draw->present_head + 1) % LOADER_DRI3_MAX_BACK;
       draw->present_count--;
       draw->present_in_flight = true;
+      if (job.xwl_mailbox) {
+         unsigned i = dri3_kbase_find_inflight_pixmap_locked(draw, job.pixmap);
+         if (i == draw->xwl_inflight_count && i < LOADER_DRI3_MAX_BACK)
+            draw->xwl_inflight_pixmaps[draw->xwl_inflight_count++] = job.pixmap;
+         draw->xwl_complete_pending = true;
+         draw->xwl_complete_serial = job.serial;
+      }
       pthread_cond_broadcast(&draw->present_cond);
       pthread_mutex_unlock(&draw->present_mtx);
 
@@ -416,8 +478,12 @@ dri3_kbase_drain_present_worker(struct loader_dri3_drawable *draw)
       return;
 
    pthread_mutex_lock(&draw->present_mtx);
+   draw->present_drain_requested = true;
+   pthread_cond_broadcast(&draw->present_cond);
    while (draw->present_count > 0 || draw->present_in_flight)
       pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+   draw->present_drain_requested = false;
+   draw->xwl_complete_pending = false;
    pthread_mutex_unlock(&draw->present_mtx);
 }
 
@@ -428,8 +494,13 @@ dri3_kbase_stop_present_worker(struct loader_dri3_drawable *draw)
       return;
 
    pthread_mutex_lock(&draw->present_mtx);
+   draw->present_drain_requested = true;
+   pthread_cond_broadcast(&draw->present_cond);
    while (draw->present_count > 0 || draw->present_in_flight)
       pthread_cond_wait(&draw->present_cond, &draw->present_mtx);
+   draw->present_drain_requested = false;
+   draw->xwl_complete_pending = false;
+   draw->xwl_inflight_count = 0;
    draw->present_thread_stop = true;
    pthread_cond_broadcast(&draw->present_cond);
    pthread_mutex_unlock(&draw->present_mtx);
@@ -442,7 +513,10 @@ static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    if (draw->kbase_present) {
-      draw->max_num_back = (draw->swap_interval <= 0) ? 4 : 3;
+      draw->max_num_back =
+         (draw->is_xwayland && draw->swap_interval == 0 && !draw->sync_present)
+            ? 6
+            : ((draw->swap_interval <= 0) ? 4 : 3);
       if (draw->max_num_back > LOADER_DRI3_MAX_BACK)
          draw->max_num_back = LOADER_DRI3_MAX_BACK;
       return;
@@ -514,6 +588,8 @@ dri3_free_render_buffer(struct loader_dri3_drawable *draw,
       return;
 
    dri3_kbase_drain_present_worker(draw);
+   if (draw->kbase_present)
+      dri3_kbase_release_inflight_pixmap(draw, buffer->pixmap);
 
    if (buffer->dmabuf_fd >= 0) {
       close(buffer->dmabuf_fd);
@@ -636,6 +712,12 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->present_thread_running = false;
    draw->present_thread_stop = false;
    draw->present_in_flight = false;
+   draw->xwl_complete_pending = false;
+   draw->xwl_inflight_count = 0;
+   memset(draw->xwl_inflight_pixmaps, 0, sizeof(draw->xwl_inflight_pixmaps));
+   draw->xwl_complete_serial = 0;
+   draw->present_drain_requested = false;
+   draw->present_cond_monotonic = false;
    draw->present_head = 0;
    draw->present_tail = 0;
    draw->present_count = 0;
@@ -680,7 +762,17 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
          draw->sync_present =
             sync_present_opt && strcmp(sync_present_opt, "0") != 0;
          pthread_mutex_init(&draw->present_mtx, NULL);
-         pthread_cond_init(&draw->present_cond, NULL);
+         {
+            pthread_condattr_t attr;
+            pthread_condattr_init(&attr);
+            if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&draw->present_cond, &attr) == 0) {
+               draw->present_cond_monotonic = true;
+            } else {
+               pthread_cond_init(&draw->present_cond, NULL);
+            }
+            pthread_condattr_destroy(&attr);
+         }
       }
    }
 
@@ -826,6 +918,15 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
 
          draw->ust = ce->ust;
          draw->msc = ce->msc;
+
+         if (draw->kbase_present && draw->is_xwayland) {
+            pthread_mutex_lock(&draw->present_mtx);
+            if ((int32_t)(ce->serial - draw->xwl_complete_serial) >= 0) {
+               draw->xwl_complete_pending = false;
+               pthread_cond_broadcast(&draw->present_cond);
+            }
+            pthread_mutex_unlock(&draw->present_mtx);
+         }
       } else if (ce->serial == draw->eid) {
          draw->notify_ust = ce->ust;
          draw->notify_msc = ce->msc;
@@ -842,6 +943,8 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
          if (buf && buf->pixmap == ie->pixmap)
             buf->busy = 0;
       }
+      if (draw->kbase_present && draw->is_xwayland)
+         dri3_kbase_release_inflight_pixmap(draw, ie->pixmap);
       break;
    }
    }
@@ -1338,7 +1441,8 @@ dri3_flush_present_events(struct loader_dri3_drawable *draw)
 static void
 dri3_flush_present_events_maybe(struct loader_dri3_drawable *draw)
 {
-   if (draw->kbase_present && draw->swap_interval == 0 && !draw->first_init) {
+   if (draw->kbase_present && !draw->is_xwayland &&
+       draw->swap_interval == 0 && !draw->first_init) {
       uint32_t sent = p_atomic_read(&draw->kbase_presents_sent);
       if (sent == draw->kbase_presents_polled &&
           (os_time_get_nano() - draw->kbase_last_poll_ns) < 4000000)
@@ -1593,25 +1697,33 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
                ? XCB_NONE
                : back->sync_fence;
          kbase_job.options = options;
+         kbase_job.xwl_mailbox = false;
          kbase_job.target_msc = target_msc;
          kbase_job.divisor = divisor;
          kbase_job.remainder = remainder;
          kbase_fence = NULL;
 
          if (!draw->sync_present && dri3_kbase_ensure_present_worker(draw)) {
+            kbase_job.xwl_mailbox =
+               draw->is_xwayland && draw->swap_interval == 0 &&
+               default_swap_msc && !force_copy &&
+               !draw->have_fake_front && !region;
             pthread_mutex_lock(&draw->present_mtx);
             /* True MAILBOX coalescing for SwapInterval=0: if a previous
              * un-presented frame is still queued behind the active present,
              * supersede it in-place and immediately recycle its backbuffer so
              * GPU throughput is never throttled by X11 Present IPC roundtrips.
              */
+            unsigned prev_idx =
+               (draw->present_tail + LOADER_DRI3_MAX_BACK - 1) %
+               LOADER_DRI3_MAX_BACK;
             if (draw->swap_interval == 0 &&
                 default_swap_msc &&
                 !force_copy && !draw->have_fake_front &&
-                draw->present_count > 0) {
-               unsigned prev_idx =
-                  (draw->present_tail + LOADER_DRI3_MAX_BACK - 1) %
-                  LOADER_DRI3_MAX_BACK;
+                draw->present_count > 0 &&
+                (!draw->is_xwayland ||
+                 (kbase_job.xwl_mailbox &&
+                  draw->present_queue[prev_idx].xwl_mailbox))) {
                kbase_superseded = draw->present_queue[prev_idx];
                draw->present_queue[prev_idx] = kbase_job;
                kbase_has_superseded = true;

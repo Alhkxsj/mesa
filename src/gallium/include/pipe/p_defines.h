@@ -361,6 +361,7 @@ enum pipe_flush_flags
    PIPE_FLUSH_BOTTOM_OF_PIPE = (1 << 6),
    /* this is triggered internally and does not signal the end of commands */
    PIPE_FLUSH_INTERMEDIATE = (1 << 7),
+   PIPE_FLUSH_NO_SWAP_WAIT = (1 << 8),
 };
 
 /**
