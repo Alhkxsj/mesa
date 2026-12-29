@@ -223,6 +223,9 @@ struct wsi_wl_swapchain {
    bool mailbox_pacing;
    bool mailbox_frame_ready;
    int32_t mailbox_pending_image;
+   VkRectLayerKHR mailbox_pending_damage_rects[4];
+   uint32_t mailbox_pending_damage_count;
+   bool mailbox_pending_damage_full;
    struct wl_callback *mailbox_frame;
    uint64_t mailbox_last_poll_ns;
    uint32_t last_acquired_idx;
@@ -3047,10 +3050,8 @@ wsi_wl_poll_events_nonblock(struct wsi_wl_swapchain *chain)
 }
 
 static VkResult
-wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
-                            uint32_t image_index,
-                            const VkPresentRegionKHR *damage,
-                            uint64_t timeout);
+wsi_wl_commit_pending_mailbox_image(struct wsi_wl_swapchain *chain,
+                                    uint64_t timeout);
 
 static VkResult
 wsi_wl_find_ready_image(struct wsi_wl_swapchain *chain, uint32_t start,
@@ -3170,8 +3171,7 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
       if (!deadline && timeout)
          deadline = os_time_get_absolute_timeout(timeout);
       if (chain->mailbox_frame_ready && chain->mailbox_pending_image >= 0) {
-         result = wsi_wl_commit_mailbox_image(chain, chain->mailbox_pending_image,
-                                              NULL, timeout);
+         result = wsi_wl_commit_pending_mailbox_image(chain, timeout);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -3467,6 +3467,14 @@ wsi_wl_attach_fence_if_needed(struct wsi_wl_swapchain *chain,
 
 static const struct wl_callback_listener mailbox_frame_listener;
 
+static void
+wsi_wl_clear_pending_mailbox_image(struct wsi_wl_swapchain *chain)
+{
+   chain->mailbox_pending_image = -1;
+   chain->mailbox_pending_damage_count = 0;
+   chain->mailbox_pending_damage_full = true;
+}
+
 static VkResult
 wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
                             uint32_t image_index,
@@ -3479,7 +3487,7 @@ wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
-   chain->mailbox_pending_image = -1;
+   wsi_wl_clear_pending_mailbox_image(chain);
    chain->images[image_index].base.skip_dmabuf_sync = false;
    chain->images[image_index].wait_for_fence_on_release = true;
    wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
@@ -3517,6 +3525,20 @@ wsi_wl_commit_mailbox_image(struct wsi_wl_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static VkResult
+wsi_wl_commit_pending_mailbox_image(struct wsi_wl_swapchain *chain,
+                                    uint64_t timeout)
+{
+   const VkPresentRegionKHR damage = {
+      .rectangleCount = chain->mailbox_pending_damage_count,
+      .pRectangles = chain->mailbox_pending_damage_rects,
+   };
+   const bool partial =
+      !chain->mailbox_pending_damage_full && damage.rectangleCount > 0;
+   return wsi_wl_commit_mailbox_image(chain, chain->mailbox_pending_image,
+                                      partial ? &damage : NULL, timeout);
+}
+
 static void
 mailbox_frame_handle_done(void *data, struct wl_callback *callback, uint32_t serial)
 {
@@ -3528,7 +3550,7 @@ mailbox_frame_handle_done(void *data, struct wl_callback *callback, uint32_t ser
    chain->mailbox_frame_ready = true;
 
    if (!chain->retired && chain->mailbox_pending_image >= 0)
-      wsi_wl_commit_mailbox_image(chain, chain->mailbox_pending_image, NULL, 0);
+      wsi_wl_commit_pending_mailbox_image(chain, 0);
 }
 
 static const struct wl_callback_listener mailbox_frame_listener = {
@@ -3588,9 +3610,11 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    if (pace)
       wsi_wl_poll_events_nonblock(chain);
 
-   if (chain->mailbox_pending_image >= 0) {
+   const bool replaced_pending = chain->mailbox_pending_image >= 0;
+   if (replaced_pending) {
       uint32_t old_idx = (uint32_t)chain->mailbox_pending_image;
-      chain->mailbox_pending_image = -1;
+      wsi_wl_clear_pending_mailbox_image(chain);
+      damage = NULL;
       chain->images[old_idx].base.skip_dmabuf_sync = true;
       chain->images[old_idx].needs_fence_wait = true;
       chain->images[old_idx].busy = false;
@@ -3602,6 +3626,14 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
       chain->images[image_index].base.skip_dmabuf_sync = true;
       chain->images[image_index].busy = true;
+      if (damage && damage->pRectangles && damage->rectangleCount > 0 &&
+          damage->rectangleCount <=
+             ARRAY_SIZE(chain->mailbox_pending_damage_rects)) {
+         typed_memcpy(chain->mailbox_pending_damage_rects, damage->pRectangles,
+                      damage->rectangleCount);
+         chain->mailbox_pending_damage_count = damage->rectangleCount;
+         chain->mailbox_pending_damage_full = false;
+      }
       chain->mailbox_pending_image = (int32_t)image_index;
       return VK_SUCCESS;
    }
@@ -3970,6 +4002,8 @@ static void
 wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
                             const VkAllocationCallbacks *pAllocator)
 {
+   wsi_wl_clear_pending_mailbox_image(chain);
+
    /* Force wayland-client to release fd sent during the swapchain
     * creation (see MAX_FDS_OUT) to avoid filling up VRAM with
     * released buffers.
@@ -3981,7 +4015,6 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
 
    if (chain->mailbox_frame)
       wl_callback_destroy(chain->mailbox_frame);
-   chain->mailbox_pending_image = -1;
    if (chain->frame)
       wl_callback_destroy(chain->frame);
    if (chain->tearing_control)
@@ -4068,6 +4101,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        * concurrently with this function. Next call to acquire or present will immediately
        * return OUT_OF_DATE. */
       old_chain->retired = true;
+      wsi_wl_clear_pending_mailbox_image(old_chain);
    }
 
    /* We need to allocate the chain handle early, since display initialization code relies on it.
@@ -4237,7 +4271,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    }
    assert(num_images <= image_capacity);
    chain->mailbox_frame_ready = true;
-   chain->mailbox_pending_image = -1;
+   wsi_wl_clear_pending_mailbox_image(chain);
    if (chain->mailbox_pacing)
       chain->base.async_present_fence_wait = true;
    chain->base.destroy = wsi_wl_swapchain_destroy;

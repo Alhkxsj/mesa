@@ -373,6 +373,8 @@ write_failed:
 
 #define KBASE_POWER_POLL_MS             4u
 #define KBASE_POWER_SEND_MS             24u
+#define KBASE_POWER_DESKTOP_POLL_MS     16u
+#define KBASE_POWER_DESKTOP_SEND_MS     48u
 #define KBASE_POWER_IDLE_PARK_US        250000ull
 #define KBASE_POWER_CONNECT_TRIES       50
 #define KBASE_POWER_MAX_RESPAWNS        3
@@ -713,6 +715,11 @@ static void *
 kbase_power_client_thread(void *arg)
 {
    struct panvk_kbase_dvfs_state *state = arg;
+   const bool desktop = state->profile == PANVK_POWER_PROFILE_DESKTOP;
+   const uint64_t poll_ns =
+      (desktop ? KBASE_POWER_DESKTOP_POLL_MS : KBASE_POWER_POLL_MS) * 1000000ull;
+   const uint64_t send_us =
+      (desktop ? KBASE_POWER_DESKTOP_SEND_MS : KBASE_POWER_SEND_MS) * 1000ull;
    uint64_t prev_poll_ticks = 0;
    uint64_t last_send_ticks = 0;
    uint64_t prev_submits = 0;
@@ -771,8 +778,7 @@ kbase_power_client_thread(void *arg)
          (last_send_ticks == 0) ||
          (report_idle_us >= KBASE_POWER_IDLE_PARK_US) ||
          (now_t > last_send_ticks &&
-          kbase_dvfs_ticks_to_us(now_t - last_send_ticks) >=
-             KBASE_POWER_SEND_MS * 1000ull);
+          kbase_dvfs_ticks_to_us(now_t - last_send_ticks) >= send_us);
       bool sent = false;
       if (need_send) {
          sent = kbase_powerd_send(state, report_idle_us);
@@ -796,8 +802,7 @@ kbase_power_client_thread(void *arg)
       }
 
       struct timespec ts;
-      timespec_from_nsec(&ts, (uint64_t)os_time_get_nano() +
-                                 KBASE_POWER_POLL_MS * 1000000ull);
+      timespec_from_nsec(&ts, (uint64_t)os_time_get_nano() + poll_ns);
       pthread_cond_timedwait(&state->power_cond, &state->power_lock, &ts);
    }
    pthread_mutex_unlock(&state->power_lock);
