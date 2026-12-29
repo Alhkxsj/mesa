@@ -773,6 +773,8 @@ panfrost_destroy(struct pipe_context *pipe)
 
    u_printf_destroy(&panfrost->printf.ctx);
    panfrost_bo_unreference(panfrost->printf.bo);
+   panfrost_bo_unreference(panfrost->poly_heap.state);
+   panfrost_bo_unreference(panfrost->poly_heap.buffer);
    panfrost_bo_unreference(panfrost->gs_xfb_counters_bo);
    panfrost_bo_unreference(panfrost->gs_query_counters_bo);
 
@@ -883,14 +885,6 @@ panfrost_emit_write_timestamp(struct panfrost_context *ctx,
    screen->vtbl.emit_write_timestamp(batch, rsrc, offset);
 }
 
-struct panfrost_gs_query_counters {
-   uint64_t prims_gen[PAN_GS_MAX_XFB_STREAMS];
-   struct {
-      uint64_t written, needed;
-   } tf[PAN_GS_MAX_XFB_STREAMS];
-   uint64_t stat_gs_prims, stat_clip_inv, stat_clip_prims;
-};
-
 static void
 panfrost_gs_upload_offsets(struct panfrost_context *ctx)
 {
@@ -922,16 +916,8 @@ panfrost_gs_flush_counters(struct panfrost_context *ctx,
    }
 }
 
-bool panfrost_gs_prepare_queries(struct panfrost_batch *batch,
-                                 struct pan_gs_xfb_prep_args *xfb,
-                                 struct pan_gs_compact_args *compact,
-                                 unsigned rast_stream);
-
 bool
-panfrost_gs_prepare_queries(struct panfrost_batch *batch,
-                            struct pan_gs_xfb_prep_args *xfb,
-                            struct pan_gs_compact_args *compact,
-                            unsigned rast_stream)
+panfrost_prepare_geom_queries(struct panfrost_batch *batch)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_device *dev = pan_device(ctx->base.screen);
@@ -960,6 +946,18 @@ panfrost_gs_prepare_queries(struct panfrost_batch *batch,
    panfrost_batch_write_bo(batch, ctx->gs_xfb_counters_bo);
    panfrost_batch_write_bo(batch, ctx->gs_query_counters_bo);
 
+   return true;
+}
+
+bool
+panfrost_gs_prepare_queries(struct panfrost_batch *batch,
+                            struct pan_gs_xfb_prep_args *xfb,
+                            struct pan_gs_compact_args *compact,
+                            unsigned rast_stream)
+{
+   if (!panfrost_prepare_geom_queries(batch))
+      return false;
+   struct panfrost_context *ctx = batch->ctx;
    uint64_t base = ctx->gs_query_counters_bo->ptr.gpu;
 #define GS_COUNTER(field) (base + offsetof(struct panfrost_gs_query_counters, field))
    for (unsigned s = 0; s < PAN_GS_MAX_XFB_STREAMS; ++s) {

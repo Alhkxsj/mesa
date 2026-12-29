@@ -578,6 +578,8 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       case MESA_SHADER_FRAGMENT:
       case MESA_SHADER_COMPUTE:
          break;
+      case MESA_SHADER_TESS_CTRL:
+      case MESA_SHADER_TESS_EVAL:
       case MESA_SHADER_GEOMETRY:
          if (dev->arch < 10 || !panfrost_has_gl3(dev))
             continue;
@@ -803,7 +805,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->glsl_feature_level =
    caps->glsl_feature_level_compatibility =
-      (dev->arch >= 10 && is_gl3) ? 410 : (is_gl3 ? 330 : 140);
+      (dev->arch >= 10 && is_gl3) ? 460 : (is_gl3 ? 330 : 140);
    caps->essl_feature_level = dev->arch >= 6 ? 320 : 310;
 
    caps->constant_buffer_offset_alignment = 16;
@@ -943,6 +945,8 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    }
 
    if (dev->arch >= 10 && is_gl3) {
+      caps->max_shader_patch_varyings = 32;
+      modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
       caps->max_gs_invocations = 32;
       caps->max_geometry_output_vertices = 256;
       caps->max_geometry_total_output_components = 1024;
@@ -998,7 +1002,8 @@ void
 panfrost_gs_destroy_screen_helpers(struct panfrost_screen *screen)
 {
    struct panfrost_gs_internal_cs *helpers[] = {
-      screen->gs_prep, screen->gs_compact, screen->gs_compact_flat,
+      screen->gs_prep, screen->tess_gs_link,
+      screen->gs_compact, screen->gs_compact_flat,
       screen->gs_xfb_prep, screen->gs_xfb_copy,
    };
 

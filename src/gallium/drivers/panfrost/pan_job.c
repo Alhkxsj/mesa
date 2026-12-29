@@ -460,9 +460,7 @@ panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
    unsigned size = pan_get_total_stack_size(size_per_thread, thread_tls_alloc,
                                             core_id_range);
 
-   if (batch->scratchpad) {
-      assert(panfrost_bo_size(batch->scratchpad) >= size);
-   } else {
+   if (!batch->scratchpad || panfrost_bo_size(batch->scratchpad) < size) {
       batch->scratchpad =
          panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
                                   MESA_SHADER_VERTEX, "Thread local storage");
@@ -478,9 +476,7 @@ struct panfrost_bo *
 panfrost_batch_get_shared_memory(struct panfrost_batch *batch, unsigned size,
                                  unsigned workgroup_count)
 {
-   if (batch->shared_memory) {
-      assert(panfrost_bo_size(batch->shared_memory) >= size);
-   } else {
+   if (!batch->shared_memory || panfrost_bo_size(batch->shared_memory) < size) {
       batch->shared_memory = panfrost_batch_create_bo(
          batch, size, PAN_BO_INVISIBLE, MESA_SHADER_VERTEX,
          "Workgroup shared memory");

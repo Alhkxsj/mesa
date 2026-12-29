@@ -1540,10 +1540,13 @@ static void
 csf_emit_shader_regs(struct panfrost_batch *batch, mesa_shader_stage stage,
                      uint64_t shader)
 {
-   uint64_t resources = panfrost_emit_resources(batch, stage);
-
    assert(stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT ||
           stage == MESA_SHADER_COMPUTE);
+
+   if (stage == MESA_SHADER_VERTEX && batch->ctx->active_rast_vs &&
+       panfrost_last_geom_stage(batch->ctx) == MESA_SHADER_TESS_EVAL)
+      stage = MESA_SHADER_TESS_EVAL;
+   uint64_t resources = panfrost_emit_resources(batch, stage);
 
 #if PAN_ARCH >= 12
    unsigned offset = (stage == MESA_SHADER_FRAGMENT) ? 2 : 0;

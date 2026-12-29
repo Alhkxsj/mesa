@@ -19,6 +19,8 @@
 #include "pan_context.h"
 #include "pan_compiler.h"
 #include "pan_gs.h"
+#include "pan_tess.h"
+#include "poly/geometry.h"
 #include "pan_nir.h"
 #include "pan_trace.h"
 #include "compiler/bifrost/bifrost_compile.h"
@@ -516,12 +518,25 @@ load_gs_out_buf_addr(nir_builder *b, void *data)
                                  .range = 8);
 }
 
+#define PAN_TESS_PATCH_SHIFT 13
+static_assert(POLY_TES_PATCH_ID_STRIDE == (1u << PAN_TESS_PATCH_SHIFT),
+              "Tessellation patch ID mismatch");
+
+static const struct pan_nir_tess_options tess_options = {
+   .callbacks.load_params_addr = load_gs_params_addr,
+   .patch_id_shift = PAN_TESS_PATCH_SHIFT,
+};
+
 static const struct pan_nir_gs_options gs_options = {
    .callbacks = {
       .load_params_addr = load_gs_params_addr,
       .load_gs_out_buf_addr = load_gs_out_buf_addr,
    },
-   .has_tessellation = false,
+   .has_tessellation = true,
+   .tess_index_buf_off_B = offsetof(struct pan_tess_params, poly.index_buffer),
+   .tess_patches_per_inst_off_B =
+      offsetof(struct pan_tess_params, poly.patches_per_instance),
+   .tess_prim_id_shift = PAN_TESS_PATCH_SHIFT,
 };
 
 static void
@@ -531,12 +546,14 @@ panfrost_compile_gs_cs(struct panfrost_context *ctx, nir_shader *nir,
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
    bool from_vs = nir->info.stage == MESA_SHADER_VERTEX;
    uint64_t attributes = from_vs ? nir->info.inputs_read : 0;
+   unsigned local_size = nir->info.stage == MESA_SHADER_TESS_CTRL
+                            ? nir->info.tess.tcs_vertices_out : 64;
 
    nir->info.stage = MESA_SHADER_COMPUTE;
    nir->info.next_stage = MESA_SHADER_NONE;
    nir->options = screen->base.nir_options[MESA_SHADER_COMPUTE];
    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
-   nir->info.workgroup_size[0] = 64;
+   nir->info.workgroup_size[0] = local_size;
    nir->info.workgroup_size[1] = 1;
    nir->info.workgroup_size[2] = 1;
    nir->info.workgroup_size_variable = false;
@@ -546,6 +563,8 @@ panfrost_compile_gs_cs(struct panfrost_context *ctx, nir_shader *nir,
    nir->info.inputs_read = 0;
    nir->info.outputs_written = 0;
    nir->info.outputs_read = 0;
+   nir->info.patch_inputs_read = 0;
+   nir->info.patch_outputs_written = 0;
    nir->info.inputs_read_indirectly = 0;
    nir->info.outputs_written_indirectly = 0;
    nir->info.clip_distance_array_size = 0;
@@ -605,6 +624,78 @@ panfrost_get_vs_gs_in(struct panfrost_context *ctx)
    return prog;
 }
 
+static nir_shader *
+build_passthrough_tcs(struct panfrost_context *ctx, uint64_t mask,
+                      unsigned vertices)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TESS_CTRL, ctx->base.screen->nir_options[MESA_SHADER_TESS_CTRL],
+      "Panfrost passthrough TCS");
+   b.shader->info.io_lowered = true;
+   b.shader->info.tess.tcs_vertices_out = vertices;
+   nir_def *id = nir_load_invocation_id(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   u_foreach_bit64(loc, mask) {
+      nir_io_semantics sem = {.location = loc, .num_slots = 1};
+      nir_def *v = nir_load_per_vertex_input(
+         &b, 4, 32, id, zero, .base = b.shader->num_inputs++,
+         .dest_type = nir_type_uint32, .io_semantics = sem);
+      nir_store_per_vertex_output(&b, v, id, zero,
+                                  .base = b.shader->num_outputs++,
+                                  .src_type = nir_type_uint32,
+                                  .io_semantics = sem, .write_mask = 0xf);
+   }
+
+   nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+   nir_store_output(&b, nir_load_tess_level_outer_default(&b), zero,
+                    .base = b.shader->num_outputs++, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = VARYING_SLOT_TESS_LEVEL_OUTER);
+   nir_store_output(&b, nir_load_tess_level_inner_default(&b), zero,
+                    .base = b.shader->num_outputs++, .write_mask = 3,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = VARYING_SLOT_TESS_LEVEL_INNER);
+   nir_pop_if(&b, NULL);
+   return b.shader;
+}
+
+struct panfrost_tcs_compiled *
+panfrost_get_tcs_compiled(struct panfrost_context *ctx)
+{
+   struct panfrost_uncompiled_shader *tcs = ctx->uncompiled[MESA_SHADER_TESS_CTRL];
+   struct panfrost_uncompiled_shader *so = tcs ?: ctx->uncompiled[MESA_SHADER_VERTEX];
+   unsigned vertices = tcs ? tcs->nir->info.tess.tcs_vertices_out
+                           : ctx->patch_vertices;
+   if (!so || !vertices || vertices > PAN_MAX_PATCH_VERTICES)
+      return NULL;
+
+   simple_mtx_lock(&so->lock);
+   struct panfrost_tcs_compiled *prog = so->tcs_compiled;
+   while (prog && prog->vertices_out != vertices)
+      prog = prog->next;
+   if (!prog) {
+      nir_shader *nir = tcs ? nir_shader_clone(NULL, so->nir)
+         : build_passthrough_tcs(ctx, so->vs_gs_outputs_mask, vertices);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+      prog = rzalloc(so, struct panfrost_tcs_compiled);
+      prog->vertices_out = vertices;
+      pan_nir_tess_collect_tcs_outputs(nir, &prog->outputs);
+      prog->stride_el = ALIGN_POT(poly_tcs_out_stride_el(
+         prog->outputs.nr_patch_out, vertices, prog->outputs.per_vtx_mask), 4);
+      NIR_PASS(_, nir, pan_nir_lower_tcs_to_cs, &tess_options,
+               prog->outputs.per_vtx_mask, prog->outputs.nr_patch_out,
+               prog->stride_el, vertices);
+      prog->cs = rzalloc(prog, struct panfrost_compiled_shader);
+      panfrost_compile_gs_cs(ctx, nir, prog->cs);
+      prog->next = so->tcs_compiled;
+      so->tcs_compiled = prog;
+   }
+   simple_mtx_unlock(&so->lock);
+   return prog;
+}
+
 static void
 panfrost_gs_collect_xfb(struct panfrost_gs_compiled *gs,
                         const nir_xfb_info *xfb)
@@ -637,12 +728,18 @@ panfrost_gs_collect_info(struct panfrost_gs_compiled *gs, nir_shader *nir)
    const uint64_t mask = gs->out_info.outputs_mask;
    gs->outputs_mask = mask;
    gs->out_stride_B = util_bitcount64(mask) * 16;
-   gs->vertices_out = nir->info.gs.vertices_out;
-   gs->invocations = MAX2(nir->info.gs.invocations, 1);
-   gs->input_prim = nir->info.gs.input_primitive;
-   gs->output_prim = nir->info.gs.output_primitive;
-   gs->reduced_out_prim = u_reduced_prim(gs->output_prim);
-   gs->active_stream_mask = nir->info.gs.active_stream_mask ?: 1;
+   if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+      gs->vertices_out = nir->info.gs.vertices_out;
+      gs->invocations = MAX2(nir->info.gs.invocations, 1);
+      gs->input_prim = nir->info.gs.input_primitive;
+      gs->output_prim = nir->info.gs.output_primitive;
+      gs->reduced_out_prim = u_reduced_prim(gs->output_prim);
+      gs->active_stream_mask = nir->info.gs.active_stream_mask ?: 1;
+   } else {
+      gs->reduced_out_prim = nir->info.tess.point_mode ? MESA_PRIM_POINTS :
+         nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES
+            ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+   }
    gs->clip_dist_count = MIN2(nir->info.clip_distance_array_size, 8);
    gs->cull_dist_count = MIN2(nir->info.cull_distance_array_size, 8);
    gs->writes_viewport = mask & VARYING_BIT_VIEWPORT;
@@ -671,19 +768,23 @@ panfrost_gs_collect_info(struct panfrost_gs_compiled *gs, nir_shader *nir)
    panfrost_gs_collect_xfb(gs, nir->xfb_info);
 }
 
+static nir_def *
+load_tes_out_buf_addr(nir_builder *b, void *data)
+{
+   nir_def *params = load_gs_params_addr(b, data);
+   return nir_load_global(
+      b, 1, 64,
+      nir_iadd_imm(b, params, offsetof(struct pan_tess_params, tes_out_buf_addr)),
+      .align_mul = 8);
+}
+
 static void
-panfrost_compile_gs_rast(struct panfrost_context *ctx,
-                         struct panfrost_gs_compiled *gs,
+panfrost_compile_rast_vs(struct panfrost_context *ctx,
+                         struct panfrost_gs_compiled *gs, nir_shader *nir,
                          uint32_t noperspective_varyings)
 {
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
-   nir_shader *nir = pan_nir_build_gs_rast_vs(
-      screen->base.nir_options[MESA_SHADER_VERTEX], &gs_options.callbacks,
-      "panfrost_gs_rast_vs", &gs->out_info, gs->out_stride_B,
-      gs->clip_dist_count, gs->cull_dist_count, gs->writes_psiz,
-      gs->writes_layer, gs->writes_prim_id, false);
    nir->info.first_ubo_is_default_ubo = true;
-   pan_preprocess_nir(nir, screen->dev.arch);
    NIR_PASS(_, nir, panfrost_nir_lower_cull_distance_vs);
    pan_varying_collect_formats(&gs->rast_varying_layout, nir, screen->dev.arch);
    pan_build_varying_layout_compact(&gs->rast_varying_layout, nir,
@@ -697,6 +798,24 @@ panfrost_compile_gs_rast(struct panfrost_context *ctx,
                            false, &res);
    panfrost_shader_upload(screen, &ctx->shaders, &ctx->descs, gs->gs_rast,
                           &res);
+}
+
+static void
+panfrost_compile_gs_rast(struct panfrost_context *ctx,
+                         struct panfrost_gs_compiled *gs,
+                         uint32_t noperspective_varyings)
+{
+   struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+   struct pan_nir_gs_callbacks callbacks = gs_options.callbacks;
+   if (gs->tes_as_cs)
+      callbacks.load_gs_out_buf_addr = load_tes_out_buf_addr;
+   nir_shader *nir = pan_nir_build_gs_rast_vs(
+      screen->base.nir_options[MESA_SHADER_VERTEX], &callbacks,
+      "panfrost_gs_rast_vs", &gs->out_info, gs->out_stride_B,
+      gs->clip_dist_count, gs->cull_dist_count, gs->writes_psiz,
+      gs->writes_layer, gs->writes_prim_id, false);
+   pan_preprocess_nir(nir, screen->dev.arch);
+   panfrost_compile_rast_vs(ctx, gs, nir, noperspective_varyings);
 }
 
 static struct panfrost_gs_compiled *
@@ -746,6 +865,84 @@ panfrost_get_gs_compiled(struct panfrost_context *ctx)
                                      ctx->uncompiled[MESA_SHADER_FRAGMENT]);
 }
 
+struct panfrost_gs_compiled *
+panfrost_get_tes_compiled(struct panfrost_context *ctx)
+{
+   struct panfrost_uncompiled_shader *so = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   if (!so)
+      return NULL;
+
+   const struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
+   uint32_t noperspective = fs ? fs->noperspective_varyings : 0;
+   const struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
+   const shader_info *info = &so->nir->info;
+   simple_mtx_lock(&so->lock);
+   if (!so->gs_compiled) {
+      nir_shader *nir = nir_shader_clone(NULL, so->nir);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      so->gs_compiled = rzalloc(so, struct panfrost_gs_compiled);
+      panfrost_gs_collect_info(so->gs_compiled, nir);
+      ralloc_free(nir);
+   }
+
+   struct panfrost_gs_compiled *first = so->gs_compiled;
+   bool discard = rast->rasterizer_discard || rast->rasterization_stream;
+   bool compact = !discard &&
+      (first->writes_viewport || first->cull_dist_count ||
+       (first->reduced_out_prim == MESA_PRIM_TRIANGLES &&
+        rast->fill_front != PIPE_POLYGON_MODE_FILL));
+   bool use_tes_cs = ctx->uncompiled[MESA_SHADER_GEOMETRY] || compact ||
+                     (ctx->streamout.num_targets && first->xfb_copy_count) ||
+                     info->writes_memory;
+   enum tess_primitive_mode mode = info->tess._primitive_mode;
+   if (use_tes_cs && !first->gs_cs) {
+      nir_shader *nir = nir_shader_clone(NULL, so->nir);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, pan_nir_lower_tes, &tess_options, false, mode,
+               first->outputs_mask, first->out_stride_B);
+      first->gs_cs = rzalloc(first, struct panfrost_compiled_shader);
+      first->gs_cs->stream_output = so->stream_output;
+      panfrost_compile_gs_cs(ctx, nir, first->gs_cs);
+   }
+
+   struct panfrost_gs_compiled *tes = first;
+   while (tes->gs_rast &&
+          (tes->gs_rast->key.vs.noperspective_varyings != noperspective ||
+           tes->tes_as_cs != use_tes_cs)) {
+      if (!tes->next) {
+         tes->next = ralloc_memdup(so, first, sizeof(*first));
+         tes->next->next = NULL;
+         tes->next->gs_rast = NULL;
+         memset(&tes->next->rast_varying_layout, 0,
+                sizeof(tes->next->rast_varying_layout));
+      }
+      tes = tes->next;
+   }
+   if (!tes->gs_rast) {
+      tes->tes_as_cs = use_tes_cs;
+      if (use_tes_cs) {
+         panfrost_compile_gs_rast(ctx, tes, noperspective);
+      } else {
+         nir_shader *nir = nir_shader_clone(NULL, so->nir);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, pan_nir_remove_xfb);
+         NIR_PASS(_, nir, pan_nir_lower_tes, &tess_options, true, mode, 0, 0);
+         nir->info.stage = MESA_SHADER_VERTEX;
+         nir->info.next_stage = MESA_SHADER_FRAGMENT;
+         nir->options = ctx->base.screen->nir_options[MESA_SHADER_VERTEX];
+         memset(&nir->info.vs, 0, sizeof(nir->info.vs));
+         nir->info.inputs_read = nir->info.inputs_read_indirectly = 0;
+         nir->info.patch_inputs_read = 0;
+         nir->num_inputs = 0;
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+         panfrost_compile_rast_vs(ctx, tes, nir, noperspective);
+      }
+   }
+   simple_mtx_unlock(&so->lock);
+   return tes;
+}
+
 static void
 panfrost_build_vs_key(struct panfrost_context *ctx,
                       struct panfrost_vs_key *key,
@@ -788,7 +985,9 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
          key->line_smooth = rast->line_smooth;
    }
 
-   if (gs) {
+   if (!gs && ctx->uncompiled[MESA_SHADER_TESS_EVAL] && ctx->active_rast_vs) {
+      key->vs_varying_layout = ctx->active_rast_vs->info.varyings.formats;
+   } else if (gs) {
       key->cull_distance_size = gs->cull_dist_count;
       key->vs_varying_layout = gs->rast_varying_layout;
    } else {
@@ -961,6 +1160,10 @@ static void
 panfrost_bind_tes_state(struct pipe_context *pctx, void *hwcso)
 {
    panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_TESS_EVAL);
+   struct panfrost_context *ctx = pan_context(pctx);
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   ctx->dirty |= PAN_DIRTY_RASTERIZER;
 }
 
 static void
@@ -1122,6 +1325,16 @@ panfrost_create_shader_state(struct pipe_context *pctx,
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
    }
 
+   if (nir->info.stage == MESA_SHADER_TESS_EVAL &&
+       !(nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) {
+      nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                       .base = nir->num_outputs++, .write_mask = 1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID);
+      nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   }
+
    if (panfrost_defer_shader_variant(nir))
       return so;
 
@@ -1204,6 +1417,9 @@ panfrost_delete_shader_state(struct pipe_context *pctx, void *so)
    panfrost_release_shader_bos(cso->xfb);
    free(cso->xfb);
    panfrost_release_shader_bos(cso->vs_gs_in);
+   for (struct panfrost_tcs_compiled *tcs = cso->tcs_compiled; tcs;
+        tcs = tcs->next)
+      panfrost_release_shader_bos(tcs->cs);
    if (cso->gs_compiled) {
       panfrost_release_shader_bos(cso->gs_compiled->gs_cs);
       for (struct panfrost_gs_compiled *gs = cso->gs_compiled; gs;

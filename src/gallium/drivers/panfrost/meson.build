@@ -105,7 +105,7 @@ foreach ver : panfrost_versions
   if ver in ['4', '5', '6', '7', '9']
     files_panfrost_vx += ['pan_jm.c']
   elif ver in ['10', '11', '12', '13', '14']
-    files_panfrost_vx += ['pan_csf.c', 'pan_gs.c']
+    files_panfrost_vx += ['pan_csf.c', 'pan_gs.c', 'pan_tess.c', 'pan_tess.h']
   endif
 
   if ver not in ['4', '5']

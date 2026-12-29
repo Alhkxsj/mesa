@@ -40,6 +40,10 @@ static unsigned
 sysval_for_intrinsic(unsigned arch, nir_intrinsic_instr *intr, unsigned *offset)
 {
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_tess_level_outer_default:
+      return PAN_SYSVAL_TESS_OUTER_DEFAULT;
+   case nir_intrinsic_load_tess_level_inner_default:
+      return PAN_SYSVAL_TESS_INNER_DEFAULT;
    case nir_intrinsic_load_push_constant:
       switch (nir_intrinsic_base(intr)) {
       case PAN_GS_SYSVAL_PARAMS_BASE:

@@ -177,6 +177,9 @@ struct panfrost_context {
    unsigned base_vertex;
    unsigned base_instance;
    enum mesa_prim active_prim;
+   struct {
+      struct panfrost_bo *buffer, *state;
+   } poly_heap;
    uint8_t patch_vertices;
    float default_outer_level[4];
    float default_inner_level[2];
@@ -347,6 +350,8 @@ enum pan_sysval_type {
    PAN_SYSVAL_GS_PARAMS = 21,
    PAN_SYSVAL_GS_OUT_BUF = 22,
    PAN_SYSVAL_ACTIVE_VIEWPORT = 23,
+   PAN_SYSVAL_TESS_OUTER_DEFAULT,
+   PAN_SYSVAL_TESS_INNER_DEFAULT,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
@@ -494,6 +499,7 @@ struct panfrost_uncompiled_shader {
    struct panfrost_compiled_shader *vs_gs_in;
    uint64_t vs_gs_outputs_mask;
    struct panfrost_gs_compiled *gs_compiled;
+   struct panfrost_tcs_compiled *tcs_compiled;
 
    /* On fragments shaders, bit mask of varyings using noprespective
     * interpolation, starting at VARYING_SLOT_VAR0 */

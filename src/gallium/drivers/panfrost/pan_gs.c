@@ -3,6 +3,7 @@
 #include "pan_cmdstream.h"
 #include "pan_csf.h"
 #include "pan_gs.h"
+#include "pan_tess.h"
 #include "pan_screen.h"
 #include "pan_shader.h"
 #include "util/u_memory.h"
@@ -10,11 +11,6 @@
 uint64_t GENX(panfrost_gs_emit_cs_state)(struct panfrost_batch *batch,
                                          mesa_shader_stage stage,
                                          struct panfrost_compiled_shader *cs);
-bool GENX(panfrost_gs_emit_raster_state)(struct panfrost_batch *batch);
-bool panfrost_gs_prepare_queries(struct panfrost_batch *batch,
-                                 struct pan_gs_xfb_prep_args *xfb,
-                                 struct pan_gs_compact_args *compact,
-                                 unsigned rast_stream);
 
 static nir_def *
 load_helper_args_addr(nir_builder *b, UNUSED void *data)
@@ -119,7 +115,7 @@ alloc_storage(struct panfrost_batch *batch, uint64_t size, const char *label)
 
 static uint64_t
 prepare_storage(struct panfrost_batch *batch, const struct pan_shader_info *info,
-                bool indirect)
+                bool indirect, unsigned local_size)
 {
    if (!info->wls_size) {
       batch->stack_size = MAX2(batch->stack_size, info->tls_size);
@@ -127,7 +123,7 @@ prepare_storage(struct panfrost_batch *batch, const struct pan_shader_info *info
    }
 
    struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
-   struct pan_compute_dim local = {indirect ? 64 : 1, 1, 1};
+   struct pan_compute_dim local = {local_size, 1, 1};
    struct pan_compute_dim grid = {1, 1, 1};
    struct pan_tls_info tls = {
       .tls.size = info->tls_size,
@@ -155,11 +151,12 @@ prepare_storage(struct panfrost_batch *batch, const struct pan_shader_info *info
 
 static bool
 dispatch_cs(struct panfrost_batch *batch, const struct pan_shader_info *info,
-            uint64_t spd, uint64_t resources, uint64_t fau, uint64_t indirect_addr)
+            uint64_t spd, uint64_t resources, uint64_t fau, uint64_t indirect_addr,
+            unsigned local_size)
 {
    struct cs_builder *b = batch->csf.cs.builder;
    struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
-   uint64_t tsd = prepare_storage(batch, info, indirect_addr != 0);
+   uint64_t tsd = prepare_storage(batch, info, indirect_addr != 0, local_size);
    if (!tsd)
       return false;
 
@@ -170,7 +167,7 @@ dispatch_cs(struct panfrost_batch *batch, const struct pan_shader_info *info,
    cs_move64_to(b, cs_sr_reg64(b, COMPUTE, TSD_0), tsd);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, GLOBAL_ATTRIBUTE_OFFSET), 0);
 
-   struct pan_compute_dim local = {indirect_addr ? 64 : 1, 1, 1};
+   struct pan_compute_dim local = {local_size, 1, 1};
    struct mali_compute_size_workgroup_packed wg;
    pan_pack(&wg, COMPUTE_SIZE_WORKGROUP, cfg) {
       cfg.workgroup_size_x = local.x;
@@ -221,13 +218,25 @@ panfrost_gs_dispatch_internal_cs(struct panfrost_batch *batch,
    panfrost_batch_add_bo(batch, cs->spd_bo);
    uint64_t fau_count = DIV_ROUND_UP(cs->info.fau.count, 2);
    return dispatch_cs(batch, &cs->info, cs->spd_gpu, 0, fau | (fau_count << 56),
-                      indirect_addr);
+                      indirect_addr, indirect_addr ? 64 : 1);
 }
 
-static bool
-dispatch_stage(struct panfrost_batch *batch, mesa_shader_stage stage,
-               struct panfrost_compiled_shader *cs, uint64_t params_gpu,
-               uint64_t indirect_addr)
+bool
+GENX(panfrost_dispatch_xfb_copy)(struct panfrost_batch *batch,
+                                 uint64_t args_gpu, uint64_t indirect_addr)
+{
+   struct panfrost_screen *screen = pan_screen(batch->ctx->base.screen);
+   struct panfrost_gs_internal_cs *cs =
+      get_helper(screen, &screen->gs_xfb_copy, pan_nir_build_gs_xfb_copy_shader,
+                 "GS XFB copy");
+   return cs && panfrost_gs_dispatch_internal_cs(batch, cs, args_gpu, indirect_addr);
+}
+
+bool
+GENX(panfrost_dispatch_stage)(struct panfrost_batch *batch, mesa_shader_stage stage,
+                              struct panfrost_compiled_shader *cs,
+                              uint64_t params_gpu, uint64_t indirect_addr,
+                              unsigned local_size)
 {
    batch->ctx->gs_params_gpu = params_gpu;
    uint64_t resources = GENX(panfrost_gs_emit_cs_state)(batch, stage, cs);
@@ -237,7 +246,7 @@ dispatch_stage(struct panfrost_batch *batch, mesa_shader_stage stage,
    uint64_t count = DIV_ROUND_UP(batch->nr_push_uniforms[stage], 2);
    uint64_t fau = batch->push_uniforms[stage] | (count << 56);
    return dispatch_cs(batch, &cs->info, batch->rsd[stage], resources, fau,
-                      indirect_addr);
+                      indirect_addr, local_size);
 }
 
 struct gs_draw_data {
@@ -297,7 +306,7 @@ gs_flat_slot_mask(const struct panfrost_context *ctx, uint64_t outputs)
 static bool
 prepare_buffers(struct panfrost_batch *batch, struct gs_draw_data *data,
                 const struct panfrost_gs_compiled *gs,
-                const struct pipe_draw_info *info, unsigned poly_mode,
+                unsigned poly_mode,
                 uint64_t flat_slot_mask)
 {
    struct pan_gs_prep_args *prep = &data->prep;
@@ -314,16 +323,17 @@ prepare_buffers(struct panfrost_batch *batch, struct gs_draw_data *data,
 
    uint64_t max_vs, max_input;
    if (prep->indirect_draw_addr) {
-      max_vs = 65536;
+      max_vs = exec->tess_prim_id_mode ? 1 : 65536;
       uint64_t bytes_per_prim =
          (uint64_t)invocations * vertices * stride * streams;
-      max_input = MIN3(32768u, (1u << 19) / invocations,
+      max_input = MIN3(exec->tess_prim_id_mode ? 65536u : 32768u,
+                       (1u << 19) / invocations,
                        MAX2((64ull << 20) / bytes_per_prim, 1u));
    } else {
       uint64_t instances = prep->direct_inst_count;
       max_vs = instances * prep->direct_vtx_count;
       max_input = instances * pan_gs_decomposed_prims_upper(
-                                info->mode, prep->direct_vtx_count);
+                                prep->topo, prep->direct_vtx_count);
    }
 
    if (!max_vs || max_vs > UINT32_MAX / exec->vs_out_stride_B ||
@@ -351,7 +361,7 @@ prepare_buffers(struct panfrost_batch *batch, struct gs_draw_data *data,
       data->compact[0].extra_vtx_limit = vtx_count;
    }
 
-   uint64_t vs_bytes = max_vs * exec->vs_out_stride_B;
+   uint64_t vs_bytes = exec->tess_prim_id_mode ? 0 : max_vs * exec->vs_out_stride_B;
    uint64_t restart_bytes = prep->restart_enable
       ? max_input * prep->in_verts_per_prim * sizeof(uint32_t) : 0;
    if (restart_bytes > UINT32_MAX)
@@ -389,7 +399,7 @@ prepare_buffers(struct panfrost_batch *batch, struct gs_draw_data *data,
 }
 
 static bool
-prepare_indices(struct panfrost_batch *batch, struct gs_draw_data *data,
+prepare_indices(struct panfrost_batch *batch, struct panfrost_geom_draw *data,
                 const struct pipe_draw_info *info,
                 const struct pipe_draw_start_count_bias *draw)
 {
@@ -425,6 +435,44 @@ prepare_indices(struct panfrost_batch *batch, struct gs_draw_data *data,
    return true;
 }
 
+bool
+GENX(panfrost_prepare_xfb_stream)(
+   struct panfrost_batch *batch, const struct panfrost_gs_compiled *gs,
+   unsigned s, uint64_t *addrs, uint32_t *sizes, uint32_t *strides,
+   uint32_t *buffers_written, struct pan_gs_xfb_copy_args *copy,
+   struct pan_gs_xfb_copy *copies)
+{
+   struct panfrost_streamout *so = &batch->ctx->streamout;
+   u_foreach_bit(i, gs->xfb_stream_buffers[s]) {
+      if (i >= so->num_targets || !so->targets[i] || !gs->xfb_strides[i])
+         continue;
+
+      struct pipe_stream_output_target *target = so->targets[i];
+      struct panfrost_resource *res = pan_resource(target->buffer);
+      if (target->buffer_offset > res->base.width0)
+         return false;
+
+      unsigned size = MIN2(target->buffer_size,
+                           res->base.width0 - target->buffer_offset);
+      panfrost_batch_write_rsrc(batch, res);
+      util_range_add(&res->base, &res->valid_buffer_range,
+                     target->buffer_offset, target->buffer_offset + size);
+      addrs[i] = res->plane.base + target->buffer_offset;
+      sizes[i] = size;
+      strides[i] = copy->strides[i] = gs->xfb_strides[i];
+      *buffers_written |= BITFIELD_BIT(i);
+   }
+
+   for (unsigned i = 0; i < gs->xfb_copy_count; ++i) {
+      const struct pan_gs_xfb_copy *entry = &gs->xfb_copies[i];
+      if (entry->stream != s ||
+          !(*buffers_written & BITFIELD_BIT(entry->buffer)))
+         continue;
+      copies[copy->copy_count++] = *entry;
+   }
+   return true;
+}
+
 static bool
 prepare_xfb(struct panfrost_batch *batch, struct panfrost_bo *bo,
             const struct panfrost_gs_compiled *gs, unsigned rast_stream)
@@ -432,7 +480,6 @@ prepare_xfb(struct panfrost_batch *batch, struct panfrost_bo *bo,
    struct gs_draw_data *data = bo->ptr.cpu;
    const struct pan_gs_exec_params *exec = &data->gs;
    const struct pan_gs_compact_args *compact = data->compact;
-   struct panfrost_streamout *so = &batch->ctx->streamout;
    uint32_t next_copy = 0;
 
    u_foreach_bit(s, gs->active_stream_mask) {
@@ -456,34 +503,11 @@ prepare_xfb(struct panfrost_batch *batch, struct panfrost_bo *bo,
       copy->gs_out_stride_B = compact->gs_out_stride_B;
       copy->copies_addr = GS_ADDR(bo, copies[next_copy]);
 
-      u_foreach_bit(i, gs->xfb_stream_buffers[s]) {
-         if (i >= so->num_targets || !so->targets[i] || !gs->xfb_strides[i])
-            continue;
-
-         struct pipe_stream_output_target *target = so->targets[i];
-         struct panfrost_resource *res = pan_resource(target->buffer);
-         if (target->buffer_offset > res->base.width0)
-            return false;
-
-         unsigned size = MIN2(target->buffer_size,
-                              res->base.width0 - target->buffer_offset);
-         panfrost_batch_write_rsrc(batch, res);
-         util_range_add(&res->base, &res->valid_buffer_range,
-                        target->buffer_offset, target->buffer_offset + size);
-         prep->bound_addrs[i] = res->plane.base + target->buffer_offset;
-         prep->bound_sizes[i] = size;
-         prep->strides[i] = copy->strides[i] = gs->xfb_strides[i];
-         prep->buffers_written |= BITFIELD_BIT(i);
-      }
-
-      for (unsigned i = 0; i < gs->xfb_copy_count; ++i) {
-         const struct pan_gs_xfb_copy *entry = &gs->xfb_copies[i];
-         if (entry->stream != s ||
-             !(prep->buffers_written & BITFIELD_BIT(entry->buffer)))
-            continue;
-         data->copies[next_copy++] = *entry;
-         copy->copy_count++;
-      }
+      if (!GENX(panfrost_prepare_xfb_stream)(
+             batch, gs, s, prep->bound_addrs, prep->bound_sizes, prep->strides,
+             &prep->buffers_written, copy, &data->copies[next_copy]))
+         return false;
+      next_copy += copy->copy_count;
    }
 
    return panfrost_gs_prepare_queries(batch, data->xfb, data->compact,
@@ -536,14 +560,65 @@ prepare_compact(struct panfrost_batch *batch, struct panfrost_bo *bo,
    }
 }
 
+static nir_shader *
+build_tess_gs_link(const nir_shader_compiler_options *options,
+                   const struct pan_nir_gs_callbacks *callbacks, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
+                                                  "%s", name);
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *args = callbacks->load_helper_args_addr(&b, callbacks->data);
+#define PREP(field, bits) \
+   nir_load_global(&b, 1, bits, nir_iadd_imm(&b, args, \
+      offsetof(struct pan_gs_prep_args, field)), .align_mul = bits / 8)
+   nir_def *draw = PREP(indirect_draw_addr, 64);
+   nir_def *params = PREP(in_prim_idx_addr, 64);
+   nir_def *gs = PREP(out_gs_params_addr, 64);
+   nir_def *grid = PREP(out_gs_disp_addr, 64);
+   nir_def *vpp = PREP(in_verts_per_prim, 32);
+   nir_def *limit = PREP(max_in_prims, 32);
+   nir_def *invocations = PREP(gs_invocations, 32);
+#undef PREP
+   nir_def *vertices = nir_load_global(&b, 1, 32, draw, .align_mul = 4);
+   nir_def *prims = nir_umin(&b, nir_udiv(&b, vertices, vpp), limit);
+   nir_def *total = nir_imul(&b, prims, invocations);
+   nir_def *out = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, params, offsetof(struct pan_tess_params, tes_out_buf_addr)),
+      .align_mul = 8);
+#define EXEC(field) nir_iadd_imm(&b, gs, offsetof(struct pan_gs_exec_params, field))
+   nir_store_global(&b, out, EXEC(vs_out_buf_addr), .align_mul = 8);
+   nir_store_global(&b, prims, EXEC(prims_per_inst), .align_mul = 4);
+   nir_store_global(&b, total, EXEC(total_invocations), .align_mul = 4);
+   nir_store_global(&b, vertices, EXEC(verts_per_inst), .align_mul = 4);
+#undef EXEC
+   nir_def *x = nir_ushr_imm(&b, nir_iadd_imm(&b, total, 63), 6);
+   nir_def *one = nir_imm_int(&b, 1);
+   nir_store_global(&b, nir_vec3(&b, x, one, one), grid, .align_mul = 4);
+   return b.shader;
+}
+
 static bool
-draw_one(struct panfrost_batch *batch, struct panfrost_compiled_shader *vs,
-         const struct panfrost_gs_compiled *gs, const struct pipe_draw_info *info,
-         const struct pipe_draw_start_count_bias *draw, unsigned drawid,
-         uint64_t indirect_addr, uint64_t count_addr, unsigned command_index)
+draw_gs_one(struct panfrost_batch *batch, const struct panfrost_geom_draw *draw,
+            const struct pan_tess_to_gs_in *tess_in)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+   const struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
+   if (!gs || !gs->gs_cs || !gs->gs_rast)
+      return false;
+
+   struct panfrost_gs_internal_cs *prep = tess_in
+      ? get_helper(screen, &screen->tess_gs_link, build_tess_gs_link, "TES to GS")
+      : get_helper(screen, &screen->gs_prep, pan_nir_build_gs_prep_shader,
+                   "GS prepare");
+   if (!prep ||
+       !get_helper(screen, &screen->gs_xfb_prep, pan_nir_build_gs_xfb_prep_shader,
+                   "GS XFB prepare"))
+      return false;
+
    const struct pipe_rasterizer_state *rast = &ctx->rasterizer->base;
    unsigned rast_stream = rast->rasterization_stream;
    bool multi_vp = !rast->rasterizer_discard && gs->writes_viewport &&
@@ -578,70 +653,53 @@ draw_one(struct panfrost_batch *batch, struct panfrost_compiled_shader *vs,
    struct gs_draw_data *data = bo->ptr.cpu;
    memset(data, 0, data_size);
 
-   data->vs.draw_id = drawid;
-   for (unsigned i = 0; i < ctx->vertex->num_elements; ++i) {
-      if (ctx->vertex->pipe[i].instance_divisor)
-         data->vs.per_instance_attrib_mask |= BITFIELD_BIT(i);
-   }
+   data->vs = draw->vs;
+   data->prep = draw->prep;
+   data->prep.out_vs_params_addr = GS_ADDR(bo, vs);
+   data->prep.out_gs_params_addr = GS_ADDR(bo, gs);
+   data->prep.out_vs_disp_addr = GS_ADDR(bo, vs_dispatch);
+   data->prep.out_gs_disp_addr = GS_ADDR(bo, gs_dispatch);
+   data->prep.flatshade_first = rast->flatshade_first;
+   data->prep.in_verts_per_prim = mesa_vertices_per_prim(data->prep.topo);
 
-   uint64_t mask = ctx->uncompiled[MESA_SHADER_VERTEX]->vs_gs_outputs_mask;
+   uint64_t mask = tess_in ? tess_in->outputs_mask
+                           : ctx->uncompiled[MESA_SHADER_VERTEX]->vs_gs_outputs_mask;
    data->gs.vs_outputs_mask = mask;
-   data->gs.vs_out_stride_B = MAX2(util_bitcount64(mask), 1u) * 16;
-   data->gs.topo_mode = info->mode;
+   data->gs.vs_out_stride_B = tess_in ? tess_in->out_stride_B
+                                      : MAX2(util_bitcount64(mask), 1u) * 16;
+   data->gs.topo_mode = data->prep.topo;
    data->gs.flatshade_first = rast->flatshade_first;
-   data->gs.in_verts_per_prim = mesa_vertices_per_prim(info->mode);
+   data->gs.in_verts_per_prim = data->prep.in_verts_per_prim;
+   data->gs.tess_prim_id_mode = tess_in != NULL;
 
-   data->prep = (struct pan_gs_prep_args) {
-      .indirect_draw_addr = indirect_addr,
-      .draw_count_addr = count_addr,
-      .out_vs_params_addr = GS_ADDR(bo, vs),
-      .out_gs_params_addr = GS_ADDR(bo, gs),
-      .out_vs_disp_addr = GS_ADDR(bo, vs_dispatch),
-      .out_gs_disp_addr = GS_ADDR(bo, gs_dispatch),
-      .topo = info->mode,
-      .draw_id = command_index,
-      .flatshade_first = rast->flatshade_first,
-      .in_verts_per_prim = data->gs.in_verts_per_prim,
-   };
-   if (!indirect_addr) {
-      data->prep.direct_vtx_count = draw->count;
-      data->prep.direct_inst_count = info->instance_count;
-      data->prep.direct_first_index = draw->start;
-      data->prep.direct_vtx_offset = info->index_size ? draw->index_bias : 0;
-      data->prep.direct_first_inst = info->start_instance;
-   }
-
-   if (!prepare_indices(batch, data, info, draw) ||
-       !prepare_buffers(batch, data, gs, info, poly_mode, flat_slot_mask) ||
+   if (!prepare_buffers(batch, data, gs, poly_mode, flat_slot_mask) ||
        !prepare_xfb(batch, bo, gs, rast_stream))
       return false;
 
+   if (tess_in) {
+      data->gs.vs_out_buf_addr = 0;
+      data->gs.in_prim_idx_addr = data->prep.in_prim_idx_addr =
+         tess_in->tess_params_gpu;
+   }
    prepare_compact(batch, bo, gs, rast_stream, vp_iters, poly_mode,
                    flat_slot_mask);
    panfrost_bo_kbase_cache_sync(bo, 0, data_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
 
-   ctx->drawid = drawid;
-   ctx->base_instance = data->prep.direct_first_inst;
-   ctx->base_vertex = data->prep.direct_vtx_offset;
-   ctx->offset_start = data->prep.direct_first_index;
-   ctx->instance_count = data->prep.direct_inst_count;
-   ctx->vertex_count = data->prep.direct_vtx_count;
-
-   if (batch->draw_count)
-      cs_wait_slot(batch->csf.cs.builder, PANFROST_SB_RENDER);
-
-   if (!panfrost_gs_dispatch_internal_cs(batch, screen->gs_prep,
-                                         GS_ADDR(bo, prep), 0))
+   if (!panfrost_gs_dispatch_internal_cs(batch, prep, GS_ADDR(bo, prep), 0))
       return false;
    GENX(csf_emit_compute_to_compute_barrier)(batch);
 
-   if (!dispatch_stage(batch, MESA_SHADER_VERTEX, vs, GS_ADDR(bo, vs),
-                       GS_ADDR(bo, vs_dispatch)))
-      return false;
-   GENX(csf_emit_compute_to_compute_barrier)(batch);
+   if (!tess_in) {
+      if (!GENX(panfrost_dispatch_stage)(batch, MESA_SHADER_VERTEX, draw->vs_cs,
+                                          GS_ADDR(bo, vs),
+                                          GS_ADDR(bo, vs_dispatch), 64))
+         return false;
+      GENX(csf_emit_compute_to_compute_barrier)(batch);
+   }
 
-   if (!dispatch_stage(batch, MESA_SHADER_GEOMETRY, gs->gs_cs, GS_ADDR(bo, gs),
-                       GS_ADDR(bo, gs_dispatch)))
+   if (!GENX(panfrost_dispatch_stage)(batch, MESA_SHADER_GEOMETRY, gs->gs_cs,
+                                       GS_ADDR(bo, gs),
+                                       GS_ADDR(bo, gs_dispatch), 64))
       return false;
    GENX(csf_emit_compute_to_compute_barrier)(batch);
 
@@ -653,9 +711,8 @@ draw_one(struct panfrost_batch *batch, struct panfrost_compiled_shader *vs,
       GENX(csf_emit_compute_to_compute_barrier)(batch);
 
       if (data->copy[s].copy_count) {
-         if (!panfrost_gs_dispatch_internal_cs(batch, screen->gs_xfb_copy,
-                                               GS_ADDR(bo, copy[s]),
-                                               GS_ADDR(bo, xfb_dispatch)))
+         if (!GENX(panfrost_dispatch_xfb_copy)(batch, GS_ADDR(bo, copy[s]),
+                                                GS_ADDR(bo, xfb_dispatch)))
             return false;
          GENX(csf_emit_compute_to_compute_barrier)(batch);
       }
@@ -699,6 +756,23 @@ draw_one(struct panfrost_batch *batch, struct panfrost_compiled_shader *vs,
    return true;
 }
 
+bool
+GENX(panfrost_draw_tess_gs)(struct panfrost_batch *batch,
+                            const struct pan_tess_to_gs_in *tess_in)
+{
+   struct panfrost_geom_draw draw = {
+      .prep.indirect_draw_addr = tess_in->out_draw_gpu,
+      .prep.topo = tess_in->in_prim,
+   };
+   return draw_gs_one(batch, &draw, tess_in);
+}
+
+static bool
+draw_gs(struct panfrost_batch *batch, const struct panfrost_geom_draw *draw)
+{
+   return draw_gs_one(batch, draw, NULL);
+}
+
 void
 GENX(panfrost_draw_gs)(struct panfrost_batch *batch,
                         const struct pipe_draw_info *info, unsigned drawid_offset,
@@ -706,12 +780,22 @@ GENX(panfrost_draw_gs)(struct panfrost_batch *batch,
                         const struct pipe_draw_start_count_bias *draws,
                         unsigned num_draws)
 {
+   GENX(panfrost_foreach_geom_draw)(batch, info, drawid_offset, indirect,
+                                     draws, num_draws, draw_gs);
+}
+
+void
+GENX(panfrost_foreach_geom_draw)(
+   struct panfrost_batch *batch, const struct pipe_draw_info *info,
+   unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
+   const struct pipe_draw_start_count_bias *draws, unsigned num_draws,
+   panfrost_geom_draw_func draw_one)
+{
    struct panfrost_context *ctx = batch->ctx;
-   struct panfrost_screen *screen = pan_screen(ctx->base.screen);
    struct panfrost_compiled_shader *saved_vs = ctx->prog[MESA_SHADER_VERTEX];
+   struct panfrost_compiled_shader *saved_rast = ctx->active_rast_vs;
    struct panfrost_compiled_shader *vs = panfrost_get_vs_gs_in(ctx);
-   const struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
-   if (!vs || !gs || !gs->gs_cs || !gs->gs_rast || !num_draws)
+   if (!vs || !num_draws)
       return;
 
    bool is_indirect = indirect && indirect->buffer;
@@ -741,29 +825,54 @@ GENX(panfrost_draw_gs)(struct panfrost_batch *batch,
       }
    }
 
-   if (!get_helper(screen, &screen->gs_prep, pan_nir_build_gs_prep_shader,
-                   "GS prepare") ||
-       !get_helper(screen, &screen->gs_xfb_prep, pan_nir_build_gs_xfb_prep_shader,
-                   "GS XFB prepare") ||
-       (ctx->streamout.num_targets && gs->xfb_copy_count &&
-        !get_helper(screen, &screen->gs_xfb_copy, pan_nir_build_gs_xfb_copy_shader,
-                    "GS XFB copy")))
-      return;
-
    for (unsigned d = 0; d < num_draws; ++d) {
       const struct pipe_draw_start_count_bias *draw = is_indirect ? NULL : &draws[d];
       if (!is_indirect && (!draw->count || !info->instance_count))
          continue;
 
-      unsigned drawid = drawid_offset + ((is_indirect || info->increment_draw_id) ? d : 0);
-      bool ok = draw_one(batch, vs, gs, info, draw, drawid, addr, count_addr, d);
+      unsigned drawid = drawid_offset +
+         ((is_indirect || info->increment_draw_id) ? d : 0);
+      struct panfrost_geom_draw data = {
+         .vs_cs = vs,
+         .vs.draw_id = drawid,
+         .prep.indirect_draw_addr = addr,
+         .prep.draw_count_addr = count_addr,
+         .prep.topo = info->mode,
+         .prep.draw_id = d,
+      };
+      for (unsigned i = 0; i < ctx->vertex->num_elements; ++i) {
+         if (ctx->vertex->pipe[i].instance_divisor)
+            data.vs.per_instance_attrib_mask |= BITFIELD_BIT(i);
+      }
+      if (!is_indirect) {
+         data.prep.direct_vtx_count = draw->count;
+         data.prep.direct_inst_count = info->instance_count;
+         data.prep.direct_first_index = draw->start;
+         data.prep.direct_vtx_offset = info->index_size ? draw->index_bias : 0;
+         data.prep.direct_first_inst = info->start_instance;
+      }
+      if (!prepare_indices(batch, &data, info, draw))
+         break;
+
+      ctx->drawid = drawid;
+      ctx->base_instance = data.prep.direct_first_inst;
+      ctx->base_vertex = data.prep.direct_vtx_offset;
+      ctx->offset_start = data.prep.direct_first_index;
+      ctx->instance_count = data.prep.direct_inst_count;
+      ctx->vertex_count = data.prep.direct_vtx_count;
+      if (batch->draw_count && !ctx->uncompiled[MESA_SHADER_TESS_EVAL])
+         cs_wait_slot(batch->csf.cs.builder, PANFROST_SB_RENDER);
+
+      bool ok = draw_one(batch, &data);
       ctx->prog[MESA_SHADER_VERTEX] = saved_vs;
-      ctx->active_rast_vs = NULL;
+      ctx->active_rast_vs = saved_rast;
       ctx->gs_params_gpu = 0;
       ctx->gs_out_buf_gpu = 0;
       panfrost_set_active_viewport(ctx, 0);
       ctx->dirty |= PAN_DIRTY_VERTEX | PAN_DIRTY_PARAMS | PAN_DIRTY_DRAWID;
       ctx->dirty_shader[MESA_SHADER_VERTEX] = (enum pan_dirty_shader)~0;
+      ctx->dirty_shader[MESA_SHADER_TESS_CTRL] = (enum pan_dirty_shader)~0;
+      ctx->dirty_shader[MESA_SHADER_TESS_EVAL] = (enum pan_dirty_shader)~0;
       ctx->dirty_shader[MESA_SHADER_GEOMETRY] = (enum pan_dirty_shader)~0;
       ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
       if (!ok) {

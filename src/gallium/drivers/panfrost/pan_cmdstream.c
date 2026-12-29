@@ -36,6 +36,7 @@
 #include "pan_fb_preload.h"
 #include "pan_format.h"
 #include "pan_gs.h"
+#include "pan_tess.h"
 #include "pan_jm.h"
 #include "pan_job.h"
 #include "pan_pool.h"
@@ -1354,6 +1355,14 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
       int sysval = ss->sysvals.sysvals[i];
 
       switch (PAN_SYSVAL_TYPE(sysval)) {
+      case PAN_SYSVAL_TESS_OUTER_DEFAULT:
+         memcpy(&uniforms[i], batch->ctx->default_outer_level,
+                sizeof(batch->ctx->default_outer_level));
+         break;
+      case PAN_SYSVAL_TESS_INNER_DEFAULT:
+         memcpy(&uniforms[i], batch->ctx->default_inner_level,
+                sizeof(batch->ctx->default_inner_level));
+         break;
       case PAN_SYSVAL_GS_PARAMS:
          uniforms[i].du[0] = batch->ctx->gs_params_gpu;
          break;
@@ -3884,7 +3893,6 @@ panfrost_multi_draw_direct(struct pipe_context *pipe,
 uint64_t GENX(panfrost_gs_emit_cs_state)(struct panfrost_batch *batch,
                                          mesa_shader_stage stage,
                                          struct panfrost_compiled_shader *cs);
-bool GENX(panfrost_gs_emit_raster_state)(struct panfrost_batch *batch);
 
 static bool
 gs_resources_ready(struct panfrost_batch *batch, mesa_shader_stage stage)
@@ -3937,10 +3945,17 @@ GENX(panfrost_gs_emit_raster_state)(struct panfrost_batch *batch)
 
    ctx->dirty &= ~PAN_DIRTY_VERTEX;
    panfrost_update_state_3d(batch);
-   panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+   mesa_shader_stage stage = panfrost_last_geom_stage(ctx) == MESA_SHADER_TESS_EVAL
+                                ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
+   struct panfrost_compiled_shader *saved = ctx->prog[stage];
+   ctx->prog[stage] = ctx->active_rast_vs;
+   ctx->dirty_shader[stage] = (enum pan_dirty_shader)~0;
+   panfrost_update_shader_state(batch, stage);
+   ctx->prog[stage] = saved;
+   batch->rsd[MESA_SHADER_VERTEX] = batch->rsd[stage];
    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
    if (!batch->depth_stencil || !batch->blend ||
-       !gs_resources_ready(batch, MESA_SHADER_VERTEX) ||
+       !gs_resources_ready(batch, stage) ||
        !gs_resources_ready(batch, MESA_SHADER_FRAGMENT) ||
        (batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] &&
         !batch->attribs[MESA_SHADER_FRAGMENT])) {
@@ -3976,7 +3991,8 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    ctx->draw_calls++;
 
 #if PAN_ARCH >= 10
-   if (ctx->uncompiled[MESA_SHADER_GEOMETRY]) {
+   bool tess = ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;
+   if (tess || ctx->uncompiled[MESA_SHADER_GEOMETRY]) {
       if (info->mode == MESA_PRIM_LINE_LOOP ||
           (info->index_size && info->primitive_restart &&
            !panfrost_is_implicit_prim_restart(info))) {
@@ -4003,16 +4019,29 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          return;
       }
 
-      struct panfrost_gs_compiled *gs = panfrost_get_gs_compiled(ctx);
-      if (!gs)
+      struct panfrost_gs_compiled *last = ctx->uncompiled[MESA_SHADER_GEOMETRY]
+         ? panfrost_get_gs_compiled(ctx) : panfrost_get_tes_compiled(ctx);
+      if (!last)
          return;
 
-      struct panfrost_batch *batch = prepare_draw(pipe, gs->reduced_out_prim);
-      if (batch) {
-         panfrost_update_active_prim(ctx, gs->reduced_out_prim);
+      enum mesa_prim prim = last->reduced_out_prim;
+      if (tess && prim == MESA_PRIM_TRIANGLES) {
+         if (ctx->rasterizer->base.fill_front == PIPE_POLYGON_MODE_LINE)
+            prim = MESA_PRIM_LINES;
+         else if (ctx->rasterizer->base.fill_front == PIPE_POLYGON_MODE_POINT)
+            prim = MESA_PRIM_POINTS;
+      }
+      struct panfrost_batch *batch = prepare_draw(pipe, prim);
+      if (!batch)
+         return;
+
+      panfrost_update_active_prim(ctx, prim);
+      if (tess)
+         GENX(panfrost_draw_tess)(batch, info, drawid_offset, indirect, draws,
+                                   num_draws);
+      else
          GENX(panfrost_draw_gs)(batch, info, drawid_offset, indirect, draws,
                                  num_draws);
-      }
       return;
    }
 
@@ -4051,9 +4080,12 @@ panfrost_draw_fullscreen(struct panfrost_context *ctx,
    struct panfrost_uncompiled_shader *gs =
       ctx->uncompiled[MESA_SHADER_GEOMETRY];
    struct panfrost_compiled_shader *rast_vs = ctx->active_rast_vs;
+   struct panfrost_uncompiled_shader *tes =
+      ctx->uncompiled[MESA_SHADER_TESS_EVAL];
    ctx->uncompiled[MESA_SHADER_GEOMETRY] = NULL;
+   ctx->uncompiled[MESA_SHADER_TESS_EVAL] = NULL;
    ctx->active_rast_vs = NULL;
-   if (gs)
+   if (gs || tes)
       ctx->dirty |= PAN_DIRTY_RASTERIZER;
 #endif
 
@@ -4089,8 +4121,9 @@ panfrost_draw_fullscreen(struct panfrost_context *ctx,
    batch->draw_count++;
 #if PAN_ARCH >= 10
    ctx->uncompiled[MESA_SHADER_GEOMETRY] = gs;
+   ctx->uncompiled[MESA_SHADER_TESS_EVAL] = tes;
    ctx->active_rast_vs = rast_vs;
-   if (gs)
+   if (gs || tes)
       panfrost_dirty_state_all(ctx);
 #endif
 }
