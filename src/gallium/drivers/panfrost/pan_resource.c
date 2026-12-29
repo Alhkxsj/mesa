@@ -22,6 +22,7 @@
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
 #include "util/u_transfer_helper.h"
+#include "util/cache_ops.h"
 #include "util/streaming-load-memcpy.h"
 
 #include "decode.h"
@@ -51,6 +52,19 @@ panfrost_bo_kbase_cache_sync(struct panfrost_bo *bo, uint64_t offset,
          return;
       if (size > bo->kmod_bo->size - offset)
          size = bo->kmod_bo->size - offset;
+      if (bo->ptr.cpu &&
+          pan_kmod_can_sync_bo_map_from_userland(bo->kmod_bo->dev)) {
+         uint8_t *addr = (uint8_t *)bo->ptr.cpu + offset;
+         util_pre_flush_fence();
+         if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH) {
+            util_flush_range_no_fence(addr, size);
+            util_post_flush_fence();
+         } else {
+            util_flush_inval_range_no_fence(addr, size);
+            util_post_flush_inval_fence();
+         }
+         return;
+      }
       kbase_kmod_bo_sync(bo->kmod_bo, offset, size, type);
    }
 #endif
@@ -1605,8 +1619,11 @@ panfrost_copy_bo_range(struct panfrost_bo *dst, struct panfrost_bo *src,
 
    panfrost_bo_kbase_cache_sync(
       src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
-   util_streaming_load_memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset,
-                              size);
+   if (src->kmod_bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+      memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset, size);
+   else
+      util_streaming_load_memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset,
+                                 size);
    panfrost_bo_kbase_cache_sync(dst, offset, size,
                                 PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
 }
@@ -1766,6 +1783,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
                             : panfrost_any_batch_reads_rsrc(ctx, rsrc));
    int64_t timeout = usage & PIPE_MAP_DONTBLOCK ? 0 : INT64_MAX;
 
+   bool shadowed_newbo = false;
    if (can_rename && (discard || shadow)) {
       if (shadow) {
          panfrost_flush_writer(ctx, rsrc, "Shadow resource creation");
@@ -1813,6 +1831,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
             }
 
             bo = newbo;
+            shadowed_newbo = true;
          } else {
             /* Allocation failed or was impossible, let's
              * fall back on a flush+wait.
@@ -1835,9 +1854,10 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
       }
    }
 
-   if ((usage & PIPE_MAP_READ) ||
-       ((usage & PIPE_MAP_WRITE) && !discard &&
-        (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE))))
+   if (!shadowed_newbo &&
+       ((usage & PIPE_MAP_READ) ||
+        ((usage & PIPE_MAP_WRITE) && !discard &&
+         (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE)))))
       panfrost_bo_kbase_cache_sync(
          bo, is_buffer ? rsrc->plane.layout.slices[level].offset_B + box->x : 0,
          is_buffer ? box->width : panfrost_bo_size(bo),
