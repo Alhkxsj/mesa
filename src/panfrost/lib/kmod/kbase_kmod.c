@@ -935,6 +935,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
    }
    size = ALIGN_POT(size, KBASE_PAGE_SIZE);
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+   if (dev->bo_pad_pages &&
+       size <= SIZE_MAX - (uint64_t)dev->bo_pad_pages * KBASE_PAGE_SIZE) {
+      size += (uint64_t)dev->bo_pad_pages * KBASE_PAGE_SIZE;
+   }
    if (!vm && !(flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
                         PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
                         PAN_KMOD_BO_FLAG_NO_MMAP |
@@ -1032,8 +1036,16 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
 
       bo->same_va = (memory_flags & BASE_MEM_SAME_VA) != 0;
       bo->memory_flags = memory_flags;
+      /* Non-executable allocations are always SAME_VA on 64-bit clients.
+       * Executable allocations normally come from the non-SAME_VA EXEC_VA
+       * zone, but some kernels (e.g. MediaTek MT6983, UAPI 1.18) place them
+       * in the SAME_VA region and return BASE_MEM_SAME_VA together with
+       * BASE_MEM_PROT_GPU_EX.  Accept that layout as long as the kernel
+       * really kept the executable permission. */
       if (!handle || handle > INT64_MAX || (handle & (KBASE_PAGE_SIZE - 1)) ||
-          bo->same_va == !!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
+          (!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE) && !bo->same_va) ||
+          ((flags & PAN_KMOD_BO_FLAG_EXECUTABLE) &&
+           !(memory_flags & BASE_MEM_PROT_GPU_EX))) {
          errno = EINVAL;
          goto error_free_memory;
       }

@@ -1585,16 +1585,19 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
 
    /* Allocate room for the sysval and the uniforms */
    size_t sys_size = sizeof(float) * 4 * ss->sysvals.sysval_count;
-   struct pan_ptr transfer =
-      pan_pool_alloc_aligned(&batch->pool.base, sys_size, 16);
+   struct pan_ptr transfer = {0};
+   uint8_t *sysvals = NULL;
 
-   if (!transfer.cpu)
-      return 0;
+   if (sys_size) {
+      transfer = pan_pool_alloc_aligned(&batch->pool.base, sys_size, 16);
+      if (!transfer.cpu)
+         return 0;
 
-   /* Upload sysvals requested by the shader */
-   uint8_t *sysvals = alloca(sys_size);
-   panfrost_upload_sysvals(batch, sysvals, transfer.gpu, ss, stage);
-   memcpy(transfer.cpu, sysvals, sys_size);
+      /* Upload sysvals requested by the shader */
+      sysvals = alloca(sys_size);
+      panfrost_upload_sysvals(batch, sysvals, transfer.gpu, ss, stage);
+      memcpy(transfer.cpu, sysvals, sys_size);
+   }
 
    /* Next up, attach UBOs. UBO count includes gaps but no sysval UBO */
    struct panfrost_compiled_shader *shader = ctx->prog[stage];
@@ -1615,7 +1618,10 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
    if (!ubos.cpu)
       return 0;
 
-   memset(ubos.cpu, 0, desc_size * (ubo_count + 1));
+   size_t ubos_bytes = desc_size * (ubo_count + 1);
+   uint64_t ubo_stack[64];
+   void *ubo_dst = ubos_bytes <= sizeof(ubo_stack) ? (void *)ubo_stack : ubos.cpu;
+   memset(ubo_dst, 0, ubos_bytes);
 
    assert(buffer_count);
    *buffer_count = ubo_count + (sys_size ? 1 : 0);
@@ -1628,7 +1634,7 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
 
    /* Upload sysvals to UBO1 */
    if (sys_size)
-      panfrost_emit_ubo(ubos.cpu, PAN_UBO_SYSVALS, transfer.gpu, sys_size);
+      panfrost_emit_ubo(ubo_dst, PAN_UBO_SYSVALS, transfer.gpu, sys_size);
 
    /* The rest are honest-to-goodness UBOs */
 
@@ -1652,8 +1658,11 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
             panfrost_map_constant_buffer_gpu(batch, buf, ubo_adj);
       }
 
-      panfrost_emit_ubo(ubos.cpu, ubo, address, usz);
+      panfrost_emit_ubo(ubo_dst, ubo, address, usz);
    }
+
+   if (ubo_dst != ubos.cpu)
+      memcpy(ubos.cpu, ubo_dst, ubos_bytes);
 
    const struct pan_fau_layout *fau = &ss->info.fau;
 
@@ -1670,7 +1679,9 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
    if (!push_transfer.cpu)
       return 0;
 
-   uint32_t *push_cpu = (uint32_t *)push_transfer.cpu;
+   uint32_t push_buf[PAN_MAX_PUSH];
+   uint32_t *push_cpu =
+      fau->count <= ARRAY_SIZE(push_buf) ? push_buf : (uint32_t *)push_transfer.cpu;
    *push_constants = push_transfer.gpu;
 
    pan_fau_foreach_reloc(fau, i) {
@@ -1727,6 +1738,9 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
    /* Promoted immediates are copied directly */
    pan_fau_foreach_imm(fau, i)
       push_cpu[i] = fau->words[i].constant;
+
+   if (push_cpu != (uint32_t *)push_transfer.cpu)
+      memcpy(push_transfer.cpu, push_cpu, fau->count * 4);
 
    return ubos.gpu;
 }

@@ -27,6 +27,7 @@
 #include "kmod/kbase_csf.h"
 #include "kmod/kbase_kmod.h"
 #include "panvk_kbase_dvfs.h"
+#include "util/cache_ops.h"
 #include "util/libsync.h"
 #endif
 
@@ -1080,6 +1081,9 @@ csf_kbase_submit_stream(struct panfrost_context *ctx, uint64_t cs_start,
       .size = ring_size,
       .target = target,
    };
+   /* Drain any deferred userspace dc cvac flushes from WB_MMAP buffer uploads
+    * once per batch before the GPU can fetch command/buffer memory. */
+   util_post_flush_fence();
    if (kbase_csf_submit(&entry, 1)) {
       int err = errno ? errno : EIO;
       ctx->csf.kbase_last_target =

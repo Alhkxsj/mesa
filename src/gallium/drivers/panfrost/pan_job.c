@@ -361,7 +361,7 @@ panfrost_batch_add_bo_old(struct panfrost_batch *batch, struct panfrost_bo *bo,
    *entry = flags;
 #ifdef HAVE_PAN_KMOD_KBASE
    if (flags & PAN_BO_ACCESS_WRITE)
-      bo->kbase_gpu_written = true;
+      bo->kbase_sync.gpu_written = true;
 #endif
 }
 
@@ -775,7 +775,8 @@ panfrost_batch_submit(struct panfrost_context *ctx,
    if (ret)
       mesa_loge("panfrost_batch_submit failed: %d\n", ret);
 
-   if (pan_device(ctx->base.screen)->arch >= 10)
+   if (pan_device(ctx->base.screen)->arch >= 10 &&
+       u_trace_has_points(&batch->trace))
       u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
 
    /* We must reset the damage info of our render targets here even

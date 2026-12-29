@@ -1,6 +1,6 @@
 # 路线图
 
-本页列出待办事项以及与上游 Mesa 的主要差异。已完成的改动见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)，验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。
+本页列出待办事项以及与上游 Mesa 的主要差异。已完成的改动见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)，验证结果见 [STATUS.zh-CN.md](STATUS.zh-CN.md)。Clean-room 的 KRAID/kbase 优化任务、优先级、验收标准和 A/B 规范见 [CLEANROOM-BACKLOG.zh-CN.md](CLEANROOM-BACKLOG.zh-CN.md)。
 
 ## 待办事项
 

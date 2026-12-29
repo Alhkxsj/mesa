@@ -52,20 +52,23 @@ panfrost_bo_kbase_cache_sync(struct panfrost_bo *bo, uint64_t offset,
          return;
       if (size > bo->kmod_bo->size - offset)
          size = bo->kmod_bo->size - offset;
+      if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE &&
+          !bo->kbase_sync.gpu_written && !(bo->flags & PAN_BO_SHARED))
+         return;
       if (bo->ptr.cpu &&
           pan_kmod_can_sync_bo_map_from_userland(bo->kmod_bo->dev)) {
          uint8_t *addr = (uint8_t *)bo->ptr.cpu + offset;
-         util_pre_flush_fence();
-         if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH) {
+         if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH)
             util_flush_range_no_fence(addr, size);
-            util_post_flush_fence();
-         } else {
-            util_flush_inval_range_no_fence(addr, size);
-            util_post_flush_inval_fence();
-         }
-         return;
+         else
+            util_flush_inval_range(addr, size);
+      } else {
+         kbase_kmod_bo_sync(bo->kmod_bo, offset, size, type);
       }
-      kbase_kmod_bo_sync(bo->kmod_bo, offset, size, type);
+      if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE &&
+          offset == 0 && size == bo->kmod_bo->size &&
+          !(bo->flags & PAN_BO_SHARED))
+         bo->kbase_sync.gpu_written = false;
    }
 #endif
 }
@@ -1185,16 +1188,17 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
          flags |= PAN_BO_SHAREABLE;
 
 #ifdef HAVE_PAN_KMOD_KBASE
-      /* Use CPU write-back cached mappings for private, non-persistent/coherent
-       * PIPE_BUFFER resources on kbase so map/subdata/shadow copies hit L1/L2
-       * cache and userspace dc cvac/civac instead of uncached WC streaming
-       * loads. Persistent/coherent buffers stay WC so CPU writes stay coherent
-       * without explicit flush. */
-      if (template->target == PIPE_BUFFER && panfrost_is_kbase(dev) &&
+      /* Enable CPU write-back caching for private, non-coherent/persistent
+       * PIPE_BUFFER resources on kbase so CPU uploads, scattered writes, and
+       * busy-BO shadow copies run at full L1/L2 cache speed with userspace
+       * ARM64 cache maintenance. Exclude SINGLE_THREAD_USE so u_upload_mgr
+       * write-only rings stay WC. */
+      if (panfrost_is_kbase(dev) && template->target == PIPE_BUFFER &&
           !(flags & PAN_BO_SHAREABLE) &&
-          !(template->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
-                               PIPE_RESOURCE_FLAG_MAP_COHERENT |
-                               PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE)))
+          !(template->flags & (PIPE_RESOURCE_FLAG_MAP_COHERENT |
+                               PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                               PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE)) &&
+          debug_get_bool_option("PANFROST_KBASE_WB_BUFFERS", true))
          flags |= PAN_BO_WB_MMAP;
 #endif
 
@@ -1631,16 +1635,14 @@ panfrost_copy_bo_range(struct panfrost_bo *dst, struct panfrost_bo *src,
    if (!size)
       return;
 
-#ifdef HAVE_PAN_KMOD_KBASE
-   if (src->kbase_gpu_written || (src->flags & PAN_BO_SHARED))
-#endif
-      panfrost_bo_kbase_cache_sync(
-         src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+   panfrost_bo_kbase_cache_sync(
+      src, offset, size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
    if (src->kmod_bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP)
-      memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset, size);
+      memcpy((uint8_t *)dst->ptr.cpu + offset,
+             (const uint8_t *)src->ptr.cpu + offset, size);
    else
-      util_streaming_load_memcpy(dst->ptr.cpu + offset, src->ptr.cpu + offset,
-                                 size);
+      util_streaming_load_memcpy((uint8_t *)dst->ptr.cpu + offset,
+                                 (uint8_t *)src->ptr.cpu + offset, size);
    if (flush_dst)
       panfrost_bo_kbase_cache_sync(dst, offset, size,
                                    PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
@@ -1662,11 +1664,15 @@ panfrost_shadow_buffer(struct panfrost_context *ctx,
       unsigned end = (unsigned)box->x + box->width;
       panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x, true);
       panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end, true);
-   } else if (!(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+   } else if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+      /* ptr_unmap() will flush [box->x, box->x + box->width); only flush
+       * untouched prefix/suffix spans here to avoid double-flushing. */
       unsigned end = (unsigned)box->x + box->width;
-      panfrost_copy_bo_range(newbo, rsrc->bo, 0, box->x, true);
-      panfrost_copy_bo_range(newbo, rsrc->bo, box->x, box->width, false);
-      panfrost_copy_bo_range(newbo, rsrc->bo, end, size - end, true);
+      panfrost_copy_bo_range(newbo, rsrc->bo, 0, size, false);
+      panfrost_bo_kbase_cache_sync(newbo, 0, box->x,
+                                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+      panfrost_bo_kbase_cache_sync(newbo, end, size - end,
+                                   PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
    } else {
       panfrost_copy_bo_range(newbo, rsrc->bo, 0, size, true);
    }
@@ -1831,7 +1837,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
                panfrost_shadow_buffer(ctx, rsrc, newbo, usage, box);
             } else if (!discard) {
 #ifdef HAVE_PAN_KMOD_KBASE
-               if (bo->kbase_gpu_written || (bo->flags & PAN_BO_SHARED))
+               if (bo->kbase_sync.gpu_written || (bo->flags & PAN_BO_SHARED))
 #endif
                   panfrost_bo_kbase_cache_sync(
                      bo, 0, panfrost_bo_size(bo),
@@ -1895,7 +1901,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
         ((usage & PIPE_MAP_WRITE) && !discard &&
          (is_buffer || !(usage & PIPE_MAP_DISCARD_RANGE))))) {
 #ifdef HAVE_PAN_KMOD_KBASE
-      if (bo->kbase_gpu_written || (bo->flags & PAN_BO_SHARED)) {
+      if (bo->kbase_sync.gpu_written || (bo->flags & PAN_BO_SHARED)) {
          uint64_t sync_off =
             is_buffer ? rsrc->plane.layout.slices[level].offset_B + box->x : 0;
          uint64_t sync_size = is_buffer ? box->width : panfrost_bo_size(bo);
@@ -1904,7 +1910,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
             PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
          if (sync_off == 0 && sync_size >= bo->kmod_bo->size &&
              !(bo->flags & PAN_BO_SHARED))
-            bo->kbase_gpu_written = false;
+            bo->kbase_sync.gpu_written = false;
       }
 #else
       panfrost_bo_kbase_cache_sync(

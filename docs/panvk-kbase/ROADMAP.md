@@ -1,6 +1,6 @@
 # Roadmap
 
-This page lists open work and the main differences from upstream Mesa. Completed changes are in [CHANGELOG.md](CHANGELOG.md); validation results are in [STATUS.md](STATUS.md).
+This page lists open work and the main differences from upstream Mesa. Completed changes are in [CHANGELOG.md](CHANGELOG.md); validation results are in [STATUS.md](STATUS.md). Clean-room KRAID/kbase optimization tasks, priorities, acceptance criteria and the A/B protocol are in [CLEANROOM-BACKLOG.md](CLEANROOM-BACKLOG.md).
 
 ## Open work
 

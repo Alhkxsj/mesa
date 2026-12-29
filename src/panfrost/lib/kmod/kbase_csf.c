@@ -1628,16 +1628,33 @@ check_notifications(struct kbase_csf_context *ctx)
    if (got != sizeof(notification)) {
       if (got >= 0)
          errno = EIO;
+      if (csf_diag())
+         fprintf(stderr, "KBASE_CSF_NOTIFY_BAD_READ got=%zd errno=%d\n", got,
+                 errno);
       ctx_mark_lost(ctx);
       return -1;
    }
    switch (notification.type) {
    case BASE_CSF_NOTIFICATION_EVENT:
       return 0;
-   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR:
+   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR: {
+      if (csf_diag()) {
+         int saved_errno = errno;
+         const struct base_gpu_queue_group_error *err =
+            &notification.payload.csg_error.error;
+         const uint8_t *raw = (const uint8_t *)&notification.payload.csg_error;
+         fprintf(stderr, "KBASE_CSF_CSG_ERROR handle=%u error_type=%u payload=",
+                 notification.payload.csg_error.handle, err->error_type);
+         for (unsigned i = 0; i < sizeof(notification.payload.csg_error); i++)
+            fprintf(stderr, "%02x", raw[i]);
+         fprintf(stderr, "\n");
+         fflush(stderr);
+         errno = saved_errno;
+      }
       ctx_mark_lost(ctx);
       errno = EIO;
       return -1;
+   }
    case BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP:
       return 0;
    default:
