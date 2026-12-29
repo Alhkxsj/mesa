@@ -57,6 +57,7 @@ static struct {
    struct u_cnd_monotonic cond;
    struct panvk_kbase_completion *free_pool;
    uint32_t free_pool_count;
+   uint32_t waiters;
    uint64_t sequence;
    int status;
    bool log_syncs;
@@ -95,7 +96,8 @@ static void
 kbase_sync_notify_locked(void)
 {
    sync_domain.sequence++;
-   u_cnd_monotonic_broadcast(&sync_domain.cond);
+   if (sync_domain.waiters > 0)
+      u_cnd_monotonic_broadcast(&sync_domain.cond);
 }
 
 static struct panvk_kbase_completion *
@@ -429,6 +431,10 @@ panvk_kbase_sync_describe_wait(struct vk_sync *sync,
       return VK_SUCCESS;
    }
    struct panvk_kbase_completion *completion = ks->completion;
+   if (completion && completion->result == VK_SUCCESS) {
+      mtx_unlock(&sync_domain.mutex);
+      return VK_SUCCESS;
+   }
    uint64_t generation = ks->generation;
    if (completion)
       completion->refcount++;
@@ -482,8 +488,10 @@ kbase_sync_pause(uint64_t sequence, uint64_t deadline)
    if (sync_domain.sequence == sequence) {
       struct timespec timeout;
       timespec_from_nsec(&timeout, kbase_sync_pause_slice(deadline));
+      sync_domain.waiters++;
       int ret = u_cnd_monotonic_timedwait(&sync_domain.cond,
                                           &sync_domain.mutex, &timeout);
+      sync_domain.waiters--;
       if (ret != thrd_success && ret != thrd_timedout) {
          mtx_unlock(&sync_domain.mutex);
          return VK_ERROR_UNKNOWN;
@@ -702,6 +710,14 @@ kbase_sync_export_sync_file(struct vk_device *device, struct vk_sync *sync,
       if (!waits[i].value)
          continue;
       waits[output_count++] = waits[i];
+   }
+
+   if (output_count > 0) {
+      result = kbase_sync_probe(sync, VK_SYNC_WAIT_COMPLETE, 0, false, false);
+      if (result == VK_SUCCESS)
+         output_count = 0;
+      else if (result != VK_NOT_READY)
+         return result;
    }
 
    int fd = -1;

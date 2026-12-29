@@ -54,6 +54,7 @@
 #include <util/compiler.h>
 #include <util/hash_table.h>
 #include <util/timespec.h>
+#include <util/u_atomic.h>
 #include <util/u_endian.h>
 #include <util/u_vector.h>
 #include <util/u_dynarray.h>
@@ -2704,6 +2705,9 @@ dispatch_present_id_queue(struct wsi_swapchain *wsi_chain, struct timespec *end_
 {
    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
 
+   if (p_atomic_read(&chain->present_ids.outstanding_count) == 0)
+      return VK_SUCCESS;
+
    /* We might not own this surface if we're retired, but it is only used here to
     * read events from the present ID queue. This queue is private to a given VkSwapchainKHR,
     * so calling present wait on a retired swapchain cannot interfere with a non-retired swapchain. */
@@ -2723,7 +2727,7 @@ dispatch_present_id_queue(struct wsi_swapchain *wsi_chain, struct timespec *end_
       return VK_ERROR_OUT_OF_DATE_KHR;
 
    /* Nothing outstanding, skip it */
-   if (chain->present_ids.outstanding_count == 0 &&
+   if (p_atomic_read(&chain->present_ids.outstanding_count) == 0 &&
        !chain->present_ids.dispatch_in_progress) {
       mtx_unlock(&chain->present_ids.lock);
       return VK_SUCCESS;
@@ -2848,7 +2852,7 @@ wsi_wl_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
        * Add a timeout post GPU rendering completion to unblock any waiter in reasonable time. */
       if (!wsi_wl_swapchain_present_id_completes_in_finite_time_locked(chain, present_id)) {
          /* The queue depth could be larger, so just make a heuristic decision here to bump the timeout. */
-         uint32_t num_pending_cycles = chain->present_ids.outstanding_count + 1;
+         uint32_t num_pending_cycles = p_atomic_read(&chain->present_ids.outstanding_count) + 1;
          assumed_success_at = os_time_get_absolute_timeout(100ull * 1000 * 1000 * num_pending_cycles);
       }
       mtx_unlock(&chain->present_ids.lock);
@@ -3089,6 +3093,13 @@ wsi_wl_find_ready_image(struct wsi_wl_swapchain *chain, uint32_t start,
    return VK_TIMEOUT;
 }
 
+static bool
+wsi_wl_mode_uses_mailbox_pacing(VkPresentModeKHR present_mode)
+{
+   return present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+          present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+}
+
 static VkResult
 wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
                                              const VkAcquireNextImageInfoKHR *info,
@@ -3105,7 +3116,7 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
 
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
    const bool mailbox = chain->mailbox_pacing &&
-                        chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+                        wsi_wl_mode_uses_mailbox_pacing(chain->base.present_mode);
    const uint32_t start = mailbox ?
       (chain->last_acquired_idx + 1) % chain->base.image_count : 0;
    bool poll_mailbox = mailbox;
@@ -3180,6 +3191,7 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
    }
 
    chain->last_acquired_idx = idx;
+   chain->images[idx].base.fence_waited = chain->images[idx].needs_fence_wait;
    chain->images[idx].needs_fence_wait = false;
    chain->images[idx].busy = true;
    *image_index = idx;
@@ -3190,11 +3202,11 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
 static void
 wsi_wl_presentation_update_present_id_locked(struct wsi_wl_present_id *id)
 {
-   id->chain->present_ids.outstanding_count--;
    if (id->present_id > id->chain->present_ids.max_completed)
       id->chain->present_ids.max_completed = id->present_id;
 
    id->chain->present_ids.display_time_correction -= id->correction;
+   p_atomic_dec(&id->chain->present_ids.outstanding_count);
 }
 
 static void
@@ -3569,7 +3581,7 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
       return ret;
 
    const bool mailbox = chain->mailbox_pacing &&
-                        chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+                        wsi_wl_mode_uses_mailbox_pacing(chain->base.present_mode);
    const bool pace = mailbox && present_id == 0 && !chain->timing_request.serial &&
                      chain->legacy_fifo_ready &&
                      !(chain->fifo && chain->next_present_force_wait_barrier);
@@ -3693,7 +3705,7 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
          chain->present_ids.max_forward_progress_present_id = chain->present_ids.prev_max_present_id;
       }
 
-      chain->present_ids.outstanding_count++;
+      p_atomic_inc(&chain->present_ids.outstanding_count);
       mtx_unlock(&chain->present_ids.lock);
    }
 
@@ -4217,7 +4229,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       !wl_mailbox_env || strcmp(wl_mailbox_env, "0") != 0;
    chain->mailbox_pacing =
       chain->base.use_dma_buf_fences && num_images >= 3 && wl_mailbox_enabled;
-   if (chain->mailbox_pacing && present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+   if (chain->mailbox_pacing && wsi_wl_mode_uses_mailbox_pacing(present_mode)) {
       uint32_t target = WSI_WL_MAILBOX_NUM_IMAGES;
       if (wsi_wl_max_image_count)
          target = MIN2(target, wsi_wl_max_image_count);

@@ -152,7 +152,9 @@ panvk_kbase_sync_export_sync_file_kcpu(
    }
 
    /* Batch CQS waits into as few KCPU_QUEUE_ENQUEUE ioctls as possible
-    * (kernel supports up to BASEP_KCPU_CQS_MAX_NUM_OBJS = 32 objs per command). */
+    * (kernel supports up to BASEP_KCPU_CQS_MAX_NUM_OBJS = 32 objs per command),
+    * combining the final wait batch with FENCE_SIGNAL in a single ioctl. */
+   bool signaled = false;
    for (uint32_t i = 0; i < wait_count;) {
       struct base_cqs_wait_operation_info objs[32];
       uint32_t batch = MIN2(wait_count - i, (uint32_t)ARRAY_SIZE(objs));
@@ -169,19 +171,25 @@ panvk_kbase_sync_export_sync_file_kcpu(
             .data_type = BASEP_CQS_DATA_TYPE_U64,
          };
       }
-      struct base_kcpu_command command = {
-         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
-         .info.cqs_wait_operation = {
-            .objs = (uint64_t)(uintptr_t)objs,
-            .nr_objs = batch,
-         },
-      };
-      if (kbase_csf_kcpu_enqueue(*kcpu, &command))
-         goto fail_kcpu;
+      if (i + batch == wait_count) {
+         if (kbase_csf_kcpu_wait_and_fence_signal(*kcpu, objs, batch, &fd))
+            goto fail_kcpu;
+         signaled = true;
+      } else {
+         struct base_kcpu_command command = {
+            .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+            .info.cqs_wait_operation = {
+               .objs = (uint64_t)(uintptr_t)objs,
+               .nr_objs = batch,
+            },
+         };
+         if (kbase_csf_kcpu_enqueue(*kcpu, &command))
+            goto fail_kcpu;
+      }
       i += batch;
    }
 
-   if (kbase_csf_kcpu_fence_signal(*kcpu, &fd))
+   if (!signaled && kbase_csf_kcpu_fence_signal(*kcpu, &fd))
       goto fail_kcpu;
 
    simple_mtx_unlock(&sync_file_devices.lock);

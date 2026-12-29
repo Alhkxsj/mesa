@@ -177,6 +177,7 @@ struct wsi_image {
     */
    bool acquired;
    bool skip_dmabuf_sync;
+   bool fence_waited;
    uint64_t present_serial;
 
    struct wsi_image_explicit_sync_timeline explicit_sync[WSI_ES_COUNT];

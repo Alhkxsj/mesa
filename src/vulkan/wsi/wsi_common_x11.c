@@ -3372,13 +3372,13 @@ out:
 }
 
 static bool
-use_modifiers(const struct wsi_device *wsi_device)
+use_modifiers(const struct wsi_device *wsi_device, bool is_xwayland)
 {
-   /* Termux:X11 / Winlator raw-FD and kbase no-idle-fence servers consume
-    * only linear buffers. */
+   /* Termux:X11 / Winlator raw-FD and non-XWayland kbase no-idle-fence servers
+    * consume only linear buffers, while XWayland supports AFBC modifiers. */
    return wsi_device->supports_modifiers && !wsi_device->x11.ignore_suboptimal &&
           !wsi_device->x11.use_raw_fd_modifier &&
-          !wsi_device->x11.no_present_idle_fence;
+          (is_xwayland || !wsi_device->x11.no_present_idle_fence);
 }
 
 #ifdef HAVE_X11_DRM
@@ -3387,15 +3387,17 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
 {
    const struct wsi_device *wsi_device = chain->base.wsi;
 
-   if (wsi_device->sw || !use_modifiers(wsi_device))
+   if (wsi_device->sw)
+      return false;
+
+   struct wsi_x11_connection *wsi_conn =
+         wsi_x11_get_connection((struct wsi_device*)chain->base.wsi, chain->conn);
+   if (!wsi_conn || !use_modifiers(wsi_device, wsi_conn->is_xwayland))
       return false;
 
    struct wsi_drm_image_params drm_image_params;
    uint64_t *modifiers[2] = {NULL, NULL};
    uint32_t num_modifiers[2] = {0, 0};
-
-   struct wsi_x11_connection *wsi_conn =
-         wsi_x11_get_connection((struct wsi_device*)chain->base.wsi, chain->conn);
 
    xcb_get_geometry_reply_t *geometry =
          xcb_get_geometry_reply(chain->conn, xcb_get_geometry(chain->conn, chain->window), NULL);
@@ -3721,7 +3723,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
             false,
 #endif
       };
-      if (use_modifiers(wsi_device)) {
+      if (use_modifiers(wsi_device, wsi_conn->is_xwayland)) {
          wsi_x11_get_dri3_modifiers(wsi_conn, conn, window, bit_depth, 32,
                                     modifiers, num_modifiers,
                                     &drm_image_params.num_modifier_lists,

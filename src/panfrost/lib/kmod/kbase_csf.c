@@ -2135,21 +2135,29 @@ kbase_csf_kcpu_destroy(struct kbase_csf_kcpu *kcpu)
 }
 
 int
-kbase_csf_kcpu_enqueue(struct kbase_csf_kcpu *kcpu,
-                       struct base_kcpu_command *command)
+kbase_csf_kcpu_enqueue_many(struct kbase_csf_kcpu *kcpu,
+                            struct base_kcpu_command *commands,
+                            uint32_t nr_commands)
 {
-   if (!kcpu || !command) {
+   if (!kcpu || !commands || !nr_commands) {
       errno = EINVAL;
       return -1;
    }
 
    struct kbase_ioctl_kcpu_queue_enqueue req = {
-      .addr = (uint64_t)(uintptr_t)command,
-      .nr_commands = 1,
+      .addr = (uint64_t)(uintptr_t)commands,
+      .nr_commands = nr_commands,
       .id = kcpu->id,
    };
 
    return csf_ioctl(kcpu->ctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req);
+}
+
+int
+kbase_csf_kcpu_enqueue(struct kbase_csf_kcpu *kcpu,
+                       struct base_kcpu_command *command)
+{
+   return kbase_csf_kcpu_enqueue_many(kcpu, command, 1);
 }
 
 int
@@ -2176,6 +2184,49 @@ kbase_csf_kcpu_fence_signal(struct kbase_csf_kcpu *kcpu, int *fd)
 
    *fd = fence.basep.fd;
    return 0;
+}
+
+int
+kbase_csf_kcpu_wait_and_fence_signal(
+   struct kbase_csf_kcpu *kcpu,
+   const struct base_cqs_wait_operation_info *objs, uint32_t nr_objs, int *fd)
+{
+   if (!kcpu || !objs || !nr_objs || !fd) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct base_fence fence = {.basep.fd = -1, .basep.stream_fd = -1};
+   struct base_kcpu_command commands[2] = {
+      {
+         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+         .info.cqs_wait_operation = {
+            .objs = (uint64_t)(uintptr_t)objs,
+            .nr_objs = nr_objs,
+         },
+      },
+      {
+         .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
+         .info.fence.fence = (uint64_t)(uintptr_t)&fence,
+      },
+   };
+
+   if (kbase_csf_kcpu_enqueue_many(kcpu, commands, 2) == 0) {
+      if (fence.basep.fd < 0) {
+         errno = EPROTO;
+         return -1;
+      }
+      *fd = fence.basep.fd;
+      return 0;
+   }
+
+   if (errno != EINVAL)
+      return -1;
+
+   if (kbase_csf_kcpu_enqueue(kcpu, &commands[0]))
+      return -1;
+
+   return kbase_csf_kcpu_fence_signal(kcpu, fd);
 }
 
 int

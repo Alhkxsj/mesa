@@ -776,7 +776,7 @@ test_sync_file_export_pending(void)
    fake_export_reset();
    struct vk_sync *sync = sync_create(0);
    struct test_context ctx;
-   context_init(&ctx, VK_SUCCESS);
+   context_init(&ctx, VK_TIMEOUT);
    ctx.describe_address = 0x12345000;
    uint64_t targets[] = {41, (1ull << 32) + 9, 0};
    CHECK(panvk_kbase_sync_set_pending(

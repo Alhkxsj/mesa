@@ -154,9 +154,20 @@ void kbase_csf_kcpu_destroy(struct kbase_csf_kcpu *kcpu);
 int kbase_csf_kcpu_enqueue(struct kbase_csf_kcpu *kcpu,
                            struct base_kcpu_command *command);
 
+int kbase_csf_kcpu_enqueue_many(struct kbase_csf_kcpu *kcpu,
+                                struct base_kcpu_command *commands,
+                                uint32_t nr_commands);
+
 /* Enqueue a fence-signal command. On success *fd receives a sync_file
  * descriptor that becomes readable once the command is executed. */
 int kbase_csf_kcpu_fence_signal(struct kbase_csf_kcpu *kcpu, int *fd);
+
+/* Batch a CQS_WAIT_OPERATION command and a FENCE_SIGNAL command into a single
+ * KBASE_IOCTL_KCPU_QUEUE_ENQUEUE ioctl, falling back to two ioctls if the
+ * kernel rejects the batch with EINVAL. */
+int kbase_csf_kcpu_wait_and_fence_signal(
+   struct kbase_csf_kcpu *kcpu,
+   const struct base_cqs_wait_operation_info *objs, uint32_t nr_objs, int *fd);
 
 /* Enqueue a CQS wait: block the queue until *(uint32_t *)addr > val.
  * addr must be the GPU VA of a CSF event BO. */
