@@ -1184,6 +1184,20 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
       if (template->bind & PAN_BIND_SHARED_MASK)
          flags |= PAN_BO_SHAREABLE;
 
+#ifdef HAVE_PAN_KMOD_KBASE
+      /* Use CPU write-back cached mappings for private, non-persistent/coherent
+       * PIPE_BUFFER resources on kbase so map/subdata/shadow copies hit L1/L2
+       * cache and userspace dc cvac/civac instead of uncached WC streaming
+       * loads. Persistent/coherent buffers stay WC so CPU writes stay coherent
+       * without explicit flush. */
+      if (template->target == PIPE_BUFFER && panfrost_is_kbase(dev) &&
+          !(flags & PAN_BO_SHAREABLE) &&
+          !(template->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                               PIPE_RESOURCE_FLAG_MAP_COHERENT |
+                               PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE)))
+         flags |= PAN_BO_WB_MMAP;
+#endif
+
       char *res_label =
          panfrost_resource_new_label(so, so->image.props.modifier , NULL);
       if (!res_label)
