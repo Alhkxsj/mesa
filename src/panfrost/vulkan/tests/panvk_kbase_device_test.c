@@ -367,7 +367,7 @@ test_policy(void)
       .KHR_calibrated_timestamps = true,
       .EXT_calibrated_timestamps = true,
       .EXT_conservative_rasterization = true,
-      .EXT_multisampled_render_to_single_sampled = true,
+      .EXT_multisampled_render_to_single_sampled = false,
       .EXT_rasterization_order_attachment_access = true,
       .ARM_rasterization_order_attachment_access = true,
       .KHR_pipeline_binary = true,
@@ -652,7 +652,7 @@ test_policy(void)
       .shaderDeviceClock = true,
       .shaderFmaFloat16 = true,
       .shaderFmaFloat32 = true,
-      .multisampledRenderToSingleSampled = true,
+      .multisampledRenderToSingleSampled = false,
       .rasterizationOrderColorAttachmentAccess = true,
       .rasterizationOrderDepthAttachmentAccess = true,
       .rasterizationOrderStencilAttachmentAccess = true,
@@ -797,6 +797,19 @@ test_policy(void)
    panvk_kbase_physical_device_capabilities(&ext, &features);
    assert(ext.EXT_robustness2 && features.nullDescriptor);
    assert(!features.robustBufferAccess2 && !features.robustImageAccess2);
+   unsetenv("PANVK_KBASE_EXPERIMENT");
+
+   /* MSRTSS is off by default because Zink inflates every single-sampled
+    * texture with 2x..16x companion images; opt back in with the msrtss
+    * experiment token. */
+   assert(!ext.EXT_multisampled_render_to_single_sampled &&
+          !features.multisampledRenderToSingleSampled);
+   setenv("PANVK_KBASE_EXPERIMENT", "msrtss", 1);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(ext.EXT_multisampled_render_to_single_sampled &&
+          features.multisampledRenderToSingleSampled);
    unsetenv("PANVK_KBASE_EXPERIMENT");
 
    /* The apiVersion1.0 rollback still restores the 1.0 surface. */

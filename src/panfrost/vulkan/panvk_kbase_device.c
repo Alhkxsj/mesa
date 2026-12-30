@@ -453,7 +453,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->KHR_calibrated_timestamps = api14;
       extensions->EXT_calibrated_timestamps = api14;
       extensions->EXT_conservative_rasterization = api14;
-      extensions->EXT_multisampled_render_to_single_sampled = api14;
+      /* Disabled by default: older Zink versions set
+       * VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT on
+       * every single-sampled image when this extension is advertised, and
+       * PanVK then allocates 2x/4x/8x/16x companion images for every
+       * texture (a 16 MiB 2048x2048 texture grows to ~496 MiB).  Opt back
+       * in with PANVK_KBASE_EXPERIMENT=msrtss once the client handles it. */
+      extensions->EXT_multisampled_render_to_single_sampled =
+         api14 && kbase_experiment("msrtss");
       extensions->EXT_rasterization_order_attachment_access = api14;
       extensions->ARM_rasterization_order_attachment_access = api14;
       extensions->KHR_pipeline_binary = api14;
@@ -767,7 +774,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderDeviceClock = api14;
       features->shaderFmaFloat16 = api14;
       features->shaderFmaFloat32 = api14;
-      features->multisampledRenderToSingleSampled = api14;
+      features->multisampledRenderToSingleSampled =
+         api14 && kbase_experiment("msrtss");
       features->rasterizationOrderColorAttachmentAccess = api14;
       features->rasterizationOrderDepthAttachmentAccess = api14;
       features->rasterizationOrderStencilAttachmentAccess = api14;
